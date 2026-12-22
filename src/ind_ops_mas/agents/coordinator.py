@@ -457,7 +457,7 @@ class CoordinatorAgent:
                 next_agent=None,
                 latency_ms=latency_ms,
             )
-            return baseline_plan, trace, True
+            return baseline_plan, trace, (force_offline or not self.llm_client.is_configured)
 
         def _fallback_json() -> dict[str, Any]:
             return {
@@ -779,6 +779,9 @@ class CoordinatorAgent:
                 "content": (
                     "你是工业设备运维多智能体系统的调度总结智能体（coordinator）。"
                     "请基于已验证的遥测、SOP与审批证据输出简洁、专业的中文运维结论。"
+                    "必须原样保留证据中的设备编号、产线编号、工单编号、状态与告警类型英文代码"
+                    "（如 offline、over_temperature、high_vibration、overcurrent、rpm_drop、comm_loss 等）"
+                    "及真实数值，严禁编造未提供的指标；"
                     "若存在 SOP 命中，必须原样保留《文档名—章节》格式出处；"
                     "若存在待审批项，必须明确提醒用户前往审批工作台人工确认。"
                 ),

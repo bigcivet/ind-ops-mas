@@ -67,7 +67,7 @@ uvicorn ind_ops_mas.api.app:app --host 127.0.0.1 --port 8000
 - 健康检查：`http://127.0.0.1:8000/api/health`
 - OpenAPI 文档：`http://127.0.0.1:8000/docs`
 
-> 默认配置支持本机 `127.0.0.1` 零密钥离线运行；如需接入在线 OpenAI 兼容大模型，请复制 `.env.example` 为 `.env` 并填写 `IND_OPS_LLM_API_BASE` / `IND_OPS_LLM_API_KEY` / `IND_OPS_LLM_MODEL`（严禁提交 `.env` 或临时 `.db` 文件）。
+> 默认配置支持本机 `127.0.0.1` 零密钥离线运行；如需接入在线 OpenAI 兼容大模型，请复制 `.env.example` 为 `.env` 并填写 `IND_OPS_LLM_API_BASE` / `IND_OPS_LLM_API_KEY` / `IND_OPS_LLM_MODEL`（亦兼容 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`）。`.\scripts\start_local.ps1` 启动时会自动加载项目根目录 `.env` 并在健康检查 `/api/health` 中反映在线模式（`offline_fallback: false`），**严禁提交 `.env` 或临时 `.db` 文件**。
 
 ## 代码检查与全量测试
 
@@ -97,7 +97,14 @@ python -m ind_ops_mas.eval.runner --seed 20261222
 # 2. 基于 reports/eval_summary.json 生成 4 张 180 DPI 高清中文论文图（reports/figures/*.png）
 python -m ind_ops_mas.eval.charts
 
-# 3. 可选：外部大模型底座对比参数（未配置 IND_OPS_LLM_API_KEY 时仅输出环境就绪检查元数据并保持离线模式；
-#    配置 IND_OPS_LLM_API_KEY 与 IND_OPS_LLM_API_BASE 后可切换在线 OpenAI 兼容模型实测）
-python -m ind_ops_mas.eval.runner --seed 20261222 --llm-compare
+# 3. 真实在线大模型（如 DeepSeek-V4-Flash）对比评测与 2 张 180 DPI 论文新图
+#    通过 --env-file 动态加载本机密钥（绝不落盘任何 API Key），输出独立报告：
+#    - reports/eval_llm_comparison.json
+#    - reports/eval_llm_comparison.md
+#    - reports/figures/eval_llm_ablation_comparison.png
+#    - reports/figures/eval_llm_vs_offline_latency.png
+python -m ind_ops_mas.eval.runner --live-llm --env-file .env --seed 20261222 --concurrency 4
+python -m ind_ops_mas.eval.charts --live-llm
 ```
+
+> 离线确定性消融基线报告（`reports/eval_summary.{json,md}` 与 `reports/figures/eval_{ablation_comparison,category_heatmap,latency_distribution,safety_interception}.png`）与在线大模型对比报告（`reports/eval_llm_comparison.{json,md}` 与 `reports/figures/eval_llm_{ablation_comparison,vs_offline_latency}.png`）完全解耦、互不覆盖。
