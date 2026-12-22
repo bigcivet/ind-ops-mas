@@ -135,6 +135,7 @@ _WORKORDER_WRITE_KEYWORDS: Final[tuple[str, ...]] = (
     "生成工单",
     "提交工单",
     "新建工单",
+    "处理工单",
     "派单",
     "报修",
     "开单",

@@ -515,3 +515,54 @@ def test_seed_demo_data_script_reproducible_and_idempotent(tmp_path: Path) -> No
             assert len(approvals) == 1
     finally:
         engine.dispose()
+
+
+def test_p0_2_concurrent_alerts_omitted_device_id_binds_own_alert_id(tmp_path: Path) -> None:
+    """[P0-2] When device_id is omitted with concurrent multi-device alerts, bind target device's alert."""
+    db_file = tmp_path / "p0_2_concurrent_alerts.db"
+    app = create_app(
+        db_url=_sqlite_url(db_file),
+        settings=_make_settings(),
+        seed_demo_data=True,
+        mount_frontend=False,
+    )
+    runtime = app.state.runtime
+
+    with TestClient(app) as client:
+        # seed_demo_data creates alert-demo-cnc-01 (CRITICAL, -8m) and alert-demo-pump-01 (WARNING, -4m).
+        # Omitting device_id selects cnc-01 by severity, so draft_workorder MUST bind alert-demo-cnc-01.
+        resp = client.post(
+            "/api/agents/collaborate",
+            json={
+                "query": "车间有高温异常，请排查原因并起草维修工单",
+                "mode": "multi_agent",
+            },
+        )
+        assert resp.status_code == 200
+        collab = CollaborationResponse.model_validate(resp.json())
+
+        draft_calls = [
+            tc
+            for step in collab.route
+            for tc in step.tool_calls
+            if tc.tool_name == "draft_workorder"
+        ]
+        assert len(draft_calls) == 1
+        assert draft_calls[0].ok is True
+        assert draft_calls[0].arguments["device_id"] == "cnc-01"
+        assert draft_calls[0].arguments["alert_id"] == "alert-demo-cnc-01"
+
+        draft_appr = next(
+            p for p in collab.pending_approvals if p.action_type == ApprovalActionType.DRAFT_WORKORDER
+        )
+        assert draft_appr.status == "pending_approval"
+        assert draft_appr.requires_human_approval is True
+
+        with runtime.session_factory() as session:
+            wo = session.scalar(
+                select(Workorder).where(Workorder.workorder_id == draft_appr.target_id)
+            )
+            assert wo is not None
+            assert wo.device_id == "cnc-01"
+            assert wo.alert_id == "alert-demo-cnc-01"
+            assert wo.status == WorkorderStatus.PENDING_APPROVAL.value

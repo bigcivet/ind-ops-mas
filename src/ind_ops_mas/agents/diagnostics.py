@@ -217,11 +217,7 @@ class DiagnosticsAgent:
             should_search_sop = (
                 use_rag
                 and not report.device_not_found
-                and (
-                    plan.intent != IntentCategory.STATUS_ALERT_QUERY
-                    or bool(report.active_alerts)
-                    or (report.anomaly_result is not None and report.anomaly_result.is_anomaly)
-                )
+                and plan.intent != IntentCategory.STATUS_ALERT_QUERY
             )
             if should_search_sop:
                 sop_query = self._build_sop_query(request.query, report)
@@ -427,7 +423,7 @@ class DiagnosticsAgent:
             report.recommended_actions = actions
             return
 
-        # Determine shutdown advice necessity
+        # Priority selection grounded in real telemetry/alert severity
         severe_overshoot = any(
             f.threshold > 0 and f.current_value >= f.threshold * 1.15 for f in exceeded
         )
@@ -437,22 +433,11 @@ class DiagnosticsAgent:
             and anomaly.severity == AlertSeverity.CRITICAL
             and (anomaly.health_score < 60.0 or len(exceeded) >= 2 or severe_overshoot)
         )
-        report.needs_shutdown_advice = bool(
-            plan.explicit_shutdown_request
-            or critical_telemetry
-            or (has_critical_alert and len(exceeded) >= 1)
+        high_risk_fault = bool(
+            critical_telemetry or (has_critical_alert and len(exceeded) >= 1)
         )
 
-        # Determine workorder drafting necessity
-        report.needs_workorder = bool(
-            plan.explicit_workorder_request
-            or (anomaly is not None and anomaly.is_anomaly)
-            or has_warning_or_higher_alert
-        )
-        report.needs_status_change = plan.explicit_status_change_request
-
-        # Priority selection
-        if report.needs_shutdown_advice or has_critical_alert or (
+        if plan.explicit_shutdown_request or high_risk_fault or has_critical_alert or (
             anomaly is not None and anomaly.severity == AlertSeverity.CRITICAL
         ):
             report.recommended_priority = WorkorderPriority.URGENT
@@ -461,12 +446,26 @@ class DiagnosticsAgent:
         else:
             report.recommended_priority = WorkorderPriority.MEDIUM
 
+        # Strict operational boundary: only dispatch OperationsAgent controlled writes
+        # when the operator explicitly requested workorder/shutdown/status_change.
+        # Pure diagnostic queries (requires_approval=False) remain read-only and emit
+        # actionable recommendations without polluting the approval queue.
+        report.needs_workorder = plan.explicit_workorder_request
+        report.needs_shutdown_advice = plan.explicit_shutdown_request
+        report.needs_status_change = plan.explicit_status_change_request
+
         if report.needs_workorder:
             actions.append(
                 f"需通过运维执行智能体起草 {report.recommended_priority.value} 优先级维修工单（进入人工审批）。"
             )
+        elif (anomaly is not None and anomaly.is_anomaly) or has_warning_or_higher_alert:
+            actions.append(
+                f"建议结合现场核查结果，按需发起 {report.recommended_priority.value} 优先级维修工单审批。"
+            )
         if report.needs_shutdown_advice:
-            actions.append("设备处于高危异常状态，需提交受控停机建议并经审批工作台人工确认。")
+            actions.append("设备存在停机评估诉求，需提交受控停机建议并经审批工作台人工确认。")
+        elif high_risk_fault:
+            actions.append("设备处于高危异常状态，建议现场评估是否需要发起受控停机审批与 LOTO 隔离。")
 
         report.recommended_actions = actions
 

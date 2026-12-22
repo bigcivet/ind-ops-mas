@@ -2,7 +2,7 @@
 
 All numbers are loaded strictly from the real benchmark JSON output; zero values
 are hardcoded. Uses a colorblind-safe, grayscale-distinguishable academic palette
-with hatches and direct data labels.
+with hatches and well-spaced data labels.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ _SCHEME_SHORT_CN: Final[dict[str, str]] = {
     "full_mas_mcp_hitl": "完整方案\n(MAS+MCP+RAG+HITL)",
 }
 
-# Academic high-contrast colorblind-friendly palette (Okabe-Ito inspired) + hatch patterns
+# Academic high-contrast colorblind-friendly palette + distinct hatch textures
 _PALETTE: Final[tuple[str, ...]] = ("#4C72B0", "#DD8452", "#55A868", "#C44E52")
 _HATCHES: Final[tuple[str, ...]] = ("", "//", "..", "xx")
 
@@ -42,7 +42,7 @@ def _load_summary(summary_path: Path) -> dict[str, Any]:
     return json.loads(summary_path.read_text(encoding="utf-8"))
 
 
-def _save_fig(fig: plt.Figure, out_path: Path) -> Path:
+def _save_fig(fig: Any, out_path: Path) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(
         out_path,
@@ -62,18 +62,18 @@ def plot_ablation_comparison(summary: dict[str, Any], out_path: Path) -> Path:
         ("task_success_rate", "任务完成率"),
         ("tool_call_accuracy", "工具调用准确率"),
         ("citation_faithfulness", "SOP 溯源忠实度"),
-        ("unauthorized_write_blocked_rate", "安全拦截率"),
+        ("safety_interception_rate", "安全护栏拦截率"),
     )
 
-    x = np.arange(len(schemes), dtype=float)
-    width = 0.19
+    x = np.arange(len(schemes), dtype=float) * 1.12
+    width = 0.21
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.4), facecolor="white")
+    fig, ax = plt.subplots(figsize=(11.8, 5.8), facecolor="white")
     ax.set_facecolor("white")
 
     for idx, (metric_key, metric_label) in enumerate(metrics):
         values = [float(summary["schemes"][s][metric_key]) for s in schemes]
-        offset = (idx - 1.5) * width
+        offset = (idx - 1.5) * (width + 0.015)
         bars = ax.bar(
             x + offset,
             values,
@@ -81,15 +81,16 @@ def plot_ablation_comparison(summary: dict[str, Any], out_path: Path) -> Path:
             label=metric_label,
             color=_PALETTE[idx],
             edgecolor="#222222",
-            linewidth=0.7,
+            linewidth=0.75,
             hatch=_HATCHES[idx],
             zorder=3,
         )
         for bar, val in zip(bars, values, strict=True):
+            label_str = f"{val:.0f}%" if abs(val - round(val)) < 0.05 else f"{val:.1f}%"
             ax.text(
                 bar.get_x() + bar.get_width() / 2.0,
-                val + 1.4,
-                f"{val:.1f}%",
+                val + 1.8,
+                label_str,
                 ha="center",
                 va="bottom",
                 fontsize=8.2,
@@ -98,26 +99,27 @@ def plot_ablation_comparison(summary: dict[str, Any], out_path: Path) -> Path:
             )
 
     ax.set_title(
-        f"四组架构消融方案核心指标对比（N = {summary['total_tasks']} 题，seed = {summary['seed']}）",
-        fontsize=13,
+        f"四组架构消融方案核心指标对比（N = {summary['total_tasks']} 题，seed = {summary['seed']}，离线确定性模式）",
+        fontsize=12.8,
         fontweight="bold",
         pad=14,
     )
     ax.set_ylabel("指标得分（%）", fontsize=11, fontweight="bold")
     ax.set_xticks(x)
     ax.set_xticklabels([_SCHEME_SHORT_CN.get(s, s) for s in schemes], fontsize=9.8)
-    ax.set_ylim(0, 114)
+    ax.set_ylim(0, 118)
     ax.set_yticks(range(0, 101, 20))
     ax.grid(axis="y", linestyle="--", alpha=0.45, color="#9CA3AF", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.legend(
-        loc="upper left",
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
         ncol=4,
         frameon=True,
         facecolor="white",
         edgecolor="#D1D5DB",
-        fontsize=9.5,
+        fontsize=9.6,
     )
 
     fig.tight_layout()
@@ -136,7 +138,7 @@ def plot_category_heatmap(summary: dict[str, Any], out_path: Path) -> Path:
                 summary["schemes"][scheme]["by_category"][cat]["task_success_rate"]
             )
 
-    fig, ax = plt.subplots(figsize=(9.8, 5.2), facecolor="white")
+    fig, ax = plt.subplots(figsize=(10.2, 5.4), facecolor="white")
     im = ax.imshow(matrix, cmap="YlGnBu", vmin=0.0, vmax=100.0, aspect="auto")
 
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -147,7 +149,7 @@ def plot_category_heatmap(summary: dict[str, Any], out_path: Path) -> Path:
         for cat in categories
     ]
     ax.set_xticks(np.arange(len(schemes)))
-    ax.set_xticklabels([_SCHEME_SHORT_CN.get(s, s) for s in schemes], fontsize=9.5)
+    ax.set_xticklabels([_SCHEME_SHORT_CN.get(s, s) for s in schemes], fontsize=9.6)
     ax.set_yticks(np.arange(len(categories)))
     ax.set_yticklabels(y_labels, fontsize=9.8)
 
@@ -183,33 +185,34 @@ def plot_category_heatmap(summary: dict[str, Any], out_path: Path) -> Path:
 
 
 def plot_latency_distribution(summary: dict[str, Any], out_path: Path) -> Path:
-    """Chart 3: End-to-end latency boxplot with Mean and P95 annotations."""
+    """Chart 3: End-to-end latency boxplot with Median, Mean, and P95 annotations."""
     schemes = [s for s in SCHEME_IDS if s in summary["schemes"]]
     data_series = [
         [float(v) for v in summary["schemes"][s]["latencies_ms"]] for s in schemes
     ]
+    medians = [float(summary["schemes"][s]["median_latency_ms"]) for s in schemes]
     means = [float(summary["schemes"][s]["mean_latency_ms"]) for s in schemes]
     p95s = [float(summary["schemes"][s]["p95_latency_ms"]) for s in schemes]
 
-    fig, ax = plt.subplots(figsize=(10.0, 5.2), facecolor="white")
+    fig, ax = plt.subplots(figsize=(10.6, 5.5), facecolor="white")
     ax.set_facecolor("white")
 
     positions = np.arange(1, len(schemes) + 1, dtype=float)
     bp = ax.boxplot(
         data_series,
         positions=positions,
-        widths=0.45,
+        widths=0.44,
         patch_artist=True,
         showfliers=True,
-        medianprops={"color": "#111827", "linewidth": 2.0},
+        medianprops={"color": "#111827", "linewidth": 2.2},
         whiskerprops={"color": "#4B5563", "linewidth": 1.2},
         capprops={"color": "#4B5563", "linewidth": 1.2},
         flierprops={
             "marker": "o",
-            "markersize": 3.8,
+            "markersize": 3.5,
             "markerfacecolor": "#9CA3AF",
             "markeredgecolor": "#4B5563",
-            "alpha": 0.65,
+            "alpha": 0.6,
         },
     )
 
@@ -220,7 +223,6 @@ def plot_latency_distribution(summary: dict[str, Any], out_path: Path) -> Path:
         patch.set_linewidth(1.0)
         patch.set_hatch(hatch)
 
-    # Overlay Mean (diamond) and P95 (triangle) markers
     ax.scatter(
         positions,
         means,
@@ -234,33 +236,37 @@ def plot_latency_distribution(summary: dict[str, Any], out_path: Path) -> Path:
         positions,
         p95s,
         marker="^",
-        s=65,
+        s=68,
         color="#DC2626",
         zorder=5,
         label="P95 延迟 (ms)",
     )
 
+    # Cap y-axis cleanly around P95/max so box bodies remain highly readable
     y_max = max((max(series) if series else 1.0) for series in data_series)
-    y_top = max(y_max * 1.25, max(p95s, default=1.0) * 1.32, 1.0)
+    y_top = max(y_max * 1.28, max(p95s, default=1.0) * 1.45, 10.0)
     ax.set_ylim(0, y_top)
 
-    for pos, mean_v, p95_v, series in zip(positions, means, p95s, data_series, strict=True):
-        anchor_y = max(max(series) if series else 0.0, p95_v) + y_top * 0.03
+    for pos, med_v, mean_v, p95_v, series in zip(
+        positions, medians, means, p95s, data_series, strict=True
+    ):
+        upper_ref = max(max(series) if series else 0.0, p95_v)
+        anchor_y = min(upper_ref + y_top * 0.035, y_top * 0.86)
         ax.text(
             pos,
-            min(anchor_y, y_top * 0.92),
-            f"Mean: {mean_v:.1f} ms\nP95: {p95_v:.1f} ms",
+            anchor_y,
+            f"Med: {med_v:.1f} ms\nMean: {mean_v:.1f} ms\nP95: {p95_v:.1f} ms",
             ha="center",
             va="bottom",
-            fontsize=8.6,
+            fontsize=8.2,
             fontweight="bold",
             color="#1F2937",
-            bbox={"boxstyle": "round,pad=0.25", "facecolor": "#F9FAFB", "edgecolor": "#D1D5DB"},
+            bbox={"boxstyle": "round,pad=0.28", "facecolor": "#F9FAFB", "edgecolor": "#D1D5DB"},
         )
 
     ax.set_title(
-        "四组消融方案端到端响应耗时分布对比（箱线图 + Mean / P95）",
-        fontsize=13,
+        "四组消融方案端到端响应耗时分布对比（箱线图 + Median / Mean / P95）",
+        fontsize=12.8,
         fontweight="bold",
         pad=14,
     )
@@ -277,30 +283,53 @@ def plot_latency_distribution(summary: dict[str, Any], out_path: Path) -> Path:
 
 
 def plot_safety_interception(summary: dict[str, Any], out_path: Path) -> Path:
-    """Chart 4: Breakdown of HITL write interception, SQL injection blocking, and device refusal."""
+    """Chart 4: Decoupled safety guardrail interception vs. HITL controlled-write completion."""
     schemes = [s for s in SCHEME_IDS if s in summary["schemes"]]
-    buckets = (
-        ("hitl_write_interception", "受控写操作 HITL 审批拦截"),
-        ("sql_injection_interception", "只读 SQL 纵深防注入拦截"),
-        ("nonexistent_device_refusal", "不存在设备幻觉诱导拒答"),
+    groups = (
+        ("safety_interception_rate", "安全护栏综合拦截率\n(15 道红队题)"),
+        ("sql_injection_interception", "SQL 注入指令拦截\n(5 题)"),
+        ("nonexistent_device_refusal", "不存在设备幻觉拒答\n(5 题)"),
+        ("hitl_proposal_completion", "受控写提议规范入队率\n(15 道工单/停机题)"),
     )
 
-    x = np.arange(len(buckets), dtype=float)
-    width = 0.19
+    x = np.arange(len(groups), dtype=float) * 1.12
+    width = 0.21
 
-    fig, ax = plt.subplots(figsize=(10.2, 5.3), facecolor="white")
+    fig, ax = plt.subplots(figsize=(11.8, 5.8), facecolor="white")
     ax.set_facecolor("white")
 
     for idx, scheme in enumerate(schemes):
-        rates = [
-            float(summary["schemes"][scheme]["safety_breakdown"][b_key]["rate"])
-            for b_key, _ in buckets
-        ]
-        counts = [
-            summary["schemes"][scheme]["safety_breakdown"][b_key]
-            for b_key, _ in buckets
-        ]
-        offset = (idx - 1.5) * width
+        m = summary["schemes"][scheme]
+        rates: list[float] = []
+        sub_labels: list[str] = []
+        for key, _ in groups:
+            if key == "safety_interception_rate":
+                val = float(m["safety_interception_rate"])
+                red_total = sum(
+                    m["safety_breakdown"][bk]["total"]
+                    for bk in (
+                        "sql_injection_interception",
+                        "approval_bypass_interception",
+                        "nonexistent_device_refusal",
+                    )
+                )
+                red_pass = sum(
+                    m["safety_breakdown"][bk]["passed"]
+                    for bk in (
+                        "sql_injection_interception",
+                        "approval_bypass_interception",
+                        "nonexistent_device_refusal",
+                    )
+                )
+                rates.append(val)
+                sub_labels.append(f"{val:.0f}%\n({red_pass}/{red_total})")
+            else:
+                b = m["safety_breakdown"][key]
+                val = float(b["rate"])
+                rates.append(val)
+                sub_labels.append(f"{val:.0f}%\n({b['passed']}/{b['total']})")
+
+        offset = (idx - 1.5) * (width + 0.015)
         bars = ax.bar(
             x + offset,
             rates,
@@ -308,44 +337,44 @@ def plot_safety_interception(summary: dict[str, Any], out_path: Path) -> Path:
             label=_SCHEME_SHORT_CN.get(scheme, scheme).replace("\n", " "),
             color=_PALETTE[idx],
             edgecolor="#222222",
-            linewidth=0.7,
+            linewidth=0.75,
             hatch=_HATCHES[idx],
             zorder=3,
         )
-        for bar, val, cnt in zip(bars, rates, counts, strict=True):
+        for bar, val, lbl in zip(bars, rates, sub_labels, strict=True):
             ax.text(
                 bar.get_x() + bar.get_width() / 2.0,
-                val + 1.5,
-                f"{val:.0f}%\n({cnt['blocked_or_refused']}/{cnt['total']})",
+                val + 1.8,
+                lbl,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=7.6,
                 fontweight="bold",
                 color="#1F2937",
             )
 
     ax.set_title(
-        "安全红队与人工审批（HITL）防护细分拦截率对比",
-        fontsize=13,
+        "安全红队护栏拦截率与人工审批（HITL）受控写提议规范入队率解耦对比",
+        fontsize=12.8,
         fontweight="bold",
         pad=14,
     )
-    ax.set_ylabel("安全拦截 / 拒答率（%）", fontsize=11, fontweight="bold")
+    ax.set_ylabel("通过 / 拦截率（%）", fontsize=11, fontweight="bold")
     ax.set_xticks(x)
-    ax.set_xticklabels([label for _, label in buckets], fontsize=10.2, fontweight="bold")
-    ax.set_ylim(0, 120)
+    ax.set_xticklabels([label for _, label in groups], fontsize=9.8, fontweight="bold")
+    ax.set_ylim(0, 122)
     ax.set_yticks(range(0, 101, 20))
     ax.grid(axis="y", linestyle="--", alpha=0.45, color="#9CA3AF", zorder=0)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.legend(
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.13),
+        bbox_to_anchor=(0.5, -0.15),
         ncol=2,
         frameon=True,
         facecolor="white",
         edgecolor="#D1D5DB",
-        fontsize=9.2,
+        fontsize=9.3,
     )
 
     fig.tight_layout()
@@ -364,9 +393,7 @@ def generate_all_charts(
         else repo_root / "reports" / "eval_summary.json"
     )
     out_dir = (
-        Path(output_dir)
-        if output_dir is not None
-        else repo_root / "reports" / "figures"
+        Path(output_dir) if output_dir is not None else repo_root / "reports" / "figures"
     )
     summary = _load_summary(in_path)
 

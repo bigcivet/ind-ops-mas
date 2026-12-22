@@ -25,7 +25,7 @@
 ### 核心特性
 
 - **数据与仿真底座**：本地可复现 MQTT 工业设备遥测故障注入模拟器（过温、轴承振动、电机过流、转速失速、通信中断）与 SQLAlchemy 2.0 SQLite 7 张核心业务/治理表（`audit_logs` 具备 SQLite `BEFORE UPDATE / DELETE` append-only 触发器）。
-- **标准化 MCP 工具层**：统一网关 `McpToolGateway` 管理 3 个标准 MCP Server（10 个标准工具），支持运行时热插拔停用/恢复（停用返回 `503 MCP_SERVER_DISABLED` 或记录拦截审计），内置只读 SQL 词法校验 + `mode=ro` + `PRAGMA query_only=ON` + `set_authorizer` 纵深防注入护栏。
+- **标准化 MCP 工具层**：统一网关 `McpToolGateway` 管理 3 个标准 MCP Server（10 个标准工具），支持运行时热插拔停用/恢复——直连监控 REST 接口（`/api/devices`、`/telemetry`、`/alerts`）在依赖 Server 停用时直接返回 `503 MCP_SERVER_DISABLED`，而 `/api/agents/collaborate` 走单工具故障隔离（网关抛 `McpServerDisabledError` 并落盘 `AuditLog(ok=False)`，编排层优雅降级）；内置只读 SQL 词法校验 + `mode=ro` + `PRAGMA query_only=ON` + `set_authorizer` 纵深防注入护栏。
 - **确定性多智能体协同**：硬编码步数上限 `MAX_AGENT_STEPS = 6`、`PendingApprovalResult` 冻结写操作强制进入 `pending_approval` 人工审批队列、零密钥本地离线规则兜底与 OpenAI 兼容在线大模型平滑切换。
 - **Web 运维控制台**：设备监控大盘与遥测曲线、多智能体协同调用链与 SOP 引用可视化、人工审批工作台（含并发 TOCTOU 防护与 409 冲突拦截）、MCP 热插拔开关面板。
 - **65 题自动化消融评测与 180 DPI 论文图表**：固定随机种子 `seed=20261222` 真实对比 4 组架构方案（单智能体无工具、单智能体+工具、多智能体无 RAG、本文完整方案），自动落盘 JSON/Markdown 报告及 4 张 180 DPI 中文高清论文图。
@@ -87,14 +87,17 @@ npm run build
 
 ## 65 题自动化消融评测与论文图表复现
 
+> 说明：默认评测在**本机零密钥确定性离线规则模式（`offline_rule` / `offline_fallback=True`）**下运行，真实衡量多智能体协同编排、MCP 工具链、混合 SOP RAG 与安全护栏的确定性工程能力，不等同于外部商用大模型 API 的在线实测表现。
+
 ```powershell
 # 1. 在固定随机种子（seed=20261222）下真实执行 65 × 4 = 260 次四方案消融评测
 #    自动生成 reports/eval_summary.json 与 reports/eval_summary.md
-python -m ind_ops_mas.eval.runner
+python -m ind_ops_mas.eval.runner --seed 20261222
 
 # 2. 基于 reports/eval_summary.json 生成 4 张 180 DPI 高清中文论文图（reports/figures/*.png）
 python -m ind_ops_mas.eval.charts
 
-# 3. 预留：如已配置多大模型环境变量，可运行多底座横向对比
-python -m ind_ops_mas.eval.runner --llm-compare
+# 3. 可选：外部大模型底座对比参数（未配置 IND_OPS_LLM_API_KEY 时仅输出环境就绪检查元数据并保持离线模式；
+#    配置 IND_OPS_LLM_API_KEY 与 IND_OPS_LLM_API_BASE 后可切换在线 OpenAI 兼容模型实测）
+python -m ind_ops_mas.eval.runner --seed 20261222 --llm-compare
 ```

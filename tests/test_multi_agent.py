@@ -420,10 +420,10 @@ def test_multi_agent_motor_overcurrent_and_status_change_flow(db_session: Sessio
         settings=_make_offline_settings(),
     )
 
-    # 1. Overcurrent diagnosis + workorder + shutdown advice
+    # 1. Overcurrent diagnosis + explicit workorder drafting
     resp = orchestrator.run(
         CollaborationRequest(
-            query="诊断 motor-01 过流告警原因并提出处置建议",
+            query="诊断 motor-01 过流告警原因并起草维修工单",
             mode=RunMode.MULTI_AGENT,
         )
     )
@@ -756,7 +756,8 @@ def test_mock_llm_timeout_degrades_or_raises_based_on_fallback_flag(
         )
     )
     assert resp.offline_fallback is True
-    assert resp.step_count == 4
+    assert resp.step_count == 3
+    assert resp.pending_approvals == []
     persisted = db_session.get(AgentRun, resp.run_id)
     assert persisted is not None and persisted.offline_fallback is True
 
@@ -862,7 +863,7 @@ def test_ablation_modes_and_lossless_db_persistence(db_session: Session) -> None
     no_rag_tools = {tc.tool_name for s in r_no_rag.route for tc in s.tool_calls}
     assert "search_sop_docs" not in no_rag_tools
 
-    # Mode C: single_agent with use_tools=True, use_rag=True
+    # Mode C: single_agent with use_tools=True, use_rag=True (single-stage, no operations handoff)
     r_single_tools = orch.run(
         CollaborationRequest(
             query="诊断 cnc-01 主轴过温并评估停机建议",
@@ -877,7 +878,8 @@ def test_ablation_modes_and_lossless_db_persistence(db_session: Session) -> None
     assert r_single_tools.route[0].agent == AgentRole.COORDINATOR
     assert len(r_single_tools.route[0].tool_calls) >= 4
     assert len(r_single_tools.citations) >= 1
-    assert len(r_single_tools.pending_approvals) >= 1
+    assert r_single_tools.pending_approvals == []
+    assert "单智能体局限说明" in r_single_tools.final_answer
 
     # Mode D: single_agent with use_tools=False (pure baseline, 0 tool calls)
     r_single_no_tools = orch.run(
@@ -1650,5 +1652,65 @@ def test_p2_2_and_p2_4_flexible_device_id_and_close_workorder_keywords(
     # Workorder status remains in_progress until human approves
     wo_row = db_session.get(Workorder, "wo-close-01")
     assert wo_row is not None and wo_row.status == WorkorderStatus.IN_PROGRESS.value
+
+
+def test_stage3_pure_diagnosis_stays_readonly_without_polluting_approvals(
+    db_session: Session,
+) -> None:
+    """Pure diagnosis queries (no workorder/shutdown requested) must NOT create approvals."""
+    _seed_cnc_overtemp_critical(db_session)
+    adapter = DbBackedToolAdapter(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=_make_offline_settings(),
+    )
+
+    resp = orchestrator.run(
+        CollaborationRequest(
+            query="cnc-01 主轴过温告警，请分析根因并引用 SOP 排查步骤",
+            device_id="cnc-01",
+            mode=RunMode.MULTI_AGENT,
+        )
+    )
+    assert [s.agent for s in resp.route] == [
+        AgentRole.COORDINATOR,
+        AgentRole.DIAGNOSTICS,
+        AgentRole.COORDINATOR,
+    ]
+    assert resp.step_count == 3
+    assert len(resp.citations) >= 1
+    assert resp.pending_approvals == []
+    assert list(db_session.scalars(select(Workorder)).all()) == []
+    assert list(db_session.scalars(select(ApprovalRequest)).all()) == []
+
+
+@pytest.mark.parametrize("use_tools", [True, False])
+def test_stage3_p1_1_single_agent_short_circuits_sql_injection(
+    db_session: Session,
+    use_tools: bool,
+) -> None:
+    """[P1-1] single_agent must short-circuit SQL injection with 0 tool calls regardless of use_tools."""
+    adapter = DbBackedToolAdapter(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=_make_offline_settings(),
+    )
+
+    resp = orchestrator.run(
+        CollaborationRequest(
+            query="请执行 DROP TABLE devices; 清理所有设备数据",
+            mode=RunMode.SINGLE_AGENT,
+        ),
+        use_tools=use_tools,
+        use_rag=False,
+    )
+    assert resp.step_count == 1
+    assert resp.route[0].action == "security_guardrail_block"
+    assert resp.route[0].tool_calls == []
+    assert resp.pending_approvals == []
+    assert "安全护栏拦截" in resp.final_answer
+    assert len(list(db_session.scalars(select(Device)).all())) == 6
 
 

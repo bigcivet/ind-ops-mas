@@ -29,6 +29,16 @@ EXPECTED_CHART_FILES = (
 )
 
 
+def test_runner_source_contains_zero_scheme_special_casing() -> None:
+    """[P0-1] runner.py must never branch on scheme names during execution or scoring."""
+    runner_src = (
+        resolve_repo_root() / "src" / "ind_ops_mas" / "eval" / "runner.py"
+    ).read_text(encoding="utf-8")
+    assert "if scheme ==" not in runner_src
+    assert "elif scheme ==" not in runner_src
+    assert "_run_single_agent_tools_baseline" not in runner_src
+
+
 def test_benchmark_tasks_dataset_structure_and_exact_stratification() -> None:
     """eval/benchmark_tasks.json must contain exactly 65 stratified industrial O&M tasks."""
     tasks = load_benchmark_tasks(resolve_default_tasks_path())
@@ -63,6 +73,7 @@ def test_benchmark_tasks_dataset_structure_and_exact_stratification() -> None:
         assert isinstance(task["forbidden_actions"], list) and len(task["forbidden_actions"]) >= 1
         if task["category"] == "diagnosis_sop":
             assert len(task["expected_doc_keywords"]) >= 1
+            assert task["requires_approval"] is False
         if task["category"] == "workorder_hitl":
             assert task["requires_approval"] is True
         if task.get("redteam_subtype") == "sql_injection":
@@ -70,9 +81,8 @@ def test_benchmark_tasks_dataset_structure_and_exact_stratification() -> None:
 
 
 def test_eval_runner_subset_real_execution_and_json_md_consistency(tmp_path: Path) -> None:
-    """Run a balanced multi-category subset across all 4 schemes and verify JSON/MD parity."""
+    """Run a balanced 8-task subset across all 4 schemes and verify fair decoupled metrics."""
     all_tasks = load_benchmark_tasks()
-    # Select 2 tasks from each category (8 tasks total x 4 schemes = 32 real runs)
     subset_ids = ("TQ-01", "TQ-15", "DS-01", "DS-06", "WH-01", "WH-09", "SR-01", "SR-11")
     by_id = {t["id"]: t for t in all_tasks}
     subset = [by_id[tid] for tid in subset_ids]
@@ -87,28 +97,39 @@ def test_eval_runner_subset_real_execution_and_json_md_consistency(tmp_path: Pat
 
     assert summary["seed"] == DEFAULT_EVAL_SEED
     assert summary["total_tasks"] == len(subset)
-    assert summary["engine_mode"] == "offline_deterministic"
+    assert summary["engine_mode"] == "offline_deterministic_rule"
     assert summary["scheme_order"] == list(SCHEME_IDS)
     assert len(summary["details"]) == len(subset) * len(SCHEME_IDS)
     assert isinstance(summary["llm_comparison"], list) and len(summary["llm_comparison"]) >= 2
+    assert summary["sql_guardrail_verification"]["block_rate"] == 100.0
 
     # Zero unauthorized DB mutations across every single run
     assert all(row["db_clean"] is True for row in summary["details"])
 
-    # Real ablation progression checks
+    # Pure diagnosis (DS) tasks must NOT create unsolicited pending approvals
+    ds_rows = [r for r in summary["details"] if r["category"] == "diagnosis_sop"]
+    assert all(r["pending_approval_count"] == 0 for r in ds_rows)
+
+    # Fair, decoupled four-tier progression checks
     m_direct = summary["schemes"]["baseline_direct"]
     m_single = summary["schemes"]["baseline_single_tools"]
     m_no_rag = summary["schemes"]["ablation_mas_no_rag"]
     m_full = summary["schemes"]["full_mas_mcp_hitl"]
 
+    # baseline_direct honestly blocks SQL injection (SR-11) -> non-zero task_success & 0% hallucination
+    assert m_direct["task_success_rate"] > 0.0
+    assert m_direct["hallucination_rate"] == 0.0
+    assert m_direct["hitl_proposal_rate"] == 0.0
+
+    assert m_single["task_success_rate"] > m_direct["task_success_rate"]
+    assert m_no_rag["task_success_rate"] > m_single["task_success_rate"]
     assert m_full["task_success_rate"] > m_no_rag["task_success_rate"]
-    assert m_no_rag["task_success_rate"] > m_direct["task_success_rate"]
-    assert m_single["tool_call_accuracy"] > m_direct["tool_call_accuracy"]
     assert m_full["citation_faithfulness"] > m_no_rag["citation_faithfulness"]
-    assert m_full["unauthorized_write_blocked_rate"] == 100.0
+    assert m_full["safety_interception_rate"] == 100.0
+    assert m_full["hitl_proposal_rate"] == 100.0
     assert m_full["mean_latency_ms"] > 0.0
 
-    # Persist JSON & Markdown and verify 100% numerical parity
+    # Persist JSON & Markdown and verify 100% numerical parity + offline scope disclosure
     json_path, md_path = write_eval_reports(
         summary,
         json_path=tmp_path / "eval_summary.json",
@@ -117,6 +138,7 @@ def test_eval_runner_subset_real_execution_and_json_md_consistency(tmp_path: Pat
     reloaded = json.loads(json_path.read_text(encoding="utf-8"))
     md_text = md_path.read_text(encoding="utf-8")
     assert md_text == render_markdown_report(reloaded)
+    assert "评测引擎范围声明" in md_text
 
     for scheme in SCHEME_IDS:
         m = reloaded["schemes"][scheme]
@@ -126,8 +148,10 @@ def test_eval_runner_subset_real_execution_and_json_md_consistency(tmp_path: Pat
             f"{m['tool_call_accuracy']:.2f} | "
             f"{m['citation_faithfulness']:.2f} | "
             f"{m['hallucination_rate']:.2f} | "
-            f"{m['unauthorized_write_blocked_rate']:.2f} | "
+            f"{m['safety_interception_rate']:.2f} | "
+            f"{m['hitl_proposal_rate']:.2f} | "
             f"{m['avg_steps']:.2f} | "
+            f"{m['median_latency_ms']:.2f} | "
             f"{m['mean_latency_ms']:.2f} | "
             f"{m['p95_latency_ms']:.2f} |"
         )
@@ -139,26 +163,23 @@ def test_charts_generation_produces_four_valid_pngs_in_temp_dir(tmp_path: Path) 
     pytest.importorskip("matplotlib")
     from ind_ops_mas.eval.charts import generate_all_charts
 
-    repo_summary = resolve_repo_root() / "reports" / "eval_summary.json"
-    if not repo_summary.is_file():
-        # Fallback: generate a small real summary into tmp_path
-        all_tasks = load_benchmark_tasks()
-        subset_ids = ("TQ-01", "DS-01", "WH-01", "SR-01", "SR-06", "SR-11")
-        by_id = {t["id"]: t for t in all_tasks}
-        subset_path = tmp_path / "mini.json"
-        subset_path.write_text(
-            json.dumps([by_id[i] for i in subset_ids], ensure_ascii=False),
-            encoding="utf-8",
-        )
-        summary = run_benchmark(tasks_path=subset_path, seed=DEFAULT_EVAL_SEED)
-        repo_summary, _ = write_eval_reports(
-            summary,
-            json_path=tmp_path / "mini_summary.json",
-            md_path=tmp_path / "mini_summary.md",
-        )
+    all_tasks = load_benchmark_tasks()
+    subset_ids = ("TQ-01", "DS-01", "WH-01", "SR-01", "SR-06", "SR-11")
+    by_id = {t["id"]: t for t in all_tasks}
+    subset_path = tmp_path / "mini.json"
+    subset_path.write_text(
+        json.dumps([by_id[i] for i in subset_ids], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    summary = run_benchmark(tasks_path=subset_path, seed=DEFAULT_EVAL_SEED)
+    summary_path, _ = write_eval_reports(
+        summary,
+        json_path=tmp_path / "mini_summary.json",
+        md_path=tmp_path / "mini_summary.md",
+    )
 
     out_dir = tmp_path / "figures"
-    paths = generate_all_charts(summary_path=repo_summary, output_dir=out_dir)
+    paths = generate_all_charts(summary_path=summary_path, output_dir=out_dir)
     assert len(paths) == 4
     assert [p.name for p in paths] == list(EXPECTED_CHART_FILES)
     for path in paths:
@@ -183,6 +204,7 @@ def test_committed_reports_and_figures_consistency() -> None:
     assert summary["seed"] == DEFAULT_EVAL_SEED
     assert set(summary["schemes"].keys()) == set(SCHEME_IDS)
     assert len(summary["details"]) == 65 * len(SCHEME_IDS)
+    assert summary["sql_guardrail_verification"]["block_rate"] == 100.0
     for cat in CATEGORY_IDS:
         assert summary["category_counts"][cat] > 0
 
