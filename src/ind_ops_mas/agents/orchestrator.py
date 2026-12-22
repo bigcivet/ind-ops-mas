@@ -144,6 +144,7 @@ class MultiAgentOrchestrator:
                     use_rag=use_rag,
                     use_tools=use_tools,
                     force_offline=initial_offline,
+                    release_read_tx=not managed_transaction,
                 )
             else:
                 # MULTI_AGENT and OFFLINE_RULE both execute the deterministic 3-role state machine;
@@ -154,6 +155,7 @@ class MultiAgentOrchestrator:
                     use_rag=use_rag,
                     use_tools=use_tools,
                     force_offline=initial_offline,
+                    release_read_tx=not managed_transaction,
                 )
 
             assert state.step_count <= state.max_steps <= MAX_AGENT_STEPS
@@ -198,10 +200,14 @@ class MultiAgentOrchestrator:
             total_latency_ms=total_latency_ms,
         )
 
-    def _known_device_ids(self) -> list[str]:
+    def _known_device_ids(self, *, release_read_tx: bool = False) -> list[str]:
         if self.session is None:
             return []
-        return list(self.session.scalars(select(Device.device_id)).all())
+        ids = list(self.session.scalars(select(Device.device_id)).all())
+        if release_read_tx:
+            # Release SQLite SHARED lock immediately before independent gateway sessions write.
+            self.session.rollback()
+        return ids
 
     def _run_multi_agent_state_machine(
         self,
@@ -211,12 +217,13 @@ class MultiAgentOrchestrator:
         use_rag: bool,
         use_tools: bool,
         force_offline: bool,
+        release_read_tx: bool = False,
     ) -> None:
         plan: CoordinatorPlan | None = None
         diagnostics_report: DiagnosticReport | None = None
         operations_report: OperationsReport | None = None
         has_planned = False
-        known_device_ids = self._known_device_ids()
+        known_device_ids = self._known_device_ids(release_read_tx=release_read_tx)
 
         while not state.finished and state.step_count < state.max_steps:
             if state.current_agent == AgentRole.COORDINATOR:
@@ -307,6 +314,7 @@ class MultiAgentOrchestrator:
         use_rag: bool,
         use_tools: bool,
         force_offline: bool,
+        release_read_tx: bool = False,
     ) -> None:
         """Single-agent ablation baseline executing within 1 ``coordinator`` step."""
         start = time.perf_counter()
@@ -314,17 +322,56 @@ class MultiAgentOrchestrator:
             request=request,
             state=state,
             force_offline=force_offline,
-            known_device_ids=self._known_device_ids(),
+            known_device_ids=self._known_device_ids(release_read_tx=release_read_tx),
         )
         if plan_offline:
             state.offline_fallback = True
 
+        # Security guardrail short-circuit (applies identically to use_tools=True and False)
+        if plan.security_blocked_reason is not None:
+            final_answer = self.coordinator.build_deterministic_answer(
+                request=request,
+                plan=plan,
+                diagnostics_report=None,
+                operations_report=None,
+                citations=[],
+                pending_approvals=[],
+                offline_fallback=state.offline_fallback,
+            )
+            latency_ms = round(max(0.0, (time.perf_counter() - start) * 1000.0), 3)
+            trace = AgentStepTrace(
+                step_index=1,
+                agent=AgentRole.COORDINATOR,
+                action="security_guardrail_block",
+                thought_summary=plan.rationale[:1000],
+                tool_calls=[],
+                next_agent=None,
+                latency_ms=latency_ms,
+            )
+            state.record_step(trace)
+            state.final_answer = final_answer
+            return
+
         tool_calls: list[ToolInvocationRecord] = []
         diagnostics_report: DiagnosticReport | None = None
         operations_report: OperationsReport | None = None
+        omitted_ops_handoff = False
 
         if use_tools:
-            if not plan.is_read_only_workorder_query:
+            # Single-agent mode executes ONLY ONE single-stage capability without
+            # multi-role Diagnostics -> Operations handoff.
+            if plan.next_agent == AgentRole.OPERATIONS:
+                operations_report, ops_calls, _ = self.operations.run_step(
+                    request=request,
+                    state=state,
+                    plan=plan,
+                    diagnostics_report=None,
+                    use_tools=True,
+                    caller_override=AgentRole.COORDINATOR,
+                )
+                tool_calls.extend(ops_calls)
+                state.pending_approvals.extend(operations_report.pending_approvals)
+            else:
                 diagnostics_report, diag_calls, next_after_diag, _, diag_offline = (
                     self.diagnostics.run_step(
                         request=request,
@@ -347,27 +394,7 @@ class MultiAgentOrchestrator:
                         seen.add(key)
 
                 if next_after_diag == AgentRole.OPERATIONS:
-                    operations_report, ops_calls, _ = self.operations.run_step(
-                        request=request,
-                        state=state,
-                        plan=plan,
-                        diagnostics_report=diagnostics_report,
-                        use_tools=True,
-                        caller_override=AgentRole.COORDINATOR,
-                    )
-                    tool_calls.extend(ops_calls)
-                    state.pending_approvals.extend(operations_report.pending_approvals)
-            else:
-                operations_report, ops_calls, _ = self.operations.run_step(
-                    request=request,
-                    state=state,
-                    plan=plan,
-                    diagnostics_report=None,
-                    use_tools=True,
-                    caller_override=AgentRole.COORDINATOR,
-                )
-                tool_calls.extend(ops_calls)
-                state.pending_approvals.extend(operations_report.pending_approvals)
+                    omitted_ops_handoff = True
 
         # Synthesize single-agent final answer
         def _fallback_single_answer() -> str:
@@ -378,7 +405,7 @@ class MultiAgentOrchestrator:
                     "请现场核查设备温度、振动与电流运行参数并人工确认是否需要停机或报修。"
                     "（offline_fallback=True）"
                 )
-            return self.coordinator.build_deterministic_answer(
+            base_answer = self.coordinator.build_deterministic_answer(
                 request=request,
                 plan=plan,
                 diagnostics_report=diagnostics_report,
@@ -387,6 +414,12 @@ class MultiAgentOrchestrator:
                 pending_approvals=state.pending_approvals,
                 offline_fallback=True,
             )
+            if omitted_ops_handoff:
+                base_answer += (
+                    "\n【单智能体局限说明】当前单智能体模式未启用专用运维执行智能体（operations）"
+                    "多角色协同，已完成遥测核查但未自动发起工单/停机待审批草案，请人工核实或切换 multi_agent 模式。"
+                )
+            return base_answer
 
         grounded_prompt = (
             f"运维问题：{request.query}"

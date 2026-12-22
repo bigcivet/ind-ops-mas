@@ -320,9 +320,19 @@ class OperationsAgent:
             if diagnostics_report is not None
             else WorkorderPriority.HIGH
         )
-        alert_id = (
-            diagnostics_report.active_alerts[0].alert_id
+        severity_rank = {
+            AlertSeverity.CRITICAL: 3,
+            AlertSeverity.WARNING: 2,
+            AlertSeverity.INFO: 1,
+        }
+        matched_alerts = (
+            [a for a in diagnostics_report.active_alerts if a.device_id == device_id]
             if diagnostics_report and diagnostics_report.active_alerts
+            else []
+        )
+        alert_id = (
+            max(matched_alerts, key=lambda a: severity_rank.get(a.severity, 0)).alert_id
+            if matched_alerts
             else None
         )
         exceeded_metrics = (

@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 from datetime import timedelta
+from enum import Enum
 from typing import Any, Final, Protocol
 from uuid import uuid4
 
@@ -280,7 +281,7 @@ class ExternalMcpManagerAdapter:
             raw = attr_val() if callable(attr_val) else attr_val
             if isinstance(raw, dict):
                 return {
-                    (k.value if isinstance(k, McpServerName) else str(k)): bool(v)
+                    (k.value if isinstance(k, Enum) else str(k)): bool(v)
                     for k, v in raw.items()
                 }
         return self._fallback.get_enabled_map()
@@ -330,6 +331,16 @@ class Stage3OrchestratorAdapter:
         self._tool_gateway = tool_gateway
         self._session_factory = session_factory
         self._settings = settings
+
+    @property
+    def orchestrator_cls(self) -> type[Any]:
+        """Return the wired Stage 2B orchestrator class."""
+        return self._orch_cls
+
+    @property
+    def tool_gateway(self) -> Any:
+        """Return the wired Stage 2A MCP tool gateway."""
+        return self._tool_gateway
 
     def run(self, request: CollaborationRequest) -> Any:
         with self._session_factory() as session:
@@ -1325,8 +1336,11 @@ class ApiRuntime:
             exc_name = type(exc).__name__
             if exc_name == "McpServerDisabledError":
                 server_name = getattr(exc, "server_name", None)
+                server_label = (
+                    server_name.value if isinstance(server_name, Enum) else str(server_name)
+                )
                 detail = (
-                    {"server_name": str(server_name), "enabled": False}
+                    {"server_name": server_label, "enabled": False}
                     if server_name is not None
                     else None
                 )
@@ -1533,11 +1547,11 @@ def seed_initial_demo_data(session: Session) -> None:
         session.add(
             Workorder(
                 workorder_id=wo_id,
-                device_id="cnc-01",
-                alert_id="alert-demo-cnc-01",
-                title="CNC-01 主轴轴承润滑与温升专项排查工单",
-                description="主轴温度 84.5°C 与振动 7.48 mm/s 双越限，依据 SOP 3.2 节建议现场复核油路压力与冷却流量。",
-                priority=WorkorderPriority.HIGH.value,
+                device_id="motor-01",
+                alert_id=None,
+                title="MOTOR-01 主传动变频电机例行预防性润滑点检工单",
+                description="依据季度维保计划对主传动变频电机开展轴承润滑与三相绝缘例行点检，待班组长人工审批。",
+                priority=WorkorderPriority.MEDIUM.value,
                 status=WorkorderStatus.PENDING_APPROVAL.value,
                 created_by_agent=AgentRole.OPERATIONS.value,
                 created_at=now - timedelta(minutes=6),
@@ -1556,14 +1570,15 @@ def seed_initial_demo_data(session: Session) -> None:
                 payload_json=json.dumps(
                     {
                         "workorder_id": wo_id,
-                        "device_id": "cnc-01",
-                        "alert_id": "alert-demo-cnc-01",
-                        "title": "CNC-01 主轴轴承润滑与温升专项排查工单",
-                        "priority": WorkorderPriority.HIGH.value,
+                        "device_id": "motor-01",
+                        "alert_id": None,
+                        "title": "MOTOR-01 主传动变频电机例行预防性润滑点检工单",
+                        "description": "依据季度维保计划对主传动变频电机开展轴承润滑与三相绝缘例行点检，待班组长人工审批。",
+                        "priority": WorkorderPriority.MEDIUM.value,
                     },
                     ensure_ascii=False,
                 ),
-                summary="为 cnc-01 创建主轴轴承润滑与温升专项排查草稿工单 wo-demo-001（高优先级）",
+                summary="为 motor-01 创建例行预防性润滑点检草稿工单 wo-demo-001（中优先级）",
                 status=ApprovalStatus.PENDING.value,
                 created_at=now - timedelta(minutes=6),
             )

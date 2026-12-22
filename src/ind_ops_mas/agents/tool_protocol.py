@@ -1337,9 +1337,19 @@ def invoke_gateway_tool(
 
     try:
         method: Callable[[Any], McpToolEnvelope[Any]] | None = getattr(gateway, tool_name, None)
-        if method is None:
+        call_tool_fn = getattr(gateway, "call_tool", None)
+        if method is not None:
+            envelope = method(payload)
+        elif call_tool_fn is not None:
+            envelope = call_tool_fn(
+                tool_name,
+                payload,
+                server_name=server,
+                caller_agent=caller_agent.value,
+                trace_id=trace_id,
+            )
+        else:
             raise AttributeError(f"Tool gateway does not implement '{tool_name}'.")
-        envelope = method(payload)
         if not isinstance(envelope, McpToolEnvelope):
             raise TypeError(
                 f"Tool '{tool_name}' returned {type(envelope).__name__}, expected McpToolEnvelope."

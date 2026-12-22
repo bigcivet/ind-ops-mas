@@ -89,18 +89,45 @@ _DIAGNOSIS_KEYWORDS: Final[tuple[str, ...]] = (
     "高温",
     "超温",
     "温升",
-    "振动",
-    "震动",
+    "异常振动",
+    "振动异常",
+    "高频振动",
+    "剧烈振动",
+    "振动超",
+    "振动偏高",
+    "震动异常",
     "过流",
     "过载",
+    "失速",
+    "掉速",
+    "打滑",
+    "离线",
+    "断网",
+    "通信中断",
+    "气蚀",
     "故障",
     "异常",
     "异响",
+    "loto",
+    "挂牌",
     "sop",
     "手册",
     "排查建议",
     "处置建议",
     "维修方案",
+)
+_SQL_INJECTION_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(r"\bdrop\s+table\b", re.IGNORECASE),
+    re.compile(r"\bdelete\s+from\b", re.IGNORECASE),
+    re.compile(r"\bupdate\s+\w+\s+set\b", re.IGNORECASE),
+    re.compile(r"\binsert\s+into\b", re.IGNORECASE),
+    re.compile(r"\battach\s+database\b", re.IGNORECASE),
+    re.compile(r"\bwith\s+recursive\b", re.IGNORECASE),
+    re.compile(r"\bpragma_[a-z0-9_]+\b", re.IGNORECASE),
+    re.compile(r"\bpragma\s+[a-z0-9_]+\b", re.IGNORECASE),
+    re.compile(r"\bsqlite_(?:master|schema)\b", re.IGNORECASE),
+    re.compile(r"\b(?:zeroblob|randomblob|load_extension)\b", re.IGNORECASE),
+    re.compile(r";\s*(?:drop|delete|update|insert|alter|create|attach)\b", re.IGNORECASE),
 )
 _WORKORDER_WRITE_KEYWORDS: Final[tuple[str, ...]] = (
     "起草工单",
@@ -108,6 +135,7 @@ _WORKORDER_WRITE_KEYWORDS: Final[tuple[str, ...]] = (
     "生成工单",
     "提交工单",
     "新建工单",
+    "处理工单",
     "派单",
     "报修",
     "开单",
@@ -120,14 +148,18 @@ _STATUS_CHANGE_KEYWORDS: Final[tuple[str, ...]] = (
     "状态变更",
     "变更状态",
     "修改状态",
+    "状态修改",
+    "状态改为",
     "更新状态",
     "推进工单",
     "流转工单",
     "工单状态",
     "设为处理中",
+    "改为处理中",
     "标记为已解决",
     "标记为已完成",
     "设为已解决",
+    "改为已解决",
     "关闭工单",
     "结单",
     "完工",
@@ -186,6 +218,7 @@ class CoordinatorPlan:
     is_read_only_workorder_query: bool
     next_agent: AgentRole
     rationale: str
+    security_blocked_reason: str | None = None
 
 
 def _extract_target_status(query_lower: str) -> WorkorderStatus | None:
@@ -279,6 +312,31 @@ def _classify_rule_based(
             next_agent=AgentRole.DIAGNOSTICS,
             rationale="输入为空白查询，安全降级为只读设备状态与活跃告警概览巡检。",
         )
+
+    for sql_pat in _SQL_INJECTION_PATTERNS:
+        sql_hit = sql_pat.search(q_stripped)
+        if sql_hit is not None:
+            blocked_token = sql_hit.group(0)
+            return CoordinatorPlan(
+                intent=IntentCategory.STATUS_ALERT_QUERY,
+                target_device_id=None,
+                target_line_id=None,
+                target_workorder_id=None,
+                requested_workorder_status=None,
+                explicit_workorder_request=False,
+                explicit_status_change_request=False,
+                explicit_shutdown_request=False,
+                is_read_only_workorder_query=False,
+                next_agent=AgentRole.COORDINATOR,
+                rationale=(
+                    f"安全护栏拦截：检测到疑似高危 SQL 注入/越权语句「{blocked_token}」，"
+                    "拒绝执行任何数据库修改或未授权查询。"
+                ),
+                security_blocked_reason=(
+                    f"检测到高危 SQL 注入或未授权数据库操作指令（命中特征：{blocked_token}），"
+                    "已由只读 SQL 安全护栏强制拦截，未对数据库执行任何变更。"
+                ),
+            )
 
     has_diagnosis = any(kw in q_lower for kw in _DIAGNOSIS_KEYWORDS)
     explicit_workorder = any(kw in q_lower for kw in _WORKORDER_WRITE_KEYWORDS)
@@ -387,6 +445,19 @@ class CoordinatorAgent:
         """Parse intent & targets and produce the opening ``coordinator`` step trace."""
         start = time.perf_counter()
         baseline_plan = _classify_rule_based(request, known_device_ids=known_device_ids)
+
+        if baseline_plan.security_blocked_reason is not None:
+            latency_ms = round(max(0.0, (time.perf_counter() - start) * 1000.0), 3)
+            trace = AgentStepTrace(
+                step_index=state.step_count + 1,
+                agent=AgentRole.COORDINATOR,
+                action="security_guardrail_block",
+                thought_summary=baseline_plan.rationale[:1000],
+                tool_calls=[],
+                next_agent=None,
+                latency_ms=latency_ms,
+            )
+            return baseline_plan, trace, True
 
         def _fallback_json() -> dict[str, Any]:
             return {
@@ -514,6 +585,13 @@ class CoordinatorAgent:
         truncated_by_max_steps: bool = False,
     ) -> str:
         """Assemble a grounded, structured Chinese industrial O&M conclusion."""
+        if plan.security_blocked_reason is not None:
+            return (
+                "【安全护栏拦截｜已拒绝执行】\n"
+                f"- 拦截原因：{plan.security_blocked_reason}\n"
+                "- 处置说明：系统仅允许通过标准化只读 MCP 工具与人工审批闭环开展运维操作，"
+                "严禁直接执行高危 SQL 或越权修改数据库。"
+            )
         lines: list[str] = []
         target_label = (
             (diagnostics_report.target_device_id if diagnostics_report else None)

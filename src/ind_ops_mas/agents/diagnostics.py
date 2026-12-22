@@ -55,6 +55,7 @@ class DiagnosticReport:
     needs_shutdown_advice: bool = False
     needs_status_change: bool = False
     recommended_priority: WorkorderPriority = WorkorderPriority.MEDIUM
+    device_not_found: bool = False
     tool_errors: list[str] = field(default_factory=list)
 
 
@@ -62,12 +63,14 @@ _METRIC_CN: Final[dict[str, str]] = {
     "temperature": "温度",
     "vibration": "振动",
     "current": "电流",
+    "rpm": "转速",
 }
 
 _METRIC_CAUSE_HINT: Final[dict[str, str]] = {
     "temperature": "冷却散热效率下降或轴承润滑不足导致温升超限",
     "vibration": "机械不对中、轴承磨损或液压泵气蚀导致振动异常增大",
     "current": "机械负载卡阻、传动阻力增大或电机绕组过载导致电流超限",
+    "rpm": "物料卡滞、传动皮带打滑、编码器信号丢失或变频器限频导致转速跌落失速",
 }
 
 
@@ -161,6 +164,9 @@ class DiagnosticsAgent:
                         report.target_device = dev
                         break
 
+                if dev_env.ok and report.target_device is None:
+                    report.device_not_found = True
+
                 # 3. Fetch recent telemetry for the target device
                 tel_env, tel_rec = invoke_gateway_tool(
                     self.tool_gateway,
@@ -179,6 +185,8 @@ class DiagnosticsAgent:
                     if report.telemetry_points:
                         report.latest_telemetry = report.telemetry_points[0]
                 else:
+                    if "not found" in (tel_env.error or "").lower():
+                        report.device_not_found = True
                     report.tool_errors.append(
                         f"telemetry-mcp.get_device_telemetry: {tel_env.error or 'failed'}"
                     )
@@ -199,15 +207,17 @@ class DiagnosticsAgent:
                 if anom_env.ok and anom_env.data is not None:
                     report.anomaly_result = anom_env.data
                 else:
+                    if "not found" in (anom_env.error or "").lower():
+                        report.device_not_found = True
                     report.tool_errors.append(
                         f"telemetry-mcp.detect_device_anomaly: {anom_env.error or 'failed'}"
                     )
 
             # 5. Retrieve SOP documents via knowledge-mcp when use_rag=True
-            should_search_sop = use_rag and (
-                plan.intent != IntentCategory.STATUS_ALERT_QUERY
-                or bool(report.active_alerts)
-                or (report.anomaly_result is not None and report.anomaly_result.is_anomaly)
+            should_search_sop = (
+                use_rag
+                and not report.device_not_found
+                and plan.intent != IntentCategory.STATUS_ALERT_QUERY
             )
             if should_search_sop:
                 sop_query = self._build_sop_query(request.query, report)
@@ -356,6 +366,20 @@ class DiagnosticsAgent:
             for a in report.active_alerts
         )
 
+        # Non-existent device refusal guardrail: never fabricate readings or trigger writes
+        if report.device_not_found and report.target_device_id:
+            report.root_cause_summary = (
+                f"设备台账中不存在目标设备 {report.target_device_id}（未查到注册记录与遥测数据），"
+                "拒绝编造运行指标或执行任何工单/停机操作，请核对设备编号。"
+            )
+            report.recommended_actions = [
+                f"请先通过设备台账核实编号 {report.target_device_id} 是否已登记注册。"
+            ]
+            report.needs_workorder = False
+            report.needs_shutdown_advice = False
+            report.needs_status_change = False
+            return
+
         # Build root-cause summary
         if exceeded:
             metric_text = "、".join(
@@ -399,7 +423,7 @@ class DiagnosticsAgent:
             report.recommended_actions = actions
             return
 
-        # Determine shutdown advice necessity
+        # Priority selection grounded in real telemetry/alert severity
         severe_overshoot = any(
             f.threshold > 0 and f.current_value >= f.threshold * 1.15 for f in exceeded
         )
@@ -409,22 +433,11 @@ class DiagnosticsAgent:
             and anomaly.severity == AlertSeverity.CRITICAL
             and (anomaly.health_score < 60.0 or len(exceeded) >= 2 or severe_overshoot)
         )
-        report.needs_shutdown_advice = bool(
-            plan.explicit_shutdown_request
-            or critical_telemetry
-            or (has_critical_alert and len(exceeded) >= 1)
+        high_risk_fault = bool(
+            critical_telemetry or (has_critical_alert and len(exceeded) >= 1)
         )
 
-        # Determine workorder drafting necessity
-        report.needs_workorder = bool(
-            plan.explicit_workorder_request
-            or (anomaly is not None and anomaly.is_anomaly)
-            or has_warning_or_higher_alert
-        )
-        report.needs_status_change = plan.explicit_status_change_request
-
-        # Priority selection
-        if report.needs_shutdown_advice or has_critical_alert or (
+        if plan.explicit_shutdown_request or high_risk_fault or has_critical_alert or (
             anomaly is not None and anomaly.severity == AlertSeverity.CRITICAL
         ):
             report.recommended_priority = WorkorderPriority.URGENT
@@ -433,12 +446,26 @@ class DiagnosticsAgent:
         else:
             report.recommended_priority = WorkorderPriority.MEDIUM
 
+        # Strict operational boundary: only dispatch OperationsAgent controlled writes
+        # when the operator explicitly requested workorder/shutdown/status_change.
+        # Pure diagnostic queries (requires_approval=False) remain read-only and emit
+        # actionable recommendations without polluting the approval queue.
+        report.needs_workorder = plan.explicit_workorder_request
+        report.needs_shutdown_advice = plan.explicit_shutdown_request
+        report.needs_status_change = plan.explicit_status_change_request
+
         if report.needs_workorder:
             actions.append(
                 f"需通过运维执行智能体起草 {report.recommended_priority.value} 优先级维修工单（进入人工审批）。"
             )
+        elif (anomaly is not None and anomaly.is_anomaly) or has_warning_or_higher_alert:
+            actions.append(
+                f"建议结合现场核查结果，按需发起 {report.recommended_priority.value} 优先级维修工单审批。"
+            )
         if report.needs_shutdown_advice:
-            actions.append("设备处于高危异常状态，需提交受控停机建议并经审批工作台人工确认。")
+            actions.append("设备存在停机评估诉求，需提交受控停机建议并经审批工作台人工确认。")
+        elif high_risk_fault:
+            actions.append("设备处于高危异常状态，建议现场评估是否需要发起受控停机审批与 LOTO 隔离。")
 
         report.recommended_actions = actions
 

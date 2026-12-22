@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -177,8 +178,11 @@ def create_app(
         exc_name = type(exc).__name__
         if exc_name == "McpServerDisabledError":
             server_name = getattr(exc, "server_name", None)
+            server_label = (
+                server_name.value if isinstance(server_name, Enum) else str(server_name)
+            )
             detail = (
-                {"server_name": str(server_name), "enabled": False}
+                {"server_name": server_label, "enabled": False}
                 if server_name is not None
                 else None
             )
