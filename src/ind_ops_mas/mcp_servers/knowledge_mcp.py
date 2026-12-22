@@ -247,8 +247,12 @@ class KnowledgeMcpService:
         """Parse all ``*.md`` files under ``sop_dir`` and rebuild BM25 + TF-IDF indexes."""
         chunks: list[_IndexedChunk] = []
         if self._sop_dir.exists() and self._sop_dir.is_dir():
+            base_dir = self._sop_dir.resolve()
             for md_file in sorted(self._sop_dir.glob("*.md")):
-                chunks.extend(_parse_markdown_file(md_file))
+                resolved_file = md_file.resolve()
+                if not resolved_file.is_relative_to(base_dir) or not resolved_file.is_file():
+                    continue
+                chunks.extend(_parse_markdown_file(resolved_file))
 
         self._chunks = chunks
         n_docs = len(chunks)

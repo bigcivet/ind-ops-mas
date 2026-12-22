@@ -353,6 +353,11 @@ class MqttTelemetryIngestor:
         existing: Alert | None = None
         if preferred_alert_id:
             existing = session.scalar(select(Alert).where(Alert.alert_id == preferred_alert_id))
+            if existing is not None and existing.device_id != device.device_id:
+                raise ValueError(
+                    f"Alert {preferred_alert_id!r} belongs to device {existing.device_id!r}; "
+                    f"refusing cross-device overwrite from {device.device_id!r}."
+                )
 
         if existing is None:
             existing = session.scalar(

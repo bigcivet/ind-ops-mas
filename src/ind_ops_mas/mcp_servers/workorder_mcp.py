@@ -158,6 +158,11 @@ class WorkorderMcpService:
                     alert = session.scalar(select(Alert).where(Alert.alert_id == req.alert_id))
                     if alert is None:
                         raise LookupError(f"Alert not found: {req.alert_id}")
+                    if alert.device_id != req.device_id:
+                        raise ValueError(
+                            f"Alert {req.alert_id!r} belongs to device {alert.device_id!r}, "
+                            f"not target device {req.device_id!r}."
+                        )
 
                 if run_id is not None:
                     agent_run = session.scalar(select(AgentRun).where(AgentRun.run_id == run_id))
@@ -273,6 +278,17 @@ class WorkorderMcpService:
                 )
                 if workorder is None:
                     raise LookupError(f"Workorder not found: {req.workorder_id}")
+
+                if req.target_status.value == workorder.status:
+                    raise ValueError(
+                        f"Workorder {workorder.workorder_id!r} is already in status "
+                        f"{workorder.status!r}; same-state transition is forbidden."
+                    )
+                if req.target_status == WorkorderStatus.PENDING_APPROVAL:
+                    raise ValueError(
+                        f"Cannot transition workorder {workorder.workorder_id!r} back to "
+                        f"{WorkorderStatus.PENDING_APPROVAL.value!r}."
+                    )
 
                 if run_id is not None:
                     agent_run = session.scalar(select(AgentRun).where(AgentRun.run_id == run_id))
@@ -546,6 +562,7 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
         priority: str = WorkorderPriority.MEDIUM.value,
         alert_id: str | None = None,
         caller_agent: str = "operations",
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         start = time.perf_counter()
         try:
@@ -557,7 +574,8 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
                     priority=WorkorderPriority(priority),
                     alert_id=alert_id,
                     caller_agent=caller_agent,
-                )
+                ),
+                run_id=run_id,
             )
             return McpToolEnvelope(
                 ok=True,
@@ -579,6 +597,7 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
         target_status: str,
         reason: str,
         caller_agent: str = "operations",
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         start = time.perf_counter()
         try:
@@ -588,7 +607,8 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
                     target_status=WorkorderStatus(target_status),
                     reason=reason,
                     caller_agent=caller_agent,
-                )
+                ),
+                run_id=run_id,
             )
             return McpToolEnvelope(
                 ok=True,
@@ -611,6 +631,7 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
         severity: str = AlertSeverity.CRITICAL.value,
         estimated_downtime_minutes: int | None = None,
         caller_agent: str = "operations",
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         start = time.perf_counter()
         try:
@@ -621,7 +642,8 @@ def build_workorder_mcp_server(service: WorkorderMcpService) -> Any:
                     severity=AlertSeverity(severity),
                     estimated_downtime_minutes=estimated_downtime_minutes,
                     caller_agent=caller_agent,
-                )
+                ),
+                run_id=run_id,
             )
             return McpToolEnvelope(
                 ok=True,

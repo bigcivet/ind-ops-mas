@@ -98,10 +98,16 @@ def _apply_sqlite_dos_limits(conn: sqlite3.Connection) -> None:
 def open_readonly_sqlite_connection(db_path: str | Path) -> sqlite3.Connection:
     """Open a hardened SQLite connection in read-only URI mode with runtime authorizer.
 
+    Only existing file-backed SQLite databases are supported (in-memory ``:memory:``
+    and non-existent paths are rejected). The VM progress guard (``step_counter``)
+    accumulates across the lifetime of the returned connection, so callers should
+    open a dedicated connection per query (as ``execute_readonly_sql`` does).
+
     Defense-in-depth layers applied on the connection:
     1. Read-only URI mode (``file:<path>?mode=ro``) refusing file creation or writes.
     2. ``PRAGMA query_only = ON``.
-    3. Connection-level DoS limits (``setlimit`` when supported) + VM progress cap.
+    3. Connection-level DoS limits (``setlimit`` when supported) + connection-scoped
+       VM progress cap (``step_counter``).
     4. ``set_authorizer`` allowing only ``SQLITE_SELECT``, ``SQLITE_READ`` (non-``sqlite_*``),
        and safe ``SQLITE_FUNCTION``.
     """
@@ -381,27 +387,31 @@ class TelemetryMcpService:
         iso_penalty = max(0.0, (iso_score - 0.55) * 35.0)
         health_score = round(max(0.0, min(100.0, assessment.health_score - iso_penalty)), 2)
 
-        parts: list[str] = []
-        if device.status == DeviceStatus.OFFLINE.value:
-            parts.append("设备处于 offline 状态（通信中断）")
-        if assessment.breaches:
-            breached_names = "、".join(
-                f"{b.metric_name}={b.metric_value}(阈值 {b.threshold_value})"
-                for b in assessment.breaches
-            )
-            parts.append(f"阈值越限指标：{breached_names}")
-        if stat_deviations:
-            parts.append(
-                f"孤立统计偏离特征：{', '.join(stat_deviations)}（孤立异常分 {iso_score:.2f}）"
-            )
-        if not parts:
+        if not is_anomaly:
             summary = (
                 f"设备 {device.device_id} 近 {len(rows)} 条遥测运行平稳，各项指标均在额定阈值内"
                 f"（温度 {latest.temperature:.1f}°C、振动 {latest.vibration:.2f} mm/s、"
                 f"电流 {latest.current:.1f} A、转速 {latest.rpm:.0f} RPM），"
-                f"综合健康分 {health_score:.1f}，孤立异常分 {iso_score:.2f}。"
+                f"综合健康分 {health_score:.1f}，孤立评分 {iso_score:.2f}。"
             )
+            if stat_deviations:
+                summary += (
+                    f"（存在轻度统计波动：{', '.join(stat_deviations)}，未达到告警阈值，建议持续观察。）"
+                )
         else:
+            parts: list[str] = []
+            if device.status == DeviceStatus.OFFLINE.value:
+                parts.append("设备处于 offline 状态（通信中断）")
+            if assessment.breaches:
+                breached_names = "、".join(
+                    f"{b.metric_name}={b.metric_value}(阈值 {b.threshold_value})"
+                    for b in assessment.breaches
+                )
+                parts.append(f"阈值越限指标：{breached_names}")
+            if stat_deviations:
+                parts.append(
+                    f"孤立统计偏离特征：{', '.join(stat_deviations)}（孤立异常分 {iso_score:.2f}）"
+                )
             summary = (
                 f"设备 {device.device_id} 检测到{severity.value}级异常（近 {len(rows)} 条窗口异常占比 "
                 f"{window_anomaly_ratio * 100:.0f}%，健康分 {health_score:.1f}）："

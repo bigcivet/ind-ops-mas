@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -54,6 +55,15 @@ _TOOLS_BY_SERVER: Final[dict[McpServerName, list[str]]] = {
     server: [spec.tool_name for spec in MCP_TOOL_CATALOG if spec.server == server]
     for server in McpServerName
 }
+
+
+_WRITE_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "draft_workorder",
+        "request_status_change",
+        "request_shutdown_advice",
+    }
+)
 
 
 class McpServerDisabledError(RuntimeError):
@@ -130,6 +140,14 @@ class McpToolGateway:
     ) -> None:
         self._session_factory = session_factory
         self._lock = threading.RLock()
+        self._ctx_trace_id: ContextVar[str | None] = ContextVar(
+            f"ind_ops_mcp_trace_id_{id(self)}",
+            default=None,
+        )
+        self._ctx_caller_agent: ContextVar[str | None] = ContextVar(
+            f"ind_ops_mcp_caller_agent_{id(self)}",
+            default=None,
+        )
         self._telemetry = TelemetryMcpService(session_factory)
         self._knowledge = KnowledgeMcpService(sop_dir=sop_dir)
         self._workorder = WorkorderMcpService(session_factory)
@@ -232,13 +250,30 @@ class McpToolGateway:
             McpServerName.WORKORDER.value: build_workorder_mcp_server(self._workorder),
         }
 
+    def set_call_context(
+        self,
+        trace_id: str | None = None,
+        caller_agent: str | None = None,
+    ) -> None:
+        """Set context-local default ``trace_id`` and ``caller_agent`` for subsequent tool calls."""
+        self._ctx_trace_id.set(trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None)
+        self._ctx_caller_agent.set(
+            caller_agent.strip()
+            if isinstance(caller_agent, str) and caller_agent.strip()
+            else None
+        )
+
+    def clear_call_context(self) -> None:
+        """Clear context-local ``trace_id`` and ``caller_agent`` defaults."""
+        self.set_call_context(trace_id=None, caller_agent=None)
+
     def call_tool(
         self,
         tool_name: str,
         arguments: Mapping[str, Any] | BaseModel | None = None,
         *,
         server_name: McpServerName | str | None = None,
-        caller_agent: str = "system",
+        caller_agent: str | None = None,
         trace_id: str | None = None,
         run_id: str | None = None,
     ) -> McpToolEnvelope[Any]:
@@ -253,8 +288,26 @@ class McpToolGateway:
             if requested_server != expected_server:
                 raise McpToolNotFoundError(tool_name, requested_server)
 
-        resolved_trace_id = trace_id or f"trace-{uuid.uuid4().hex[:12]}"
-        args_json = _serialize_arguments(arguments)
+        explicit_caller = (
+            caller_agent.strip()
+            if isinstance(caller_agent, str) and caller_agent.strip()
+            else None
+        )
+        ctx_caller = self._ctx_caller_agent.get()
+        override_caller = explicit_caller or ctx_caller
+        resolved_caller = override_caller or self._extract_argument_caller(arguments, tool_name)
+        resolved_trace_id = (
+            (trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None)
+            or self._ctx_trace_id.get()
+            or f"trace-{uuid.uuid4().hex[:12]}"
+        )
+
+        effective_arguments = (
+            self._override_caller_agent(arguments, override_caller)
+            if override_caller is not None and tool_name in _WRITE_TOOL_NAMES
+            else arguments
+        )
+        args_json = _serialize_arguments(effective_arguments)
         start = time.perf_counter()
 
         # Hot-plug gate check
@@ -264,7 +317,7 @@ class McpToolGateway:
             self._write_audit_log(
                 trace_id=resolved_trace_id,
                 server_name=expected_server.value,
-                caller_agent=caller_agent,
+                caller_agent=resolved_caller,
                 tool_name=tool_name,
                 arguments_json=args_json,
                 ok=False,
@@ -276,8 +329,8 @@ class McpToolGateway:
         try:
             data = self._dispatch_tool(
                 tool_name=tool_name,
-                arguments=arguments,
-                caller_agent=caller_agent,
+                arguments=effective_arguments,
+                caller_agent=resolved_caller,
                 trace_id=resolved_trace_id,
                 run_id=run_id,
             )
@@ -285,7 +338,7 @@ class McpToolGateway:
             self._write_audit_log(
                 trace_id=resolved_trace_id,
                 server_name=expected_server.value,
-                caller_agent=caller_agent,
+                caller_agent=resolved_caller,
                 tool_name=tool_name,
                 arguments_json=args_json,
                 ok=True,
@@ -305,7 +358,7 @@ class McpToolGateway:
             self._write_audit_log(
                 trace_id=resolved_trace_id,
                 server_name=expected_server.value,
-                caller_agent=caller_agent,
+                caller_agent=resolved_caller,
                 tool_name=tool_name,
                 arguments_json=args_json,
                 ok=False,
@@ -350,7 +403,7 @@ class McpToolGateway:
             return self._workorder.get_workorder_detail(arguments or {})
 
         # Workorder MCP (controlled writes; gateway records the single authoritative AuditLog)
-        payload = self._inject_caller_agent(arguments, caller_agent)
+        payload = self._override_caller_agent(arguments, caller_agent)
         if tool_name == "draft_workorder":
             return self._workorder.draft_workorder(
                 payload,
@@ -376,15 +429,30 @@ class McpToolGateway:
         raise McpToolNotFoundError(tool_name)
 
     @staticmethod
-    def _inject_caller_agent(
+    def _extract_argument_caller(
+        arguments: Mapping[str, Any] | BaseModel | None,
+        tool_name: str,
+    ) -> str:
+        raw_caller: Any = None
+        if isinstance(arguments, BaseModel):
+            raw_caller = getattr(arguments, "caller_agent", None)
+        elif isinstance(arguments, Mapping):
+            raw_caller = arguments.get("caller_agent")
+        if isinstance(raw_caller, str) and raw_caller.strip():
+            return raw_caller.strip()
+        return "operations" if tool_name in _WRITE_TOOL_NAMES else "system"
+
+    @staticmethod
+    def _override_caller_agent(
         arguments: Mapping[str, Any] | BaseModel | None,
         caller_agent: str,
     ) -> Mapping[str, Any] | BaseModel:
         if isinstance(arguments, BaseModel):
+            if hasattr(arguments, "caller_agent"):
+                return arguments.model_copy(update={"caller_agent": caller_agent})
             return arguments
         data = dict(arguments) if arguments is not None else {}
-        if "caller_agent" not in data and caller_agent and caller_agent != "system":
-            data["caller_agent"] = caller_agent
+        data["caller_agent"] = caller_agent
         return data
 
     def _write_audit_log(

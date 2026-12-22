@@ -21,6 +21,7 @@ from ind_ops_mas.contracts import (
     ApprovalStatus,
     DeviceStatus,
     DeviceStatusPayload,
+    DraftWorkorderInput,
     McpServerName,
     MqttChannel,
     PendingApprovalResult,
@@ -888,3 +889,284 @@ def test_readonly_sql_benign_literals_succeed_end_to_end(tmp_path: Path) -> None
         assert len(rows) == 5
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 7. Reviewer P1/P2 Hardening & Stage 3 Integration Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cross_device_alert_id_rejected_by_ingestor_and_draft_workorder(tmp_path: Path) -> None:
+    _, session_factory, engine = _make_db(tmp_path, "cross_device_alert.db")
+    try:
+        ingestor = MqttTelemetryIngestor(session_factory)
+        cnc_topic = build_mqtt_topic("line-a", "cnc-01", MqttChannel.ALERT)
+        pump_topic = build_mqtt_topic("line-a", "pump-01", MqttChannel.ALERT)
+
+        cnc_alert = AlertEventPayload(
+            alert_id="alert-owned-by-cnc",
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.WARNING,
+            category="over_temperature",
+            message="CNC-01 主轴温升预警",
+        )
+        ingestor.ingest_to_db(cnc_topic, cnc_alert)
+
+        # P1-1: Another device attempting to overwrite the same alert_id must fail
+        spoofed_pump_alert = AlertEventPayload(
+            alert_id="alert-owned-by-cnc",
+            device_id="pump-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="over_temperature",
+            message="尝试跨设备覆盖 cnc-01 告警",
+        )
+        with pytest.raises(ValueError, match="belongs to device"):
+            ingestor.ingest_to_db(pump_topic, spoofed_pump_alert)
+
+        with session_factory() as session:
+            persisted = session.scalar(select(Alert).where(Alert.alert_id == "alert-owned-by-cnc"))
+            assert persisted is not None
+            assert persisted.device_id == "cnc-01"
+            assert persisted.severity == AlertSeverity.WARNING.value
+            assert "CNC-01" in persisted.message
+
+        # P1-2: draft_workorder with alert_id belonging to another device fails cleanly without DB writes
+        gw = McpToolGateway(session_factory)
+        env = gw.call_tool(
+            "draft_workorder",
+            {
+                "device_id": "pump-01",
+                "alert_id": "alert-owned-by-cnc",
+                "title": "误关联他机告警的草稿工单",
+                "description": "此工单尝试关联属于 cnc-01 的告警，必须被拒绝。",
+                "priority": "high",
+            },
+            caller_agent="operations",
+            trace_id="tr-cross-alert",
+        )
+        assert env.ok is False
+        assert env.data is None
+        assert env.error is not None and "belongs to device" in env.error
+
+        with session_factory() as session:
+            assert session.scalar(select(func.count(Workorder.workorder_id))) == 0
+            assert session.scalar(select(func.count(ApprovalRequest.approval_id))) == 0
+    finally:
+        engine.dispose()
+
+
+def test_detect_device_anomaly_mild_deviation_summary_consistent(tmp_path: Path) -> None:
+    _, session_factory, engine = _make_db(tmp_path, "mild_dev.db")
+    try:
+        base = datetime(2026, 12, 22, 16, 0, 0, tzinfo=timezone.utc)
+        with session_factory() as session:
+            for idx in range(6):
+                session.add(
+                    TelemetryRecord(
+                        device_id="motor-01",
+                        ts=base + timedelta(seconds=idx * 10),
+                        temperature=60.0,
+                        vibration=2.5,
+                        current=28.0,
+                        rpm=1480.0,
+                        health_score=98.0,
+                        is_anomaly=False,
+                    )
+                )
+            # Single-metric mild jump (z ~ 4.0 -> stat_deviations non-empty),
+            # while composite iso_score stays < 0.72 and all values remain well below thresholds.
+            session.add(
+                TelemetryRecord(
+                    device_id="motor-01",
+                    ts=base + timedelta(seconds=70),
+                    temperature=66.0,
+                    vibration=2.5,
+                    current=28.0,
+                    rpm=1480.0,
+                    health_score=95.0,
+                    is_anomaly=False,
+                )
+            )
+            session.commit()
+
+        svc = TelemetryMcpService(session_factory)
+        det = svc.detect_device_anomaly({"device_id": "motor-01", "window_size": 7})
+        assert det.is_anomaly is False
+        assert det.severity == AlertSeverity.INFO
+        assert "运行平稳" in det.summary
+        assert "检测到info级异常" not in det.summary
+        assert "级异常" not in det.summary
+    finally:
+        engine.dispose()
+
+
+def test_request_status_change_blocks_self_transition_and_pending_rollback(tmp_path: Path) -> None:
+    _, session_factory, engine = _make_db(tmp_path, "status_guard.db")
+    try:
+        svc = WorkorderMcpService(session_factory)
+        draft = svc.draft_workorder(
+            {
+                "device_id": "cnc-01",
+                "title": "测试工单状态迁移护栏",
+                "description": "验证同态迁移与非法回退 pending_approval 被严格拦截。",
+            }
+        )
+        wo_id = draft.target_id
+
+        # 1. Same-state transition pending_approval -> pending_approval must fail
+        with pytest.raises(ValueError, match="same-state transition"):
+            svc.request_status_change(
+                {
+                    "workorder_id": wo_id,
+                    "target_status": WorkorderStatus.PENDING_APPROVAL,
+                    "reason": "重复提交 pending_approval 状态",
+                }
+            )
+
+        # Simulate human approval moving workorder to approved
+        with session_factory() as session:
+            row = session.scalar(select(Workorder).where(Workorder.workorder_id == wo_id))
+            assert row is not None
+            row.status = WorkorderStatus.APPROVED.value
+            session.commit()
+
+        # 2. Same-state transition approved -> approved must fail
+        with pytest.raises(ValueError, match="same-state transition"):
+            svc.request_status_change(
+                {
+                    "workorder_id": wo_id,
+                    "target_status": WorkorderStatus.APPROVED,
+                    "reason": "重复迁移至 approved",
+                }
+            )
+
+        # 3. Illegal rollback approved -> pending_approval must fail
+        with pytest.raises(ValueError, match="back to 'pending_approval'"):
+            svc.request_status_change(
+                {
+                    "workorder_id": wo_id,
+                    "target_status": WorkorderStatus.PENDING_APPROVAL,
+                    "reason": "尝试回退到 pending_approval",
+                }
+            )
+
+        # 4. Valid transition approved -> in_progress succeeds without mutating DB status
+        ok_res = svc.request_status_change(
+            {
+                "workorder_id": wo_id,
+                "target_status": WorkorderStatus.IN_PROGRESS,
+                "reason": "维修班组已到场，申请进入执行中状态。",
+            }
+        )
+        assert ok_res.status == "pending_approval"
+        with session_factory() as session:
+            row = session.scalar(select(Workorder).where(Workorder.workorder_id == wo_id))
+            assert row is not None
+            assert row.status == WorkorderStatus.APPROVED.value
+    finally:
+        engine.dispose()
+
+
+def test_mcp_gateway_caller_agent_consistency_and_set_call_context(tmp_path: Path) -> None:
+    _, session_factory, engine = _make_db(tmp_path, "gateway_ctx.db")
+    try:
+        gw = McpToolGateway(session_factory)
+
+        # 1. Explicit caller_agent overrides BaseModel.caller_agent so audit_logs & approval_requests match
+        model_input = DraftWorkorderInput(
+            device_id="cnc-01",
+            title="校验 Pydantic 入参 caller_agent 覆盖",
+            description="显式 caller_agent 应覆盖 BaseModel 中的 caller_agent 字段。",
+            priority=WorkorderPriority.MEDIUM,
+            caller_agent="spoofed-agent",
+        )
+        env1 = gw.call_tool(
+            "draft_workorder",
+            model_input,
+            caller_agent="coordinator",
+            trace_id="tr-override-model",
+        )
+        assert env1.ok is True
+        appr1_id = env1.data.approval_id
+        wo1_id = env1.data.target_id
+
+        with session_factory() as session:
+            appr1 = session.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.approval_id == appr1_id)
+            )
+            wo1 = session.scalar(select(Workorder).where(Workorder.workorder_id == wo1_id))
+            audit1 = session.scalar(select(AuditLog).where(AuditLog.trace_id == "tr-override-model"))
+            assert appr1 is not None and wo1 is not None and audit1 is not None
+            assert appr1.caller_agent == "coordinator"
+            assert wo1.created_by_agent == "coordinator"
+            assert audit1.caller_agent == "coordinator"
+
+        # 2. set_call_context propagates default trace_id & caller_agent across read and write calls
+        gw.set_call_context(trace_id="tr-stage3-shared", caller_agent="operations")
+        env_read = gw.call_tool("list_devices", {})
+        env_write = gw.call_tool(
+            "request_shutdown_advice",
+            {
+                "device_id": "cnc-01",
+                "reason": "联调上下文传播校验：建议受控停机。",
+                "caller_agent": "other-agent",
+            },
+        )
+        assert env_read.ok is True
+        assert env_write.ok is True
+        appr2_id = env_write.data.approval_id
+
+        with session_factory() as session:
+            ctx_audits = list(
+                session.scalars(
+                    select(AuditLog)
+                    .where(AuditLog.trace_id == "tr-stage3-shared")
+                    .order_by(AuditLog.id.asc())
+                ).all()
+            )
+            assert len(ctx_audits) == 2
+            assert all(a.caller_agent == "operations" for a in ctx_audits)
+            appr2 = session.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.approval_id == appr2_id)
+            )
+            assert appr2 is not None
+            assert appr2.caller_agent == "operations"
+
+        # 3. clear_call_context resets defaults cleanly
+        gw.clear_call_context()
+        env_after = gw.call_tool("list_devices", {})
+        assert env_after.ok is True
+        with session_factory() as session:
+            latest_audit = session.scalar(select(AuditLog).order_by(AuditLog.id.desc()))
+            assert latest_audit is not None
+            assert latest_audit.trace_id != "tr-stage3-shared"
+            assert latest_audit.caller_agent == "system"
+    finally:
+        engine.dispose()
+
+
+def test_knowledge_mcp_skips_outside_symlink_if_supported(tmp_path: Path) -> None:
+    sop_dir = tmp_path / "sop_docs"
+    sop_dir.mkdir()
+    outside_file = tmp_path / "secret_outside.md"
+    outside_file.write_text("# Secret\n\n## 1.0 Leak\nConfidential outside text.", encoding="utf-8")
+    valid_file = sop_dir / "valid_sop.md"
+    valid_file.write_text("# Valid SOP\n\n## 1.0 Normal\n主轴温度排查步骤。", encoding="utf-8")
+
+    link_path = sop_dir / "escaped.md"
+    try:
+        link_path.symlink_to(outside_file)
+    except OSError:
+        # Windows without developer mode / symlink privilege: verify valid doc still loads
+        svc = KnowledgeMcpService(sop_dir=sop_dir)
+        assert svc.chunk_count == 1
+        return
+
+    svc = KnowledgeMcpService(sop_dir=sop_dir)
+    res = svc.search_sop_docs({"query": "Confidential outside text", "top_k": 3})
+    assert res.total == 0
+    ok_res = svc.search_sop_docs({"query": "主轴温度", "top_k": 3})
+    assert ok_res.total == 1
+    assert ok_res.results[0].doc_name == "valid_sop.md"
