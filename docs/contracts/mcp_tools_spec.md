@@ -5,7 +5,7 @@
 
 ## 1. 统一响应信封 `McpToolEnvelope[T]`
 
-所有 3 个 MCP Server 的全部工具调用必须返回统一信封结构：
+所有 3 个 MCP Server 的全部工具调用必须返回统一信封结构（配置 `extra="forbid", allow_inf_nan=False`）：
 
 | 字段 | 类型 | 约束 | 说明 |
 | --- | --- | --- | --- |
@@ -50,17 +50,22 @@
 - `request_shutdown_advice`：`RequestShutdownAdviceInput` -> `PendingApprovalResult`
 
 **不可绕过红线约束（`PendingApprovalResult`）**：
+- 模型配置 `ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)`：实例化后**不可原地修改**字段，且自动拒绝纯空白 `approval_id`、`target_id`、`summary`。
 - `status: Literal["pending_approval"]`（禁止直接返回 `approved` 或 `in_progress`）
 - `requires_human_approval: Literal[True]`（禁止设置为 `False`）
 - `approval_id: str`（对应写入 `approval_requests` 表的审批单号）
 - `action_type`: `draft_workorder` / `request_status_change` / `request_shutdown_advice`
-- `target_id: str`、`summary: str`、`created_at: datetime`
+- **`target_id` 唯一冻结语义**：
+  - `draft_workorder`：新创建的草稿工单 ID（`workorder_id`，如 `"wo-001"`，写入 `workorders` 表且 `status="pending_approval"`，`payload_json` 保存完整草稿字段）；
+  - `request_status_change`：待变更状态的已有工单 ID（`workorder_id`，如 `"wo-001"`）；
+  - `request_shutdown_advice`：建议停机的设备 ID（`device_id`，如 `"cnc-01"`）。
 
 ## 3. 只读 SQL 安全护栏（`validate_readonly_sql`）
 
 任何通过只读 SQL 通道查询本地 SQLite 的工具必须先经过 `validate_readonly_sql(sql: str, max_limit: int = 50) -> str` 校验：
 
-1. **语句白名单**：仅允许单条 `SELECT` 或 `WITH` 开头语句，拒绝空字符串与注释（`--`、`/*`、`*/`）。
-2. **多语句拦截**：允许至多一个末尾分号并自动剥离，语句内部出现任何分号即抛出 `SqlGuardrailError`。
-3. **写操作与危险指令黑名单**：通过词边界正则拦截 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`REPLACE`、`ATTACH`、`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`TRIGGER`、`EXEC`、`EXECUTE`、`LOAD_EXTENSION`（不会误杀 `created_at` / `updated_at` 等正常列名）。
-4. **行数硬上限**：缺失外层 `LIMIT` 时自动追加 `LIMIT 50`；外层 `LIMIT > 50` 时强制改写为 `LIMIT 50`；非法/非正数 `LIMIT` 直接报错拦截。
+1. **严格参数类型**：`max_limit` 必须为 `1..50` 的严格 `int`，显式拒绝 `bool`（防止 `max_limit=True` 绕过）。
+2. **词法与括号深度扫描**：单遍扫描并安全掩码单引号字符串字面量（正确处理 `''` 转义）及合法引号标识符，避免误杀合法运维查询字面量（如 `WHERE message LIKE '%limit%'`、`'%update%'`、`'%replace bearing%'`、`name = 'cnc--01'`、`name = 'a;b'`）；同时拦截任何未闭合引号/括号及带引号的 SQLite 系统元数据/PRAGMA 标识符。
+3. **禁止注释与多语句**：对非字面量部分严格拦截 `--`、`/*`、`*/` 注释；允许至多一个末尾分号并剥离，语句内部任何分号抛出 `SqlGuardrailError`。
+4. **白名单与扩展黑名单**：仅允许单条 `SELECT` 或 `WITH` 语句；拦截 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`REPLACE`、`ATTACH`、`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`TRIGGER`、`EXEC`、`EXECUTE`、`LOAD_EXTENSION`、`RECURSIVE`、`EXPLAIN`、`ANALYZE`、`SAVEPOINT`、`BEGIN`、`COMMIT`、`ROLLBACK`、`ZEROBLOB`、`RANDOMBLOB`，并拦截所有表值 PRAGMA 函数（`\bPRAGMA_[A-Z0-9_]+\b`）及 SQLite 元数据表（`\bSQLITE_(MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)\b`）。
+5. **括号深度 0 层外层 `LIMIT` 校验**：仅允许括号深度 0 层的纯正整数字面量 `LIMIT n [OFFSET k]`；拒绝 `LIMIT (100)`、`LIMIT 80 OFFSET (0)`、`LIMIT 1, 100`、`LIMIT -1`、`LIMIT 0` 及表达式/多外层 `LIMIT`；无外层 `LIMIT` 时自动追加 `LIMIT {max_limit}`，超出 `max_limit` 时强制收紧为 `LIMIT {max_limit}`（保留合法整数 `OFFSET k`）。

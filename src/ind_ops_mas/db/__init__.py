@@ -10,6 +10,7 @@ from ind_ops_mas.db.models import (
     Base,
     Device,
     TelemetryRecord,
+    UTCDateTime,
     Workorder,
 )
 from ind_ops_mas.db.seed import SAMPLE_DEVICES, seed_sample_devices
@@ -24,6 +25,7 @@ __all__ = [
     "Base",
     "Device",
     "TelemetryRecord",
+    "UTCDateTime",
     "Workorder",
     "create_db_engine",
     "get_session_factory",

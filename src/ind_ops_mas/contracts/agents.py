@@ -49,6 +49,14 @@ class ToolInvocationRecord(BaseModel):
     latency_ms: float = Field(ge=0.0)
     ts: datetime = Field(default_factory=utc_now)
 
+    @model_validator(mode="after")
+    def _validate_ok_error_consistency(self) -> ToolInvocationRecord:
+        if self.ok and self.error_message is not None:
+            raise ValueError("error_message must be None when ok is True.")
+        if not self.ok and (self.error_message is None or not self.error_message.strip()):
+            raise ValueError("error_message must be a non-empty string when ok is False.")
+        return self
+
 
 class AgentStepTrace(BaseModel):
     """Single step trace emitted by a role agent during orchestration."""
@@ -83,9 +91,13 @@ class CollaborationRequest(BaseModel):
 
 
 class CollaborationState(BaseModel):
-    """Mutable state carried through the deterministic multi-agent state machine."""
+    """Mutable state carried through the deterministic multi-agent state machine.
 
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    ``steps`` and ``tool_invocations`` are stored as immutable tuples so callers cannot
+    silently bypass ``max_steps`` via in-place ``list.append(...)``.
+    """
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, allow_inf_nan=False)
 
     run_id: str = Field(min_length=3, max_length=64)
     query: str = Field(min_length=1, max_length=2000)
@@ -94,8 +106,8 @@ class CollaborationState(BaseModel):
     step_count: int = Field(default=0, ge=0, le=MAX_AGENT_STEPS)
     max_steps: int = Field(default=MAX_AGENT_STEPS, ge=1, le=MAX_AGENT_STEPS)
     offline_fallback: bool = False
-    steps: list[AgentStepTrace] = Field(default_factory=list)
-    tool_invocations: list[ToolInvocationRecord] = Field(default_factory=list)
+    steps: tuple[AgentStepTrace, ...] = Field(default=())
+    tool_invocations: tuple[ToolInvocationRecord, ...] = Field(default=())
     citations: list[SopDocChunk] = Field(default_factory=list)
     pending_approvals: list[PendingApprovalResult] = Field(default_factory=list)
     finished: bool = False
@@ -116,22 +128,29 @@ class CollaborationState(BaseModel):
         return self
 
     def record_step(self, trace: AgentStepTrace) -> None:
-        """Append a step trace while enforcing the hard ``max_steps <= 6`` ceiling."""
+        """Append a step trace while enforcing agent turn, sequence, and ``max_steps <= 6``."""
         if self.finished:
             raise MaxStepsExceededError("Cannot record a step after collaboration has finished.")
         if self.step_count + 1 > self.max_steps or len(self.steps) + 1 > self.max_steps:
             raise MaxStepsExceededError(
                 f"Step limit exceeded: max_steps={self.max_steps} (hard limit {MAX_AGENT_STEPS})."
             )
+        if trace.agent != self.current_agent:
+            raise ValueError(
+                f"Expected step from current_agent={self.current_agent.value!r}, "
+                f"got {trace.agent.value!r}."
+            )
         expected_index = self.step_count + 1
         if trace.step_index != expected_index:
             raise ValueError(
                 f"Expected step_index={expected_index}, got step_index={trace.step_index}."
             )
-        self.steps.append(trace)
-        self.tool_invocations.extend(trace.tool_calls)
+        self.steps = (*self.steps, trace)
+        self.tool_invocations = (*self.tool_invocations, *trace.tool_calls)
         self.step_count = expected_index
-        if trace.next_agent is not None:
+        if trace.next_agent is None:
+            self.finished = True
+        else:
             self.current_agent = trace.next_agent
 
 

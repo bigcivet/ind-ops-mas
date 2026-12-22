@@ -1,16 +1,33 @@
-"""Database engine creation, SQLite PRAGMA setup, and table initialization."""
+"""Database engine creation, SQLite PRAGMA setup, append-only triggers, and table init."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from ind_ops_mas.config import get_settings
 from ind_ops_mas.db.models import Base
+
+_SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
+    BEFORE UPDATE ON audit_logs
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_delete
+    BEFORE DELETE ON audit_logs
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_logs is append-only');
+    END;
+    """,
+)
 
 
 def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
@@ -47,9 +64,13 @@ def create_db_engine(db_url: str | None = None, *, echo: bool = False) -> Engine
 
 
 def init_db(db_url: str | None = None, *, echo: bool = False) -> Engine:
-    """Initialize all 7 core tables in the target database and return the Engine."""
+    """Initialize all 7 core tables and SQLite append-only audit triggers."""
     engine = create_db_engine(db_url, echo=echo)
     Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            for trigger_ddl in _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS:
+                conn.execute(text(trigger_ddl))
     return engine
 
 

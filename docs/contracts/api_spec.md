@@ -21,6 +21,8 @@
 
 ## 2. 关键接口报文示例
 
+> **`target_id` 唯一冻结语义**：`draft_workorder` 指向新创建的草稿工单 ID（如 `"wo-20261222-001"`）；`request_status_change` 指向已有工单 ID；`request_shutdown_advice` 指向目标设备 ID（如 `"cnc-01"`）。
+
 ### 2.1 `POST /api/agents/collaborate`
 
 请求：
@@ -40,10 +42,10 @@
   "run_id": "run-20261222-001",
   "query": "cnc-01 温度和振动异常升高，请诊断根因并起草维修工单",
   "mode": "multi_agent",
-  "step_count": 4,
+  "step_count": 3,
   "max_steps": 6,
   "offline_fallback": true,
-  "final_answer": "诊断显示 cnc-01 主轴温度与振动越限，疑似轴承润滑不足；已依据 SOP 起草维修工单并进入人工审批队列。",
+  "final_answer": "诊断显示 cnc-01 主轴温度与振动越限，疑似轴承润滑不足；已依据 SOP 起草维修工单 wo-20261222-001 并进入人工审批队列。",
   "route": [],
   "citations": [
     {
@@ -59,8 +61,8 @@
       "approval_id": "appr-20261222-001",
       "requires_human_approval": true,
       "action_type": "draft_workorder",
-      "target_id": "cnc-01",
-      "summary": "为 cnc-01 创建主轴轴承润滑与振动排查工单（高优先级）",
+      "target_id": "wo-20261222-001",
+      "summary": "为 cnc-01 创建主轴轴承润滑与振动排查草稿工单 wo-20261222-001（高优先级）",
       "created_at": "2026-12-22T08:05:00Z"
     }
   ],
@@ -69,9 +71,11 @@
 }
 ```
 
+> `GET /api/agents/runs/{run_id}` 返回 `AgentRunDetailResponse`，强制校验 `step_count <= max_steps` 且 `len(route) == step_count`，可直接由 `agent_runs` 表的 `route_json`、`citations_json`、`pending_approvals_json` 无损还原。
+
 ### 2.2 `POST /api/approvals/{approval_id}/decision`
 
-请求（`ApprovalDecisionRequest`）：
+请求（`ApprovalDecisionRequest`，自动去除首尾空白并拒绝纯空白 `reviewer`）：
 ```json
 {
   "decision": "approved",
@@ -86,7 +90,7 @@
   "approval_id": "appr-20261222-001",
   "status": "approved",
   "action_type": "draft_workorder",
-  "target_id": "cnc-01",
+  "target_id": "wo-20261222-001",
   "reviewer": "ops-engineer-01",
   "review_comment": "确认现场温升告警属实，批准下发维修工单。",
   "decided_at": "2026-12-22T08:06:12Z",
@@ -114,3 +118,27 @@
   "updated_at": "2026-12-22T08:10:00Z"
 }
 ```
+
+## 3. 统一错误响应模型与标准状态码（已冻结）
+
+所有非 `2xx` 接口异常必须返回统一结构 `ApiErrorResponse`：
+
+```json
+{
+  "ok": false,
+  "error_code": "APPROVAL_ALREADY_DECIDED",
+  "message": "Approval appr-20261222-001 has already been approved and cannot be decided again.",
+  "detail": {
+    "approval_id": "appr-20261222-001",
+    "current_status": "approved"
+  },
+  "trace_id": "trace-20261222-099"
+}
+```
+
+| HTTP 状态码 | 场景说明 | 典型 `error_code` |
+| --- | --- | --- |
+| `400 Bad Request` / `422 Unprocessable Entity` | 参数校验失败、非法正则 ID、超出 `max_steps <= 6` 护栏或纯空白必填项 | `VALIDATION_ERROR` / `GUARDRAIL_VIOLATION` |
+| `404 Not Found` | 目标 `device_id`、`run_id`、`approval_id` 或 `server_name` 不存在 | `RESOURCE_NOT_FOUND` |
+| `409 Conflict` | 审批单已处于 `approved` 或 `rejected` 终态，拒绝重复审批决策（防重入） | `APPROVAL_ALREADY_DECIDED` |
+| `503 Service Unavailable` | 请求所依赖的 MCP Server 处于热插拔禁用状态，拒绝调用；或未配置 API Key 且禁用了离线兜底 | `MCP_SERVER_DISABLED` / `LLM_UNAVAILABLE` |

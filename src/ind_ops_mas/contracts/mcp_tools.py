@@ -34,91 +34,234 @@ _FORBIDDEN_SQL_KEYWORDS: Final[re.Pattern[str]] = re.compile(
     r"\b("
     r"INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|"
     r"ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|TRIGGER|"
-    r"EXEC|EXECUTE|LOAD_EXTENSION"
+    r"EXEC|EXECUTE|LOAD_EXTENSION|"
+    r"RECURSIVE|EXPLAIN|ANALYZE|SAVEPOINT|BEGIN|COMMIT|ROLLBACK|"
+    r"ZEROBLOB|RANDOMBLOB"
     r")\b",
+    flags=re.IGNORECASE,
+)
+_FORBIDDEN_PRAGMA_TVF: Final[re.Pattern[str]] = re.compile(
+    r"\bPRAGMA_[A-Z0-9_]+\b",
+    flags=re.IGNORECASE,
+)
+_FORBIDDEN_SQLITE_META: Final[re.Pattern[str]] = re.compile(
+    r"\bSQLITE_(MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)\b",
+    flags=re.IGNORECASE,
+)
+_FORBIDDEN_IDENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:PRAGMA_[A-Z0-9_]+|SQLITE_(?:MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA))$",
     flags=re.IGNORECASE,
 )
 _SELECT_OR_WITH_START: Final[re.Pattern[str]] = re.compile(
     r"^(SELECT|WITH)\b",
     flags=re.IGNORECASE,
 )
-_SQL_COMMENT_PATTERN: Final[re.Pattern[str]] = re.compile(r"(--|/\*|\*/)")
-_LIMIT_OFFSET_COMMA: Final[re.Pattern[str]] = re.compile(
-    r"\bLIMIT\s+(\d+)\s*,\s*(\d+)\s*$",
+_LIMIT_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\bLIMIT\b", flags=re.IGNORECASE)
+_OFFSET_WORD_RE: Final[re.Pattern[str]] = re.compile(r"\bOFFSET\b", flags=re.IGNORECASE)
+_STRICT_OUTER_LIMIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^LIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?$",
     flags=re.IGNORECASE,
 )
-_LIMIT_STANDARD: Final[re.Pattern[str]] = re.compile(
-    r"\bLIMIT\s+(\d+)(?:\s+OFFSET\s+(\d+))?\s*$",
-    flags=re.IGNORECASE,
-)
-_OUTER_LIMIT_KEYWORD: Final[re.Pattern[str]] = re.compile(
-    r"\bLIMIT\b(?!.*\))",
-    flags=re.IGNORECASE | re.DOTALL,
-)
+
+
+def _scan_and_mask_sql(sql: str) -> tuple[str, list[int]]:
+    """Lexically scan SQL, mask string/identifier literals, reject comments, and track paren depth.
+
+    Returns ``(masked_sql, paren_depths)`` with exact 1:1 character index alignment to ``sql``.
+    Inside single-quoted literals (handling ``''`` escapes) and safe quoted identifiers
+    (``"..."``, `` `...` ``, ``[...]``), interior characters are replaced by spaces so benign
+    values such as ``'%limit%'`` or ``'cnc--01'`` do not trigger false positives, while quoted
+    SQLite metadata/PRAGMA identifiers remain blocked.
+    """
+    n = len(sql)
+    masked: list[str] = []
+    depths: list[int] = []
+    depth = 0
+    i = 0
+
+    while i < n:
+        ch = sql[i]
+
+        # Single-quoted string literal ('...' with '' escape)
+        if ch == "'":
+            masked.append("'")
+            depths.append(depth)
+            i += 1
+            closed = False
+            while i < n:
+                cur = sql[i]
+                if cur == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        masked.extend((" ", " "))
+                        depths.extend((depth, depth))
+                        i += 2
+                        continue
+                    masked.append("'")
+                    depths.append(depth)
+                    i += 1
+                    closed = True
+                    break
+                masked.append(" ")
+                depths.append(depth)
+                i += 1
+            if not closed:
+                raise SqlGuardrailError("Unterminated string literal in SQL query.")
+            continue
+
+        # Quoted identifiers: "...", `...`, [...]
+        if ch in ('"', "`", "["):
+            close_ch = "]" if ch == "[" else ch
+            masked.append(ch)
+            depths.append(depth)
+            i += 1
+            ident_chars: list[str] = []
+            closed = False
+            while i < n:
+                cur = sql[i]
+                if cur == close_ch:
+                    if close_ch != "]" and i + 1 < n and sql[i + 1] == close_ch:
+                        ident_chars.append(cur)
+                        masked.extend((" ", " "))
+                        depths.extend((depth, depth))
+                        i += 2
+                        continue
+                    masked.append(close_ch)
+                    depths.append(depth)
+                    i += 1
+                    closed = True
+                    break
+                ident_chars.append(cur)
+                masked.append(" ")
+                depths.append(depth)
+                i += 1
+            if not closed:
+                raise SqlGuardrailError("Unterminated quoted identifier in SQL query.")
+            ident_value = "".join(ident_chars).strip()
+            if _FORBIDDEN_IDENT_RE.fullmatch(ident_value):
+                raise SqlGuardrailError(
+                    f"Forbidden SQLite metadata or PRAGMA identifier detected: {ident_value}"
+                )
+            continue
+
+        # SQL comments outside literals/identifiers
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            raise SqlGuardrailError("SQL comments (-- or /* */) are forbidden in readonly queries.")
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            raise SqlGuardrailError("SQL comments (-- or /* */) are forbidden in readonly queries.")
+        if ch == "*" and i + 1 < n and sql[i + 1] == "/":
+            raise SqlGuardrailError("SQL comments (-- or /* */) are forbidden in readonly queries.")
+
+        if ch == "(":
+            depth += 1
+            masked.append(ch)
+            depths.append(depth)
+            i += 1
+            continue
+
+        if ch == ")":
+            if depth <= 0:
+                raise SqlGuardrailError("Unbalanced closing parenthesis in SQL query.")
+            masked.append(ch)
+            depths.append(depth)
+            depth -= 1
+            i += 1
+            continue
+
+        masked.append(ch)
+        depths.append(depth)
+        i += 1
+
+    if depth != 0:
+        raise SqlGuardrailError("Unbalanced parentheses in SQL query.")
+
+    return "".join(masked), depths
 
 
 def validate_readonly_sql(sql: str, *, max_limit: int = MAX_READONLY_SQL_LIMIT) -> str:
     """Validate and normalize a read-only SQL query for safe SQLite execution.
 
     Enforces:
-    - Non-empty single ``SELECT`` or ``WITH`` statement (no stacked statements or comments).
-    - Blocks ``INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|PRAGMA|VACUUM`` etc.
-    - Ensures an outer ``LIMIT <= max_limit`` (default and hard cap ``50``).
+    - Strict integer ``max_limit`` in ``1..50`` (rejects booleans such as ``True``).
+    - Safe lexical masking of string literals and quoted identifiers to avoid false positives
+      on benign values while still blocking quoted SQLite metadata/PRAGMA identifiers.
+    - Single ``SELECT`` or ``WITH`` statement with zero SQL comments or stacked semicolons.
+    - Blocks mutating/DDL/transaction/DoS keywords, ``PRAGMA_*`` table-valued functions,
+      ``RECURSIVE`` CTEs, and ``sqlite_master``/``sqlite_schema`` metadata tables.
+    - Validates outer (depth-0) ``LIMIT``/``OFFSET`` clauses strictly as positive integer literals
+      and clamps or appends ``LIMIT <= max_limit``.
     """
-    if not isinstance(max_limit, int) or max_limit < 1 or max_limit > MAX_READONLY_SQL_LIMIT:
+    if (
+        isinstance(max_limit, bool)
+        or not isinstance(max_limit, int)
+        or max_limit < 1
+        or max_limit > MAX_READONLY_SQL_LIMIT
+    ):
         raise SqlGuardrailError(
             f"max_limit must be an integer between 1 and {MAX_READONLY_SQL_LIMIT}."
         )
     if not isinstance(sql, str) or not sql.strip():
         raise SqlGuardrailError("SQL query must be a non-empty string.")
 
-    cleaned = sql.strip()
-    if _SQL_COMMENT_PATTERN.search(cleaned):
-        raise SqlGuardrailError("SQL comments (-- or /* */) are forbidden in readonly queries.")
+    original = sql.strip()
+    masked, depths = _scan_and_mask_sql(original)
 
-    # Allow at most a single trailing semicolon; reject any other semicolon.
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1].rstrip()
-    if ";" in cleaned:
+    # Allow at most a single trailing semicolon outside literals; reject any other semicolon.
+    if masked.endswith(";"):
+        original = original[:-1].rstrip()
+        masked = masked[: len(original)]
+        depths = depths[: len(original)]
+    if ";" in masked:
         raise SqlGuardrailError("Multiple SQL statements or embedded semicolons are forbidden.")
 
-    if not _SELECT_OR_WITH_START.match(cleaned):
+    if not _SELECT_OR_WITH_START.match(masked):
         raise SqlGuardrailError("Only single SELECT or WITH queries are permitted.")
 
-    forbidden_match = _FORBIDDEN_SQL_KEYWORDS.search(cleaned)
+    forbidden_match = _FORBIDDEN_SQL_KEYWORDS.search(masked)
     if forbidden_match:
         raise SqlGuardrailError(
             f"Forbidden SQL keyword detected: {forbidden_match.group(1).upper()}"
         )
 
-    comma_limit = _LIMIT_OFFSET_COMMA.search(cleaned)
-    if comma_limit:
-        offset_val = int(comma_limit.group(1))
-        count_val = int(comma_limit.group(2))
-        if count_val <= 0:
-            raise SqlGuardrailError("LIMIT count must be greater than 0.")
-        clamped = min(count_val, max_limit)
-        prefix_sql = cleaned[: comma_limit.start()].rstrip()
-        return f"{prefix_sql} LIMIT {clamped} OFFSET {offset_val}"
-
-    std_limit = _LIMIT_STANDARD.search(cleaned)
-    if std_limit:
-        limit_val = int(std_limit.group(1))
-        offset_raw = std_limit.group(2)
-        if limit_val <= 0:
-            raise SqlGuardrailError("LIMIT value must be greater than 0.")
-        clamped = min(limit_val, max_limit)
-        prefix_sql = cleaned[: std_limit.start()].rstrip()
-        if offset_raw is not None:
-            return f"{prefix_sql} LIMIT {clamped} OFFSET {int(offset_raw)}"
-        return f"{prefix_sql} LIMIT {clamped}"
-
-    if _OUTER_LIMIT_KEYWORD.search(cleaned):
+    pragma_tvf_match = _FORBIDDEN_PRAGMA_TVF.search(masked)
+    if pragma_tvf_match:
         raise SqlGuardrailError(
-            f"Invalid LIMIT clause; expected a positive integer <= {max_limit}."
+            f"Forbidden PRAGMA table-valued function detected: {pragma_tvf_match.group(0)}"
         )
 
-    return f"{cleaned} LIMIT {max_limit}"
+    sqlite_meta_match = _FORBIDDEN_SQLITE_META.search(masked)
+    if sqlite_meta_match:
+        raise SqlGuardrailError(
+            f"Forbidden SQLite metadata table detected: {sqlite_meta_match.group(0)}"
+        )
+
+    depth0_limits = [m for m in _LIMIT_WORD_RE.finditer(masked) if depths[m.start()] == 0]
+    if len(depth0_limits) > 1:
+        raise SqlGuardrailError("Multiple outer LIMIT clauses are forbidden.")
+
+    if not depth0_limits:
+        depth0_offsets = [m for m in _OFFSET_WORD_RE.finditer(masked) if depths[m.start()] == 0]
+        if depth0_offsets:
+            raise SqlGuardrailError("Outer OFFSET clause requires a valid outer LIMIT clause.")
+        return f"{original} LIMIT {max_limit}"
+
+    limit_start = depth0_limits[0].start()
+    tail_masked = masked[limit_start:].strip()
+    strict_match = _STRICT_OUTER_LIMIT_RE.fullmatch(tail_masked)
+    if not strict_match:
+        raise SqlGuardrailError(
+            f"Invalid outer LIMIT clause; expected integer LIMIT [OFFSET] <= {max_limit}."
+        )
+
+    limit_val = int(strict_match.group(1))
+    offset_raw = strict_match.group(2)
+    if limit_val <= 0:
+        raise SqlGuardrailError("LIMIT value must be greater than 0.")
+
+    clamped = min(limit_val, max_limit)
+    prefix_sql = original[:limit_start].rstrip()
+    if offset_raw is not None:
+        return f"{prefix_sql} LIMIT {clamped} OFFSET {int(offset_raw)}"
+    return f"{prefix_sql} LIMIT {clamped}"
 
 
 class McpServerName(str, Enum):
@@ -174,7 +317,7 @@ class ListDevicesInput(BaseModel):
 class DeviceSummary(BaseModel):
     """Device registry item returned by ``list_devices``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     device_id: str = Field(pattern=DEVICE_ID_PATTERN)
     name: str
@@ -392,13 +535,20 @@ class WorkorderDetail(WorkorderSummary):
 
 
 class PendingApprovalResult(BaseModel):
-    """Mandatory return contract for ALL controlled write MCP tools.
+    """Immutable mandatory return contract for ALL controlled write MCP tools.
 
     Strictly forbids skipping Human-in-the-Loop approval: ``status`` is locked to
-    ``"pending_approval"`` and ``requires_human_approval`` is locked to ``True``.
+    ``"pending_approval"``, ``requires_human_approval`` is locked to ``True``, and
+    the model is frozen against post-instantiation tampering.
+
+    Frozen ``target_id`` semantics by ``action_type``:
+    - ``draft_workorder``: newly created draft ``workorder_id`` (persisted in ``workorders``
+      with ``status="pending_approval"``; full draft payload stored in ``payload_json``).
+    - ``request_status_change``: existing ``workorder_id`` whose status change is requested.
+    - ``request_shutdown_advice``: target ``device_id`` recommended for shutdown.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
 
     status: Literal["pending_approval"] = "pending_approval"
     approval_id: str = Field(min_length=3, max_length=64)
@@ -412,7 +562,7 @@ class PendingApprovalResult(BaseModel):
 class DraftWorkorderInput(BaseModel):
     """Input schema for ``workorder-mcp.draft_workorder`` (controlled write)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     device_id: str = Field(pattern=DEVICE_ID_PATTERN)
     title: str = Field(min_length=3, max_length=200)
@@ -425,7 +575,7 @@ class DraftWorkorderInput(BaseModel):
 class RequestStatusChangeInput(BaseModel):
     """Input schema for ``workorder-mcp.request_status_change`` (controlled write)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     workorder_id: str = Field(min_length=3, max_length=64)
     target_status: WorkorderStatus
@@ -436,7 +586,7 @@ class RequestStatusChangeInput(BaseModel):
 class RequestShutdownAdviceInput(BaseModel):
     """Input schema for ``workorder-mcp.request_shutdown_advice`` (controlled write)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     device_id: str = Field(pattern=DEVICE_ID_PATTERN)
     reason: str = Field(min_length=3, max_length=1000)

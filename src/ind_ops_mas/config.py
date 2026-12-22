@@ -19,6 +19,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        allow_inf_nan=False,
     )
 
     # OpenAI-compatible LLM settings (zero-key safe defaults)
@@ -28,7 +29,7 @@ class Settings(BaseSettings):
     )
     llm_api_key: str = Field(
         default="",
-        description="API key for LLM provider; empty triggers offline rule fallback.",
+        description="API key for LLM provider; empty triggers offline fallback if enabled.",
     )
     llm_model: str = Field(
         default="gpt-4o-mini",
@@ -77,9 +78,26 @@ class Settings(BaseSettings):
     api_port: int = Field(default=8000, ge=1, le=65535)
 
     @property
+    def has_llm_api_key(self) -> bool:
+        """Return True when a non-blank LLM API key is configured."""
+        return bool(self.llm_api_key.strip())
+
+    @property
     def is_offline_mode(self) -> bool:
-        """Return True when no LLM API key is configured."""
-        return not self.llm_api_key.strip()
+        """Return True only when offline fallback is enabled and no LLM API key is configured.
+
+        Semantics across all 4 combinations:
+        - ``has_llm_api_key=True`` (any ``offline_fallback``): ``False`` (online LLM mode).
+        - ``has_llm_api_key=False, offline_fallback=True``: ``True`` (zero-key offline fallback).
+        - ``has_llm_api_key=False, offline_fallback=False``: ``False`` (offline fallback
+          explicitly disabled; callers must check ``can_execute_llm_or_fallback`` and fail fast).
+        """
+        return self.offline_fallback and not self.has_llm_api_key
+
+    @property
+    def can_execute_llm_or_fallback(self) -> bool:
+        """Return True if either online LLM credentials or offline fallback is available."""
+        return self.has_llm_api_key or self.offline_fallback
 
     @property
     def mcp_server_flags(self) -> dict[str, bool]:

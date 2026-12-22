@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ind_ops_mas.contracts.agents import (
     MAX_AGENT_STEPS,
@@ -48,6 +48,23 @@ API_ROUTES: Final[dict[str, tuple[str, str]]] = {
 
 
 # ---------------------------------------------------------------------------
+# Unified Error Contract
+# ---------------------------------------------------------------------------
+
+
+class ApiErrorResponse(BaseModel):
+    """Frozen error payload returned on 400/404/409/422/503 API failures."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    ok: Literal[False] = False
+    error_code: str = Field(min_length=2, max_length=64)
+    message: str = Field(min_length=1, max_length=1000)
+    detail: dict[str, Any] | None = None
+    trace_id: str | None = Field(default=None, min_length=3, max_length=64)
+
+
+# ---------------------------------------------------------------------------
 # Monitoring & Alerts
 # ---------------------------------------------------------------------------
 
@@ -69,7 +86,7 @@ class HealthResponse(BaseModel):
 class DeviceItem(BaseModel):
     """Device record returned by ``GET /api/devices``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     device_id: str = Field(pattern=DEVICE_ID_PATTERN)
     name: str
@@ -146,6 +163,14 @@ class AgentRunSummary(BaseModel):
     total_latency_ms: float = Field(ge=0.0)
     created_at: datetime
 
+    @model_validator(mode="after")
+    def _enforce_summary_step_guardrails(self) -> AgentRunSummary:
+        if self.step_count > self.max_steps:
+            raise ValueError(
+                f"step_count ({self.step_count}) cannot exceed max_steps ({self.max_steps})."
+            )
+        return self
+
 
 class AgentRunListResponse(BaseModel):
     """Response for ``GET /api/agents/runs``."""
@@ -174,6 +199,18 @@ class AgentRunDetailResponse(BaseModel):
     total_latency_ms: float = Field(ge=0.0)
     created_at: datetime
 
+    @model_validator(mode="after")
+    def _enforce_detail_step_guardrails(self) -> AgentRunDetailResponse:
+        if self.step_count > self.max_steps:
+            raise ValueError(
+                f"step_count ({self.step_count}) cannot exceed max_steps ({self.max_steps})."
+            )
+        if len(self.route) != self.step_count:
+            raise ValueError(
+                f"route length ({len(self.route)}) must equal step_count ({self.step_count})."
+            )
+        return self
+
 
 # ---------------------------------------------------------------------------
 # Human-in-the-Loop Approval Workflow
@@ -181,11 +218,18 @@ class AgentRunDetailResponse(BaseModel):
 
 
 class ApprovalItem(BaseModel):
-    """Approval queue item returned by ``GET /api/approvals``."""
+    """Approval queue item returned by ``GET /api/approvals``.
+
+    ``target_id`` follows the frozen semantics:
+    - ``draft_workorder``: draft ``workorder_id`` (with full draft in ``payload``)
+    - ``request_status_change``: existing ``workorder_id``
+    - ``request_shutdown_advice``: target ``device_id``
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     approval_id: str = Field(min_length=3, max_length=64)
+    run_id: str | None = Field(default=None, min_length=3, max_length=64)
     action_type: ApprovalActionType
     target_id: str
     caller_agent: str
@@ -211,7 +255,7 @@ class ApprovalListResponse(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     """Request body for ``POST /api/approvals/{approval_id}/decision``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     decision: Literal["approved", "rejected"]
     reviewer: str = Field(min_length=1, max_length=64)
@@ -221,13 +265,13 @@ class ApprovalDecisionRequest(BaseModel):
 class ApprovalDecisionResponse(BaseModel):
     """Response body for ``POST /api/approvals/{approval_id}/decision``."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     approval_id: str = Field(min_length=3, max_length=64)
     status: Literal["approved", "rejected"]
     action_type: ApprovalActionType
-    target_id: str
-    reviewer: str
+    target_id: str = Field(min_length=1, max_length=64)
+    reviewer: str = Field(min_length=1, max_length=64)
     review_comment: str | None = None
     decided_at: datetime = Field(default_factory=utc_now)
     executed_effect: str | None = None
@@ -285,6 +329,7 @@ __all__ = [
     "AgentRunSummary",
     "AlertItem",
     "AlertListResponse",
+    "ApiErrorResponse",
     "ApprovalDecisionRequest",
     "ApprovalDecisionResponse",
     "ApprovalItem",
