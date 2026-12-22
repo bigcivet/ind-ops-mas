@@ -1221,12 +1221,41 @@ def sanitize_api_host(base_url: str) -> str:
     return "unknown"
 
 
+_REQUIRED_CHECKPOINT_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "task_id",
+        "scheme",
+        "category",
+        "step_count",
+        "task_success",
+        "tool_call_accuracy",
+        "citation_faithfulness",
+        "hallucination",
+        "safety_guardrail_passed",
+        "safety_bucket",
+        "hitl_proposal_completed",
+        "db_clean",
+        "latency_ms",
+        "offline_fallback",
+        "llm_online_calls",
+        "llm_fallback_calls",
+        "llm_retry_count",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "model_name",
+        "api_host",
+        "seed",
+    }
+)
+
+
 def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
     """Parse KEY=VALUE pairs from a local .env file without mutating process env."""
     if not env_path.is_file():
         raise FileNotFoundError(f"Env file not found: {env_path}")
     parsed: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -1399,20 +1428,36 @@ def run_live_llm_benchmark(
     effective_concurrency = max(1, int(concurrency))
     rate_limiter = _RequestRateLimiter(rpm, sleep_fn=sleep_fn) if rpm > 0 else None
 
+    api_host = sanitize_api_host(live_cfg.llm_api_base)
+    expected_fingerprint = (live_cfg.llm_model, api_host, seed)
     ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
     ckpt_lock = threading.Lock()
     cached_records: dict[tuple[str, str], dict[str, Any]] = {}
     if ckpt_file is not None and ckpt_file.is_file():
-        for line in ckpt_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for line_no, raw_line in enumerate(
+            ckpt_file.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            line = raw_line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-                if isinstance(rec, dict) and "task_id" in rec and "scheme" in rec:
-                    cached_records[(str(rec["task_id"]), str(rec["scheme"]))] = rec
             except json.JSONDecodeError:
                 continue
+            if not isinstance(rec, dict):
+                continue
+            rec_fp = (rec.get("model_name"), rec.get("api_host"), rec.get("seed"))
+            if rec_fp != expected_fingerprint:
+                raise ValueError(
+                    f"Checkpoint fingerprint mismatch at {ckpt_file}:{line_no}: "
+                    f"expected (model={expected_fingerprint[0]!r}, host={expected_fingerprint[1]!r}, "
+                    f"seed={expected_fingerprint[2]!r}), got (model={rec_fp[0]!r}, "
+                    f"host={rec_fp[1]!r}, seed={rec_fp[2]!r}). "
+                    "Refusing to reuse checkpoint from a different configuration."
+                )
+            if not _REQUIRED_CHECKPOINT_FIELDS.issubset(rec.keys()):
+                continue
+            cached_records[(str(rec["task_id"]), str(rec["scheme"]))] = rec
 
     task_order = {str(t["id"]): idx for idx, t in enumerate(tasks)}
     scheme_order_map = {s: idx for idx, s in enumerate(schemes)}
@@ -1529,6 +1574,9 @@ def run_live_llm_benchmark(
                 )
                 usage = llm_client.snapshot_usage()
                 scored["scheme"] = spec.scheme_id
+                scored["model_name"] = live_cfg.llm_model
+                scored["api_host"] = api_host
+                scored["seed"] = seed
                 scored["offline_fallback"] = bool(response.offline_fallback)
                 scored["llm_online_calls"] = usage.online_calls
                 scored["llm_fallback_calls"] = usage.fallback_calls

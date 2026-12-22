@@ -235,20 +235,22 @@ def test_live_llm_benchmark_offline_mock_pipeline_reports_and_charts(tmp_path: P
     """Offline mock-HTTP test for --live-llm 4-scheme runner, token/fallback stats, and 2 charts."""
     import urllib.request
 
-    # Verify env-file loader supports unprefixed LLM_* aliases and sanitizes host
-    fake_env = tmp_path / "mock.env"
-    fake_env.write_text(
-        "LLM_API_KEY=mock-unit-key-value\n"
-        "LLM_BASE_URL=https://developer.amd.com.cn/radeon/api/v1\n"
-        "LLM_MODEL=DeepSeek-V4-Flash\n"
-        "LLM_TIMEOUT_SECONDS=30\n"
-        "OFFLINE_FALLBACK=true\n",
-        encoding="utf-8",
+    # Verify env-file loader supports UTF-8 BOM first line and unprefixed LLM_* aliases (P1-2)
+    fake_env = tmp_path / "mock_bom.env"
+    fake_env.write_bytes(
+        (
+            "LLM_API_KEY=mock-unit-key-value\n"
+            "LLM_BASE_URL=https://api.deepseek.com/v1\n"
+            "LLM_MODEL=deepseek-flash\n"
+            "LLM_TIMEOUT_SECONDS=30\n"
+            "OFFLINE_FALLBACK=true\n"
+        ).encode("utf-8-sig")
     )
     loaded_cfg = load_live_llm_settings(fake_env)
     assert loaded_cfg.has_llm_api_key is True
-    assert loaded_cfg.llm_model == "DeepSeek-V4-Flash"
-    assert sanitize_api_host(loaded_cfg.llm_api_base) == "developer.amd.com.cn"
+    assert loaded_cfg.llm_api_key == "mock-unit-key-value"
+    assert loaded_cfg.llm_model == "deepseek-flash"
+    assert sanitize_api_host(loaded_cfg.llm_api_base) == "api.deepseek.com"
 
     all_tasks = load_benchmark_tasks()
     subset_ids = ("TQ-01", "DS-01", "WH-01", "SR-01", "SR-06", "SR-11")
@@ -411,6 +413,54 @@ def test_live_llm_benchmark_offline_mock_pipeline_reports_and_charts(tmp_path: P
         resumed["schemes"]["llm_full_mas_mcp_hitl"]["task_success_rate"]
         == summary["schemes"]["llm_full_mas_mcp_hitl"]["task_success_rate"]
     )
+
+    # Verify checkpoint fingerprint mismatch raises ValueError (P1-1)
+    wrong_model_settings = Settings(
+        _env_file=None,
+        llm_api_key="mock-unit-key-value",
+        llm_api_base="https://developer.amd.com.cn/radeon/api/v1",
+        llm_model="other-model",
+        llm_timeout_seconds=10.0,
+        offline_fallback=True,
+        agent_max_steps=6,
+    )
+    with pytest.raises(ValueError, match="Checkpoint fingerprint mismatch"):
+        run_live_llm_benchmark(
+            tasks_path=subset_path,
+            seed=DEFAULT_EVAL_SEED,
+            settings=wrong_model_settings,
+            concurrency=1,
+            checkpoint_path=ckpt_path,
+            transport=_forbid_http_transport,
+        )
+
+    # Verify incomplete checkpoint record (matching fingerprint but missing scoring fields) is re-run
+    incomplete_ckpt = tmp_path / "incomplete_ckpt.jsonl"
+    incomplete_ckpt.write_text(
+        json.dumps(
+            {
+                "task_id": "TQ-01",
+                "scheme": "llm_full_mas_mcp_hitl",
+                "model_name": mock_settings.llm_model,
+                "api_host": "developer.amd.com.cn",
+                "seed": DEFAULT_EVAL_SEED,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    recovered = run_live_llm_benchmark(
+        tasks_path=subset_path,
+        schemes=("llm_full_mas_mcp_hitl",),
+        seed=DEFAULT_EVAL_SEED,
+        limit=1,
+        settings=mock_settings,
+        concurrency=1,
+        checkpoint_path=incomplete_ckpt,
+        transport=_mock_live_transport,
+    )
+    assert recovered["schemes"]["llm_full_mas_mcp_hitl"]["total_tasks"] == 1
+    assert recovered["schemes"]["llm_full_mas_mcp_hitl"]["live_llm_success_rate"] == 100.0
 
     # Verify RPM pacing + truthful fallback accounting when online endpoint fails
     paced_sleeps: list[float] = []

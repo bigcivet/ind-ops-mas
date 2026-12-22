@@ -1763,10 +1763,35 @@ def test_stage4_diagnostics_p2_fallback_alert_prioritizes_target_device() -> Non
     assert "pump-01" in report.root_cause_summary
     assert "high_vibration" in report.root_cause_summary
     assert "cnc-01" not in report.root_cause_summary
+    # Target device only has WARNING alert -> must NOT inherit CRITICAL priority from cnc-01
+    assert report.recommended_priority == WorkorderPriority.HIGH
+
+    # When target_device_id has NO alerts of its own, foreign device alerts must not leak
+    isolated_report = DiagnosticReport(
+        target_device_id="robot-01",
+        active_alerts=[
+            AlertSummary(
+                alert_id="alert-foreign-crit",
+                device_id="cnc-01",
+                line_id="line-a",
+                severity=AlertSeverity.CRITICAL,
+                category="over_temperature",
+                message="CNC-01 主轴过温",
+                status=AlertStatus.OPEN,
+                created_at=now,
+            )
+        ],
+    )
+    DiagnosticsAgent._populate_deterministic_diagnosis(plan=plan, report=isolated_report)
+    assert "cnc-01" not in isolated_report.root_cause_summary
+    assert isolated_report.recommended_priority == WorkorderPriority.MEDIUM
 
 
 def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
-    """Verify exponential backoff retry on 429/5xx, usage stats, and embedded JSON fences."""
+    """Verify default max_tokens >= 2048, capped backoff, max_retries clamp, reasoning usage, and fences."""
+    from ind_ops_mas.agents.llm_client import DEFAULT_MAX_TOKENS, MAX_ALLOWED_RETRIES
+
+    assert DEFAULT_MAX_TOKENS >= 2048
     attempts = 0
     slept: list[float] = []
     rate_limit_ticks = 0
@@ -1782,9 +1807,11 @@ def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
         nonlocal attempts
         attempts += 1
         body = json.loads(request.data.decode("utf-8")) if request.data else {}
-        assert body.get("max_tokens") == 256
+        assert body.get("max_tokens") == DEFAULT_MAX_TOKENS
         if attempts == 1:
-            return 429, json.dumps({"error": {"message": "Rate limit exceeded. Please retry in 2 seconds."}})
+            return 429, json.dumps(
+                {"error": {"message": "Rate limit exceeded. Please retry in 2 seconds."}}
+            )
         if attempts == 2:
             return 503, "Service temporarily unavailable"
         content = '分析完成如下：\n```json\n{"intent": "fault_diagnosis", "rationale": "重试后成功"}\n```'
@@ -1793,8 +1820,9 @@ def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
                 "choices": [{"message": {"content": content}}],
                 "usage": {
                     "prompt_tokens": 120,
-                    "completion_tokens": 45,
-                    "total_tokens": 165,
+                    "completion_tokens": 345,
+                    "total_tokens": 465,
+                    "completion_tokens_details": {"reasoning_tokens": 300},
                 },
             }
         )
@@ -1802,7 +1830,6 @@ def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
     client = OpenAICompatibleLlmClient(
         settings=_make_online_settings(offline_fallback=True),
         transport=_flaky_transport,
-        max_tokens=256,
         max_retries=2,
         retry_backoff_seconds=0.25,
         rate_limiter=_rate_limiter,
@@ -1820,14 +1847,38 @@ def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
     assert res.used_offline_fallback is False
     assert res.data == {"intent": "fault_diagnosis", "rationale": "重试后成功"}
     assert res.prompt_tokens == 120
-    assert res.completion_tokens == 45
-    assert res.total_tokens == 165
+    assert res.completion_tokens == 345
+    assert res.total_tokens == 465
 
     usage = client.snapshot_usage()
     assert usage.online_calls == 1
     assert usage.fallback_calls == 0
     assert usage.retry_count == 2
-    assert usage.total_tokens == 165
+    assert usage.total_tokens == 465
+
+    # Verify max_retries hard ceiling and exponential backoff cap (P2-1)
+    capped_sleeps: list[float] = []
+
+    def _always_503(
+        _request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        return 503, "down"
+
+    capped_client = OpenAICompatibleLlmClient(
+        settings=_make_online_settings(offline_fallback=False),
+        transport=_always_503,
+        max_retries=999,
+        retry_backoff_seconds=10.0,
+        max_retry_wait_seconds=15.0,
+        sleep_fn=capped_sleeps.append,
+    )
+    assert capped_client.max_retries == MAX_ALLOWED_RETRIES
+    with pytest.raises(LlmRequestError):
+        capped_client.complete_text([{"role": "user", "content": "ping"}])
+    assert len(capped_sleeps) == MAX_ALLOWED_RETRIES
+    assert capped_sleeps[0] == pytest.approx(10.0)
+    assert all(wait <= 15.0 for wait in capped_sleeps)
 
 
 

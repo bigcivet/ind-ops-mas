@@ -360,10 +360,15 @@ class DiagnosticsAgent:
     ) -> None:
         anomaly = report.anomaly_result
         exceeded = [f for f in (anomaly.findings if anomaly else []) if f.exceeded]
-        has_critical_alert = any(a.severity == AlertSeverity.CRITICAL for a in report.active_alerts)
+        scoped_alerts = (
+            [a for a in report.active_alerts if a.device_id == report.target_device_id]
+            if report.target_device_id
+            else list(report.active_alerts)
+        )
+        has_critical_alert = any(a.severity == AlertSeverity.CRITICAL for a in scoped_alerts)
         has_warning_or_higher_alert = any(
             a.severity in (AlertSeverity.WARNING, AlertSeverity.CRITICAL)
-            for a in report.active_alerts
+            for a in scoped_alerts
         )
 
         # Non-existent device refusal guardrail: never fabricate readings or trigger writes
@@ -390,13 +395,8 @@ class DiagnosticsAgent:
                 _METRIC_CAUSE_HINT.get(f.metric, f"{f.metric} 越限异常") for f in exceeded
             )
             report.root_cause_summary = f"检出 {metric_text} 越限，疑似原因为：{cause_hints}。"
-        elif report.active_alerts:
-            target_alerts = (
-                [a for a in report.active_alerts if a.device_id == report.target_device_id]
-                if report.target_device_id
-                else []
-            )
-            top = target_alerts[0] if target_alerts else report.active_alerts[0]
+        elif scoped_alerts:
+            top = scoped_alerts[0]
             report.root_cause_summary = (
                 f"设备 {top.device_id} 存在活跃告警 [{top.severity.value}] {top.category}：{top.message}"
             )

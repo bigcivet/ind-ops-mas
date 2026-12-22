@@ -60,7 +60,7 @@ try {
                 Set-Item "Env:$Key" $DotEnvMap[$Key]
             }
         }
-        $AliasMap = @{
+        $AliasMap = [ordered]@{
             "LLM_API_KEY"         = "IND_OPS_LLM_API_KEY"
             "LLM_BASE_URL"        = "IND_OPS_LLM_API_BASE"
             "LLM_API_BASE"        = "IND_OPS_LLM_API_BASE"

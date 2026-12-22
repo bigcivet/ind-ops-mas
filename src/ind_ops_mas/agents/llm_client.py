@@ -33,8 +33,9 @@ _RETRY_IN_SECONDS_RE: Final[re.Pattern[str]] = re.compile(
     flags=re.IGNORECASE,
 )
 _RETRYABLE_HTTP_STATUSES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
-DEFAULT_MAX_TOKENS: Final[int] = 768
+DEFAULT_MAX_TOKENS: Final[int] = 2048
 DEFAULT_MAX_RETRIES: Final[int] = 2
+MAX_ALLOWED_RETRIES: Final[int] = 10
 DEFAULT_RETRY_BACKOFF_SECONDS: Final[float] = 0.5
 DEFAULT_MAX_RETRY_WAIT_SECONDS: Final[float] = 35.0
 
@@ -127,8 +128,14 @@ def _extract_usage(envelope: Any) -> tuple[int, int, int]:
     prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
     completion = _safe_nonneg_int(usage.get("completion_tokens"))
     total = _safe_nonneg_int(usage.get("total_tokens"))
+    details = usage.get("completion_tokens_details")
+    reasoning = (
+        _safe_nonneg_int(details.get("reasoning_tokens"))
+        if isinstance(details, dict)
+        else None
+    )
     p_val = prompt or 0
-    c_val = completion or 0
+    c_val = completion if completion is not None else (reasoning or 0)
     t_val = total if total is not None else (p_val + c_val)
     return p_val, c_val, t_val
 
@@ -232,7 +239,7 @@ class OpenAICompatibleLlmClient:
         self.max_tokens: int | None = (
             int(max_tokens) if max_tokens is not None and max_tokens > 0 else None
         )
-        self.max_retries: int = max(0, int(max_retries))
+        self.max_retries: int = min(max(0, int(max_retries)), MAX_ALLOWED_RETRIES)
         self.retry_backoff_seconds: float = max(0.0, float(retry_backoff_seconds))
         self.max_retry_wait_seconds: float = max(0.0, float(max_retry_wait_seconds))
         self._transport: HttpTransport = transport or _default_urllib_transport
@@ -434,10 +441,17 @@ class OpenAICompatibleLlmClient:
                     f"LLM response body is not valid UTF-8: {exc}"
                 ) from exc
 
-            # Transient error eligible for exponential backoff retry
+            # Transient error eligible for capped exponential backoff retry
             self._record_retry()
-            backoff = self.retry_backoff_seconds * (2**attempt)
-            wait_seconds = retry_wait if retry_wait is not None else backoff
+            backoff = min(
+                self.retry_backoff_seconds * (2**attempt),
+                self.max_retry_wait_seconds,
+            )
+            wait_seconds = (
+                min(retry_wait, self.max_retry_wait_seconds)
+                if retry_wait is not None
+                else backoff
+            )
             if wait_seconds > 0:
                 self._sleep_fn(wait_seconds)
 
@@ -637,6 +651,7 @@ __all__ = [
     "DEFAULT_MAX_RETRY_WAIT_SECONDS",
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_RETRY_BACKOFF_SECONDS",
+    "MAX_ALLOWED_RETRIES",
     "HttpTransport",
     "LlmClientError",
     "LlmCompletionResult",

@@ -476,7 +476,7 @@ def plot_live_llm_vs_offline_latency(summary: dict[str, Any], out_path: Path) ->
     schemes = [s for s in LIVE_SCHEME_IDS if s in summary["schemes"]]
     model_name = str(summary.get("model_name", "Online-LLM"))
 
-    fig, (ax_lat, ax_avail) = plt.subplots(1, 2, figsize=(13.2, 5.6), facecolor="white")
+    fig, (ax_lat, ax_avail) = plt.subplots(1, 2, figsize=(13.6, 6.1), facecolor="white")
     ax_lat.set_facecolor("white")
     ax_avail.set_facecolor("white")
 
@@ -553,7 +553,15 @@ def plot_live_llm_vs_offline_latency(summary: dict[str, Any], out_path: Path) ->
     ax_lat.grid(axis="y", which="both", linestyle="--", alpha=0.4, color="#9CA3AF", zorder=0)
     ax_lat.spines["top"].set_visible(False)
     ax_lat.spines["right"].set_visible(False)
-    ax_lat.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#D1D5DB", fontsize=8.8)
+    ax_lat.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.22),
+        ncol=2,
+        frameon=True,
+        facecolor="white",
+        edgecolor="#D1D5DB",
+        fontsize=8.8,
+    )
 
     # Right panel: Online non-fallback rate (%) & avg Token consumption across online schemes
     online_schemes = [
@@ -631,20 +639,22 @@ def plot_live_llm_vs_offline_latency(summary: dict[str, Any], out_path: Path) ->
     ax_avail.legend(
         h1 + h2,
         l1 + l2,
-        loc="lower right",
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.22),
+        ncol=2,
         frameon=True,
         facecolor="white",
         edgecolor="#D1D5DB",
-        fontsize=8.6,
+        fontsize=8.8,
     )
 
     fig.suptitle(
         f"在线大模型（{model_name}）与本地离线规则兜底的延迟、可用率及 Token 工程权衡对比（N = {summary['total_tasks']} 题）",
         fontsize=12.6,
         fontweight="bold",
-        y=1.01,
+        y=0.99,
     )
-    fig.tight_layout()
+    fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.94))
     return _save_fig(fig, out_path)
 
 
