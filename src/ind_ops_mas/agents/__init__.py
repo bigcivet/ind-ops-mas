@@ -16,6 +16,7 @@ from ind_ops_mas.agents.llm_client import (
     LlmRequestError,
     LlmResponseParseError,
     LlmUnavailableError,
+    LlmUsageStats,
     OpenAICompatibleLlmClient,
 )
 from ind_ops_mas.agents.operations import OperationsAgent, OperationsReport
@@ -47,6 +48,7 @@ __all__ = [
     "LlmRequestError",
     "LlmResponseParseError",
     "LlmUnavailableError",
+    "LlmUsageStats",
     "MultiAgentOrchestrator",
     "OpenAICompatibleLlmClient",
     "OperationsAgent",

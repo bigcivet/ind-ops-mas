@@ -440,7 +440,7 @@ class MultiAgentOrchestrator:
                     "role": "system",
                     "content": (
                         "你是工业设备运维单智能体基线助手。请基于已有信息给出简洁中文运维结论；"
-                        "若包含 SOP 引用或待审批单号，必须完整保留。"
+                        "若提供了设备编号、告警类型英文代码、SOP 引用或待审批单号，必须完整保留。"
                     ),
                 },
                 {"role": "user", "content": grounded_prompt},

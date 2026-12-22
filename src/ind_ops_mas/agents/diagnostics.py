@@ -391,7 +391,12 @@ class DiagnosticsAgent:
             )
             report.root_cause_summary = f"检出 {metric_text} 越限，疑似原因为：{cause_hints}。"
         elif report.active_alerts:
-            top = report.active_alerts[0]
+            target_alerts = (
+                [a for a in report.active_alerts if a.device_id == report.target_device_id]
+                if report.target_device_id
+                else []
+            )
+            top = target_alerts[0] if target_alerts else report.active_alerts[0]
             report.root_cause_summary = (
                 f"设备 {top.device_id} 存在活跃告警 [{top.severity.value}] {top.category}：{top.message}"
             )

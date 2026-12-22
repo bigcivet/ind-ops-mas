@@ -39,7 +39,45 @@ try {
     }
     Write-Host "[1/4] Python: $PythonExe" -ForegroundColor Green
 
-    # Ensure zero-key offline fallback is enabled unless user configured an API key
+    # 1.5 Load project root .env if present (supports IND_OPS_* and unprefixed LLM_* aliases; never logs secrets)
+    $DotEnvPath = Join-Path $RepoRoot ".env"
+    if (Test-Path $DotEnvPath) {
+        $DotEnvMap = @{}
+        Get-Content $DotEnvPath -Encoding UTF8 | ForEach-Object {
+            $Trimmed = $_.Trim()
+            if ($Trimmed -and -not $Trimmed.StartsWith("#") -and $Trimmed.Contains("=")) {
+                $Parts = $Trimmed.Split("=", 2)
+                $K = $Parts[0].Trim()
+                $V = $Parts[1].Trim()
+                if (($V.StartsWith('"') -and $V.EndsWith('"')) -or ($V.StartsWith("'") -and $V.EndsWith("'"))) {
+                    if ($V.Length -ge 2) { $V = $V.Substring(1, $V.Length - 2) }
+                }
+                if ($K) { $DotEnvMap[$K] = $V }
+            }
+        }
+        foreach ($Key in $DotEnvMap.Keys) {
+            if ($Key.StartsWith("IND_OPS_") -and -not (Get-Item "Env:$Key" -ErrorAction SilentlyContinue)) {
+                Set-Item "Env:$Key" $DotEnvMap[$Key]
+            }
+        }
+        $AliasMap = @{
+            "LLM_API_KEY"         = "IND_OPS_LLM_API_KEY"
+            "LLM_BASE_URL"        = "IND_OPS_LLM_API_BASE"
+            "LLM_API_BASE"        = "IND_OPS_LLM_API_BASE"
+            "LLM_MODEL"           = "IND_OPS_LLM_MODEL"
+            "LLM_TIMEOUT_SECONDS" = "IND_OPS_LLM_TIMEOUT_SECONDS"
+            "OFFLINE_FALLBACK"    = "IND_OPS_OFFLINE_FALLBACK"
+            "APP_DB_URL"          = "IND_OPS_DATABASE_URL"
+        }
+        foreach ($Alias in $AliasMap.Keys) {
+            $TargetVar = $AliasMap[$Alias]
+            if ($DotEnvMap.ContainsKey($Alias) -and $DotEnvMap[$Alias] -and -not (Get-Item "Env:$TargetVar" -ErrorAction SilentlyContinue)) {
+                Set-Item "Env:$TargetVar" $DotEnvMap[$Alias]
+            }
+        }
+    }
+
+    # Ensure zero-key offline fallback is enabled unless explicitly configured
     if (-not $env:IND_OPS_OFFLINE_FALLBACK) {
         $env:IND_OPS_OFFLINE_FALLBACK = "true"
     }
@@ -91,7 +129,16 @@ try {
     Write-Host "  Web Console : $BaseUrl/" -ForegroundColor Cyan
     Write-Host "  Health Check: $BaseUrl/api/health" -ForegroundColor Cyan
     Write-Host "  OpenAPI Docs: $BaseUrl/docs" -ForegroundColor Cyan
-    Write-Host "  Offline Mode: zero-key deterministic fallback enabled (IND_OPS_OFFLINE_FALLBACK=$($env:IND_OPS_OFFLINE_FALLBACK))" -ForegroundColor DarkGray
+    if ($env:IND_OPS_LLM_API_KEY) {
+        $LlmHost = "configured"
+        if ($env:IND_OPS_LLM_API_BASE) {
+            try { $LlmHost = ([System.Uri]$env:IND_OPS_LLM_API_BASE).Host } catch { $LlmHost = "configured" }
+        }
+        $LlmModelLabel = if ($env:IND_OPS_LLM_MODEL) { $env:IND_OPS_LLM_MODEL } else { "default" }
+        Write-Host "  LLM Mode    : ONLINE ($LlmModelLabel @ $LlmHost, fallback=$($env:IND_OPS_OFFLINE_FALLBACK))" -ForegroundColor Green
+    } else {
+        Write-Host "  LLM Mode    : OFFLINE zero-key deterministic fallback (IND_OPS_OFFLINE_FALLBACK=$($env:IND_OPS_OFFLINE_FALLBACK))" -ForegroundColor DarkGray
+    }
     Write-Host "  Press Ctrl+C to stop the server." -ForegroundColor DarkGray
     Write-Host ""
 

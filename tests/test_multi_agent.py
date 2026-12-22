@@ -1714,3 +1714,120 @@ def test_stage3_p1_1_single_agent_short_circuits_sql_injection(
     assert len(list(db_session.scalars(select(Device)).all())) == 6
 
 
+def test_stage4_diagnostics_p2_fallback_alert_prioritizes_target_device() -> None:
+    """[P2] Fallback root-cause summary prioritizes alerts belonging to report.target_device_id."""
+    from ind_ops_mas.agents.coordinator import CoordinatorPlan, IntentCategory
+    from ind_ops_mas.contracts.common import utc_now
+    from ind_ops_mas.contracts.mcp_tools import AlertSummary
+
+    now = utc_now()
+    plan = CoordinatorPlan(
+        intent=IntentCategory.FAULT_DIAGNOSIS,
+        target_device_id="pump-01",
+        target_line_id="line-a",
+        target_workorder_id=None,
+        requested_workorder_status=None,
+        explicit_workorder_request=False,
+        explicit_status_change_request=False,
+        explicit_shutdown_request=False,
+        is_read_only_workorder_query=False,
+        next_agent=AgentRole.DIAGNOSTICS,
+        rationale="诊断 pump-01 告警",
+    )
+    report = DiagnosticReport(
+        target_device_id="pump-01",
+        active_alerts=[
+            AlertSummary(
+                alert_id="alert-other-01",
+                device_id="cnc-01",
+                line_id="line-a",
+                severity=AlertSeverity.CRITICAL,
+                category="over_temperature",
+                message="CNC-01 主轴过温",
+                status=AlertStatus.OPEN,
+                created_at=now,
+            ),
+            AlertSummary(
+                alert_id="alert-target-01",
+                device_id="pump-01",
+                line_id="line-a",
+                severity=AlertSeverity.WARNING,
+                category="high_vibration",
+                message="液压泵 pump-01 振动偏高",
+                status=AlertStatus.OPEN,
+                created_at=now,
+            ),
+        ],
+    )
+    DiagnosticsAgent._populate_deterministic_diagnosis(plan=plan, report=report)
+    assert "pump-01" in report.root_cause_summary
+    assert "high_vibration" in report.root_cause_summary
+    assert "cnc-01" not in report.root_cause_summary
+
+
+def test_stage4_llm_client_retries_usage_and_embedded_fence() -> None:
+    """Verify exponential backoff retry on 429/5xx, usage stats, and embedded JSON fences."""
+    attempts = 0
+    slept: list[float] = []
+    rate_limit_ticks = 0
+
+    def _rate_limiter() -> None:
+        nonlocal rate_limit_ticks
+        rate_limit_ticks += 1
+
+    def _flaky_transport(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        nonlocal attempts
+        attempts += 1
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        assert body.get("max_tokens") == 256
+        if attempts == 1:
+            return 429, json.dumps({"error": {"message": "Rate limit exceeded. Please retry in 2 seconds."}})
+        if attempts == 2:
+            return 503, "Service temporarily unavailable"
+        content = '分析完成如下：\n```json\n{"intent": "fault_diagnosis", "rationale": "重试后成功"}\n```'
+        return 200, json.dumps(
+            {
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 45,
+                    "total_tokens": 165,
+                },
+            }
+        )
+
+    client = OpenAICompatibleLlmClient(
+        settings=_make_online_settings(offline_fallback=True),
+        transport=_flaky_transport,
+        max_tokens=256,
+        max_retries=2,
+        retry_backoff_seconds=0.25,
+        rate_limiter=_rate_limiter,
+        sleep_fn=slept.append,
+    )
+    res = client.complete_json_with_fallback(
+        [{"role": "user", "content": "诊断 cnc-01"}],
+        fallback_fn=lambda: {"intent": "fallback"},
+    )
+    assert attempts == 3
+    assert rate_limit_ticks == 3
+    assert len(slept) == 2
+    assert slept[0] == pytest.approx(2.5)
+    assert slept[1] == pytest.approx(0.5)
+    assert res.used_offline_fallback is False
+    assert res.data == {"intent": "fault_diagnosis", "rationale": "重试后成功"}
+    assert res.prompt_tokens == 120
+    assert res.completion_tokens == 45
+    assert res.total_tokens == 165
+
+    usage = client.snapshot_usage()
+    assert usage.online_calls == 1
+    assert usage.fallback_calls == 0
+    assert usage.retry_count == 2
+    assert usage.total_tokens == 165
+
+
+

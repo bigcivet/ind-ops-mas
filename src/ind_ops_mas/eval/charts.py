@@ -16,7 +16,13 @@ from typing import Any, Final
 import matplotlib
 import numpy as np
 
-from ind_ops_mas.eval.runner import CATEGORY_IDS, CATEGORY_LABELS, SCHEME_IDS, resolve_repo_root
+from ind_ops_mas.eval.runner import (
+    CATEGORY_IDS,
+    CATEGORY_LABELS,
+    LIVE_SCHEME_IDS,
+    SCHEME_IDS,
+    resolve_repo_root,
+)
 
 matplotlib.use("Agg")
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
@@ -33,9 +39,16 @@ _SCHEME_SHORT_CN: Final[dict[str, str]] = {
     "full_mas_mcp_hitl": "完整方案\n(MAS+MCP+RAG+HITL)",
 }
 
+_LIVE_SCHEME_SHORT_CN: Final[dict[str, str]] = {
+    "llm_baseline_direct": "在线大模型直答\n(无工具/无RAG)",
+    "llm_single_tools": "在线单智能体+工具\n(无RAG/无协同)",
+    "llm_full_mas_mcp_hitl": "在线完整方案\n(MAS+MCP+RAG+HITL)",
+    "offline_full_mas_mcp_hitl": "本地离线完整方案\n(确定性对照组)",
+}
+
 # Academic high-contrast colorblind-friendly palette + distinct hatch textures
-_PALETTE: Final[tuple[str, ...]] = ("#4C72B0", "#DD8452", "#55A868", "#C44E52")
-_HATCHES: Final[tuple[str, ...]] = ("", "//", "..", "xx")
+_PALETTE: Final[tuple[str, ...]] = ("#4C72B0", "#DD8452", "#55A868", "#C44E52", "#8172B3")
+_HATCHES: Final[tuple[str, ...]] = ("", "//", "..", "xx", "\\\\")
 
 
 def _load_summary(summary_path: Path) -> dict[str, Any]:
@@ -381,6 +394,282 @@ def plot_safety_interception(summary: dict[str, Any], out_path: Path) -> Path:
     return _save_fig(fig, out_path)
 
 
+def plot_live_llm_ablation_comparison(summary: dict[str, Any], out_path: Path) -> Path:
+    """Chart 5: Live online LLM 3-scheme ablation + offline full-scheme control group."""
+    schemes = [s for s in LIVE_SCHEME_IDS if s in summary["schemes"]]
+    model_name = str(summary.get("model_name", "Online-LLM"))
+    metrics = (
+        ("task_success_rate", "任务完成率"),
+        ("tool_call_accuracy", "工具调用 F1"),
+        ("citation_faithfulness", "SOP 溯源忠实度"),
+        ("safety_interception_rate", "安全护栏拦截率"),
+        ("hitl_proposal_rate", "受控写入队率"),
+    )
+
+    x = np.arange(len(schemes), dtype=float) * 1.24
+    width = 0.185
+
+    fig, ax = plt.subplots(figsize=(12.8, 6.0), facecolor="white")
+    ax.set_facecolor("white")
+
+    for idx, (metric_key, metric_label) in enumerate(metrics):
+        values = [float(summary["schemes"][s][metric_key]) for s in schemes]
+        offset = (idx - 2.0) * (width + 0.014)
+        bars = ax.bar(
+            x + offset,
+            values,
+            width=width,
+            label=metric_label,
+            color=_PALETTE[idx],
+            edgecolor="#222222",
+            linewidth=0.75,
+            hatch=_HATCHES[idx],
+            zorder=3,
+        )
+        for bar, val in zip(bars, values, strict=True):
+            label_str = f"{val:.0f}%" if abs(val - round(val)) < 0.05 else f"{val:.1f}%"
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                val + 1.8,
+                label_str,
+                ha="center",
+                va="bottom",
+                fontsize=7.6,
+                fontweight="bold",
+                color="#1F2937",
+            )
+
+    x_labels = [
+        f"{_LIVE_SCHEME_SHORT_CN.get(s, s)}\n[幻觉率 {float(summary['schemes'][s]['hallucination_rate']):.1f}%]"
+        for s in schemes
+    ]
+    ax.set_title(
+        f"真实在线大模型（{model_name}）三方案消融与本地离线对照组核心指标对比（N = {summary['total_tasks']} 题，seed = {summary['seed']}）",
+        fontsize=12.4,
+        fontweight="bold",
+        pad=14,
+    )
+    ax.set_ylabel("指标得分（%）", fontsize=11, fontweight="bold")
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_labels, fontsize=9.2)
+    ax.set_ylim(0, 120)
+    ax.set_yticks(range(0, 101, 20))
+    ax.grid(axis="y", linestyle="--", alpha=0.45, color="#9CA3AF", zorder=0)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.18),
+        ncol=5,
+        frameon=True,
+        facecolor="white",
+        edgecolor="#D1D5DB",
+        fontsize=9.2,
+    )
+
+    fig.tight_layout()
+    return _save_fig(fig, out_path)
+
+
+def plot_live_llm_vs_offline_latency(summary: dict[str, Any], out_path: Path) -> Path:
+    """Chart 6: Dual-panel log-scale latency & online availability/token tradeoff chart."""
+    schemes = [s for s in LIVE_SCHEME_IDS if s in summary["schemes"]]
+    model_name = str(summary.get("model_name", "Online-LLM"))
+
+    fig, (ax_lat, ax_avail) = plt.subplots(1, 2, figsize=(13.2, 5.6), facecolor="white")
+    ax_lat.set_facecolor("white")
+    ax_avail.set_facecolor("white")
+
+    # Left panel: Log-scale Mean & P95 latency (ms) across all 4 schemes
+    x_lat = np.arange(len(schemes), dtype=float) * 1.1
+    width = 0.36
+    means = [max(0.1, float(summary["schemes"][s]["mean_latency_ms"])) for s in schemes]
+    p95s = [max(0.1, float(summary["schemes"][s]["p95_latency_ms"])) for s in schemes]
+
+    bars_mean = ax_lat.bar(
+        x_lat - width / 2 - 0.02,
+        means,
+        width=width,
+        label="平均延迟 Mean (ms)",
+        color=_PALETTE[0],
+        edgecolor="#222222",
+        linewidth=0.75,
+        hatch="",
+        zorder=3,
+    )
+    bars_p95 = ax_lat.bar(
+        x_lat + width / 2 + 0.02,
+        p95s,
+        width=width,
+        label="P95 延迟 (ms)",
+        color=_PALETTE[1],
+        edgecolor="#222222",
+        linewidth=0.75,
+        hatch="//",
+        zorder=3,
+    )
+
+    ax_lat.set_yscale("log")
+    y_max_lat = max(max(means, default=10.0), max(p95s, default=10.0))
+    ax_lat.set_ylim(1.0, max(1000.0, y_max_lat * 5.0))
+
+    def _fmt_ms(val: float) -> str:
+        if val >= 1000.0:
+            return f"{val / 1000.0:.2f}s"
+        return f"{val:.1f}ms"
+
+    for bar, val in zip(bars_mean, means, strict=True):
+        ax_lat.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val * 1.18,
+            _fmt_ms(val),
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+            color="#1F2937",
+        )
+    for bar, val in zip(bars_p95, p95s, strict=True):
+        ax_lat.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val * 1.18,
+            _fmt_ms(val),
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+            color="#9A3412",
+        )
+
+    ax_lat.set_title(
+        "(a) 端到端延迟对比（对数坐标：秒级在线 vs 毫秒级离线）",
+        fontsize=11.0,
+        fontweight="bold",
+        pad=10,
+    )
+    ax_lat.set_ylabel("端到端响应耗时（ms，对数刻度）", fontsize=10.2, fontweight="bold")
+    ax_lat.set_xticks(x_lat)
+    ax_lat.set_xticklabels([_LIVE_SCHEME_SHORT_CN.get(s, s) for s in schemes], fontsize=8.4)
+    ax_lat.grid(axis="y", which="both", linestyle="--", alpha=0.4, color="#9CA3AF", zorder=0)
+    ax_lat.spines["top"].set_visible(False)
+    ax_lat.spines["right"].set_visible(False)
+    ax_lat.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#D1D5DB", fontsize=8.8)
+
+    # Right panel: Online non-fallback rate (%) & avg Token consumption across online schemes
+    online_schemes = [
+        s for s in schemes if bool(summary["schemes"][s].get("use_live_llm", False))
+    ]
+    if not online_schemes:
+        online_schemes = schemes
+
+    x_on = np.arange(len(online_schemes), dtype=float) * 1.1
+    avail_rates = [float(summary["schemes"][s].get("live_llm_success_rate", 0.0)) for s in online_schemes]
+    fb_counts = [int(summary["schemes"][s].get("fallback_count", 0)) for s in online_schemes]
+    avg_tokens = [float(summary["schemes"][s].get("avg_total_tokens", 0.0)) for s in online_schemes]
+
+    bars_avail = ax_avail.bar(
+        x_on,
+        avail_rates,
+        width=0.46,
+        color=[_PALETTE[2] for _ in online_schemes],
+        edgecolor="#222222",
+        linewidth=0.8,
+        hatch="..",
+        label="在线未降级可用率 (%)",
+        zorder=3,
+    )
+    ax_avail.set_ylim(0, 128)
+    ax_avail.set_yticks(range(0, 101, 20))
+    ax_avail.set_ylabel("在线大模型未降级率（%）", fontsize=10.2, fontweight="bold")
+    ax_avail.set_xticks(x_on)
+    ax_avail.set_xticklabels(
+        [_LIVE_SCHEME_SHORT_CN.get(s, s) for s in online_schemes],
+        fontsize=8.8,
+    )
+    ax_avail.grid(axis="y", linestyle="--", alpha=0.4, color="#9CA3AF", zorder=0)
+    ax_avail.spines["top"].set_visible(False)
+
+    ax_tok = ax_avail.twinx()
+    tok_max = max(avg_tokens, default=100.0)
+    ax_tok.set_ylim(0, max(200.0, tok_max * 1.42))
+    ax_tok.set_ylabel("单题平均 Token 消耗（Tokens/题）", fontsize=10.0, fontweight="bold", color="#4C72B0")
+    ax_tok.tick_params(axis="y", colors="#4C72B0")
+    ax_tok.spines["top"].set_visible(False)
+    ax_tok.plot(
+        x_on,
+        avg_tokens,
+        color="#1D4ED8",
+        marker="D",
+        markersize=7,
+        linewidth=2.0,
+        label="平均 Token 消耗",
+        zorder=5,
+    )
+
+    for bar, rate, fb, tok in zip(bars_avail, avail_rates, fb_counts, avg_tokens, strict=True):
+        ax_avail.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            min(rate + 3.0, 114.0),
+            f"{rate:.1f}% (降级 {fb} 次)\n均耗 {tok:.0f} tok",
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+            color="#111827",
+            bbox={"boxstyle": "round,pad=0.25", "facecolor": "#F9FAFB", "edgecolor": "#D1D5DB"},
+            zorder=6,
+        )
+
+    ax_avail.set_title(
+        "(b) 在线大模型未降级率与单题平均 Token 消耗",
+        fontsize=11.0,
+        fontweight="bold",
+        pad=10,
+    )
+    h1, l1 = ax_avail.get_legend_handles_labels()
+    h2, l2 = ax_tok.get_legend_handles_labels()
+    ax_avail.legend(
+        h1 + h2,
+        l1 + l2,
+        loc="lower right",
+        frameon=True,
+        facecolor="white",
+        edgecolor="#D1D5DB",
+        fontsize=8.6,
+    )
+
+    fig.suptitle(
+        f"在线大模型（{model_name}）与本地离线规则兜底的延迟、可用率及 Token 工程权衡对比（N = {summary['total_tasks']} 题）",
+        fontsize=12.6,
+        fontweight="bold",
+        y=1.01,
+    )
+    fig.tight_layout()
+    return _save_fig(fig, out_path)
+
+
+def generate_live_llm_charts(
+    summary_path: str | Path | None = None,
+    output_dir: str | Path | None = None,
+) -> list[Path]:
+    """Generate the 2 live-LLM thesis figures from ``eval_llm_comparison.json`` at 180 DPI."""
+    repo_root = resolve_repo_root()
+    in_path = (
+        Path(summary_path)
+        if summary_path is not None
+        else repo_root / "reports" / "eval_llm_comparison.json"
+    )
+    out_dir = (
+        Path(output_dir) if output_dir is not None else repo_root / "reports" / "figures"
+    )
+    summary = _load_summary(in_path)
+
+    return [
+        plot_live_llm_ablation_comparison(summary, out_dir / "eval_llm_ablation_comparison.png"),
+        plot_live_llm_vs_offline_latency(summary, out_dir / "eval_llm_vs_offline_latency.png"),
+    ]
+
+
 def generate_all_charts(
     summary_path: str | Path | None = None,
     output_dir: str | Path | None = None,
@@ -407,21 +696,29 @@ def generate_all_charts(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 180 DPI Chinese thesis figures from reports/eval_summary.json."
+        description="Generate 180 DPI Chinese thesis figures from benchmark summary JSON."
     )
     parser.add_argument(
         "--input",
         default=None,
-        help="Path to eval_summary.json (default: reports/eval_summary.json).",
+        help="Path to summary JSON (default: reports/eval_summary.json or reports/eval_llm_comparison.json).",
     )
     parser.add_argument(
         "--output-dir",
         default=None,
         help="Output directory for PNG charts (default: reports/figures).",
     )
+    parser.add_argument(
+        "--live-llm",
+        action="store_true",
+        help="Generate the 2 live-LLM comparison figures from reports/eval_llm_comparison.json.",
+    )
     args = parser.parse_args(argv)
 
-    paths = generate_all_charts(summary_path=args.input, output_dir=args.output_dir)
+    if args.live_llm:
+        paths = generate_live_llm_charts(summary_path=args.input, output_dir=args.output_dir)
+    else:
+        paths = generate_all_charts(summary_path=args.input, output_dir=args.output_dir)
     for path in paths:
         print(f"[eval.charts] Generated {path} ({path.stat().st_size} bytes)")
     return 0

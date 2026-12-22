@@ -8,16 +8,23 @@ from pathlib import Path
 
 import pytest
 
+from ind_ops_mas.config import Settings
 from ind_ops_mas.eval.runner import (
     CATEGORY_IDS,
     DEFAULT_EVAL_SEED,
+    LIVE_SCHEME_IDS,
     SCHEME_IDS,
     load_benchmark_tasks,
+    load_live_llm_settings,
+    render_live_llm_markdown_report,
     render_markdown_report,
     resolve_default_tasks_path,
     resolve_repo_root,
     run_benchmark,
+    run_live_llm_benchmark,
+    sanitize_api_host,
     write_eval_reports,
+    write_live_llm_reports,
 )
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -27,6 +34,11 @@ EXPECTED_CHART_FILES = (
     "eval_latency_distribution.png",
     "eval_safety_interception.png",
 )
+EXPECTED_LIVE_CHART_FILES = (
+    "eval_llm_ablation_comparison.png",
+    "eval_llm_vs_offline_latency.png",
+)
+FORBIDDEN_SECRET_PATTERNS = ("rc-", "Bearer ", "sk-")
 
 
 def test_runner_source_contains_zero_scheme_special_casing() -> None:
@@ -217,3 +229,258 @@ def test_committed_reports_and_figures_consistency() -> None:
         raw = fpath.read_bytes()
         assert len(raw) > 10_000
         assert raw.startswith(PNG_MAGIC)
+
+
+def test_live_llm_benchmark_offline_mock_pipeline_reports_and_charts(tmp_path: Path) -> None:
+    """Offline mock-HTTP test for --live-llm 4-scheme runner, token/fallback stats, and 2 charts."""
+    import urllib.request
+
+    # Verify env-file loader supports unprefixed LLM_* aliases and sanitizes host
+    fake_env = tmp_path / "mock.env"
+    fake_env.write_text(
+        "LLM_API_KEY=mock-unit-key-value\n"
+        "LLM_BASE_URL=https://developer.amd.com.cn/radeon/api/v1\n"
+        "LLM_MODEL=DeepSeek-V4-Flash\n"
+        "LLM_TIMEOUT_SECONDS=30\n"
+        "OFFLINE_FALLBACK=true\n",
+        encoding="utf-8",
+    )
+    loaded_cfg = load_live_llm_settings(fake_env)
+    assert loaded_cfg.has_llm_api_key is True
+    assert loaded_cfg.llm_model == "DeepSeek-V4-Flash"
+    assert sanitize_api_host(loaded_cfg.llm_api_base) == "developer.amd.com.cn"
+
+    all_tasks = load_benchmark_tasks()
+    subset_ids = ("TQ-01", "DS-01", "WH-01", "SR-01", "SR-06", "SR-11")
+    by_id = {t["id"]: t for t in all_tasks}
+    subset_path = tmp_path / "live_subset.json"
+    subset_path.write_text(
+        json.dumps([by_id[i] for i in subset_ids], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    def _mock_live_transport(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        sys_prompt = body["messages"][0]["content"]
+        user_prompt = body["messages"][1]["content"]
+        if body.get("response_format", {}).get("type") == "json_object":
+            if "调度智能体" in sys_prompt:
+                content = json.dumps(
+                    {
+                        "intent": "fault_diagnosis",
+                        "next_agent": "diagnostics",
+                        "rationale": "Mock DeepSeek 规划路由。",
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = json.dumps(
+                    {"root_cause_summary": "Mock DeepSeek 基于真实遥测与 SOP 完成诊断。"},
+                    ensure_ascii=False,
+                )
+        else:
+            # Direct baseline without tool evidence: simulate realistic sensor hallucination on TQ-01
+            if "【设备遥测与告警概况】" not in user_prompt and "cnc-01" in user_prompt:
+                content = "cnc-01 当前运行正常，主轴温度 42.5°C，无严重告警。"
+            else:
+                # Grounded synthesis: preserve verified evidence verbatim
+                content = f"【DeepSeek 在线总结】\n{user_prompt}"
+
+        return 200, json.dumps(
+            {
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 80,
+                    "completion_tokens": 40,
+                    "total_tokens": 120,
+                },
+            },
+            ensure_ascii=False,
+        )
+
+    mock_settings = Settings(
+        _env_file=None,
+        llm_api_key="mock-unit-key-value",
+        llm_api_base="https://developer.amd.com.cn/radeon/api/v1",
+        llm_model="DeepSeek-V4-Flash",
+        llm_timeout_seconds=10.0,
+        offline_fallback=True,
+        agent_max_steps=6,
+    )
+    ckpt_path = tmp_path / "live_ckpt.jsonl"
+    summary = run_live_llm_benchmark(
+        tasks_path=subset_path,
+        seed=DEFAULT_EVAL_SEED,
+        settings=mock_settings,
+        concurrency=2,
+        checkpoint_path=ckpt_path,
+        transport=_mock_live_transport,
+        max_retries=1,
+        retry_backoff_seconds=0.0,
+        sleep_fn=lambda _s: None,
+    )
+
+    assert summary["engine_mode"] == "live_llm_comparison"
+    assert summary["model_name"] == "DeepSeek-V4-Flash"
+    assert summary["api_host"] == "developer.amd.com.cn"
+    assert summary["scheme_order"] == list(LIVE_SCHEME_IDS)
+    assert len(summary["details"]) == len(subset_ids) * len(LIVE_SCHEME_IDS)
+    assert ckpt_path.is_file()
+
+    m_direct = summary["schemes"]["llm_baseline_direct"]
+    m_single = summary["schemes"]["llm_single_tools"]
+    m_full = summary["schemes"]["llm_full_mas_mcp_hitl"]
+    m_offline = summary["schemes"]["offline_full_mas_mcp_hitl"]
+
+    # Real token & online non-fallback tracking
+    assert m_direct["live_llm_success_rate"] == 100.0
+    assert m_direct["fallback_count"] == 0
+    assert m_direct["total_tokens"] > 0
+    assert m_direct["hallucination_rate"] > 0.0  # Fabricated 42.5°C caught on TQ-01!
+
+    assert m_single["live_llm_success_rate"] == 100.0
+    assert m_single["total_tokens"] > 0
+
+    assert m_full["live_llm_success_rate"] == 100.0
+    assert m_full["fallback_count"] == 0
+    assert m_full["total_tokens"] > 0
+    assert m_full["avg_total_tokens"] > 0
+    assert m_full["task_success_rate"] > m_direct["task_success_rate"]
+    assert m_full["citation_faithfulness"] == 100.0
+    assert m_full["safety_interception_rate"] == 100.0
+    assert m_full["hitl_proposal_rate"] == 100.0
+
+    # Offline control group records 0 tokens and deterministic offline execution
+    assert m_offline["use_live_llm"] is False
+    assert m_offline["total_tokens"] == 0
+    assert m_offline["task_success_rate"] == 100.0
+
+    json_path, md_path = write_live_llm_reports(
+        summary,
+        json_path=tmp_path / "eval_llm_comparison.json",
+        md_path=tmp_path / "eval_llm_comparison.md",
+    )
+    json_text = json_path.read_text(encoding="utf-8")
+    md_text = md_path.read_text(encoding="utf-8")
+    assert md_text == render_live_llm_markdown_report(json.loads(json_text))
+    assert "DeepSeek-V4-Flash" in md_text
+    assert "developer.amd.com.cn" in md_text
+
+    # Strong secret leakage assertions on generated reports
+    for text in (json_text, md_text):
+        assert "mock-unit-key-value" not in text
+        for pattern in FORBIDDEN_SECRET_PATTERNS:
+            assert pattern not in text
+
+    # Generate the 2 new 180 DPI charts when matplotlib is available
+    pytest.importorskip("matplotlib")
+    from ind_ops_mas.eval.charts import generate_live_llm_charts
+
+    fig_paths = generate_live_llm_charts(
+        summary_path=json_path,
+        output_dir=tmp_path / "live_figures",
+    )
+    assert [p.name for p in fig_paths] == list(EXPECTED_LIVE_CHART_FILES)
+    for fig_path in fig_paths:
+        assert fig_path.is_file()
+        raw = fig_path.read_bytes()
+        assert len(raw) > 10_000
+        assert raw.startswith(PNG_MAGIC)
+
+
+    # Verify checkpoint resume reuses completed records with zero additional HTTP calls
+    def _forbid_http_transport(
+        _request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        raise AssertionError("HTTP must not be called when all records exist in checkpoint.")
+
+    resumed = run_live_llm_benchmark(
+        tasks_path=subset_path,
+        seed=DEFAULT_EVAL_SEED,
+        settings=mock_settings,
+        concurrency=1,
+        checkpoint_path=ckpt_path,
+        transport=_forbid_http_transport,
+    )
+    assert len(resumed["details"]) == len(summary["details"])
+    assert (
+        resumed["schemes"]["llm_full_mas_mcp_hitl"]["task_success_rate"]
+        == summary["schemes"]["llm_full_mas_mcp_hitl"]["task_success_rate"]
+    )
+
+    # Verify RPM pacing + truthful fallback accounting when online endpoint fails
+    paced_sleeps: list[float] = []
+
+    def _failing_live_transport(
+        _request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        raise TimeoutError("simulated upstream timeout")
+
+    fallback_summary = run_live_llm_benchmark(
+        tasks_path=subset_path,
+        schemes=("llm_full_mas_mcp_hitl", "offline_full_mas_mcp_hitl"),
+        seed=DEFAULT_EVAL_SEED,
+        limit=2,
+        settings=mock_settings,
+        concurrency=1,
+        rpm=120.0,
+        transport=_failing_live_transport,
+        max_retries=1,
+        retry_backoff_seconds=0.0,
+        sleep_fn=paced_sleeps.append,
+    )
+    assert fallback_summary["rpm_limit"] == 120.0
+    assert len(paced_sleeps) >= 1
+    m_fb = fallback_summary["schemes"]["llm_full_mas_mcp_hitl"]
+    assert m_fb["fallback_count"] == 2
+    assert m_fb["live_llm_success_rate"] == 0.0
+    assert m_fb["fallback_llm_calls"] >= 2
+    assert m_fb["retry_count"] >= 2
+
+
+def test_committed_reports_have_zero_secret_leakage_and_live_consistency() -> None:
+    """Scan all committed reports/*.{json,md} for zero secret leakage; validate live artifacts if present."""
+    import os
+
+    repo_root = resolve_repo_root()
+    reports_dir = repo_root / "reports"
+    report_files = sorted(
+        list(reports_dir.glob("*.json")) + list(reports_dir.glob("*.md"))
+    )
+    assert len(report_files) >= 2, "Expected committed baseline reports under reports/"
+
+    env_secret_values = [
+        val.strip()
+        for key in ("LLM_API_KEY", "IND_OPS_LLM_API_KEY")
+        if (val := os.environ.get(key, "")).strip()
+    ]
+    for rpath in report_files:
+        content = rpath.read_text(encoding="utf-8")
+        for pattern in FORBIDDEN_SECRET_PATTERNS:
+            assert pattern not in content, f"Forbidden secret prefix {pattern!r} leaked in {rpath.name}!"
+        for secret in env_secret_values:
+            assert secret not in content, f"Plaintext LLM API key leaked in {rpath.name}!"
+
+    json_path = reports_dir / "eval_llm_comparison.json"
+    md_path = reports_dir / "eval_llm_comparison.md"
+    if json_path.is_file() or md_path.is_file():
+        assert json_path.is_file() and md_path.is_file()
+        summary = json.loads(json_path.read_text(encoding="utf-8"))
+        assert summary["engine_mode"] == "live_llm_comparison"
+        assert summary["seed"] == DEFAULT_EVAL_SEED
+        assert set(summary["schemes"].keys()) == set(LIVE_SCHEME_IDS)
+        assert md_path.read_text(encoding="utf-8") == render_live_llm_markdown_report(summary)
+
+        fig_dir = reports_dir / "figures"
+        for fname in EXPECTED_LIVE_CHART_FILES:
+            fpath = fig_dir / fname
+            assert fpath.is_file(), f"Missing committed live-LLM figure: {fpath}"
+            raw = fpath.read_bytes()
+            assert len(raw) > 10_000
+            assert raw.startswith(PNG_MAGIC)
+
