@@ -1,0 +1,71 @@
+# MCP 工具与安全护栏契约规范（MCP Tools Spec）
+
+> 对应代码实现：[mcp_tools.py](../../src/ind_ops_mas/contracts/mcp_tools.py)
+> 适用分支：`feat/mqtt-mcp`（MCP Server 实现）、`feat/multi-agent`（MCP Client 与编排调用）
+
+## 1. 统一响应信封 `McpToolEnvelope[T]`
+
+所有 3 个 MCP Server 的全部工具调用必须返回统一信封结构（配置 `extra="forbid", allow_inf_nan=False`）：
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `ok` | `bool` | 必填 | 工具是否成功执行 |
+| `tool` | `str` | 长度 `1..64` | 工具名称 |
+| `data` | `T \| null` | 可选 | 业务载荷对象（`ok=true` 时返回） |
+| `error` | `str \| null` | 一致性校验 | `ok=true` 时必须为 `null`；`ok=false` 时必须为非空错误描述 |
+| `latency_ms` | `float` | `>= 0.0` | 工具执行耗时（毫秒） |
+
+## 2. 三个标准 MCP Server 与权限隔离
+
+### 2.1 `telemetry-mcp`（只读）
+
+| 工具名 | 入参模型 | 出参模型 | 说明 |
+| --- | --- | --- | --- |
+| `list_devices` | `ListDevicesInput` | `ListDevicesOutput` | 按产线/状态查询设备台账（`limit <= 50`） |
+| `get_device_telemetry` | `GetDeviceTelemetryInput` | `GetDeviceTelemetryOutput` | 获取指定设备近期遥测点（支持仅筛选异常） |
+| `detect_device_anomaly` | `DetectDeviceAnomalyInput` | `DetectDeviceAnomalyOutput` | 结合设备阈值分析滑动窗口异常指标与健康度 |
+| `list_active_alerts` | `ListActiveAlertsInput` | `ListActiveAlertsOutput` | 查询未关闭设备告警列表 |
+
+### 2.2 `knowledge-mcp`（只读 RAG）
+
+| 工具名 | 入参模型 | 出参模型 | 说明 |
+| --- | --- | --- | --- |
+| `search_sop_docs` | `SearchSopDocsInput` | `SearchSopDocsOutput` | 检索维护手册与 SOP 知识片段 |
+
+`SopDocChunk` 单条结果**强制包含出处引用字段**：
+- `doc_name`：SOP 文档名
+- `section`：章节标题
+- `score`：相关性得分（`0.0 ~ 1.0`）
+- `excerpt`：命中原文摘录
+
+### 2.3 `workorder-mcp`（读写权限隔离）
+
+#### 只读工具
+- `list_workorders`：`ListWorkordersInput` -> `ListWorkordersOutput`
+- `get_workorder_detail`：`GetWorkorderDetailInput` -> `WorkorderDetail`
+
+#### 受控写工具（强制 Human-in-the-Loop 人工审批）
+- `draft_workorder`：`DraftWorkorderInput` -> `PendingApprovalResult`
+- `request_status_change`：`RequestStatusChangeInput` -> `PendingApprovalResult`
+- `request_shutdown_advice`：`RequestShutdownAdviceInput` -> `PendingApprovalResult`
+
+**不可绕过红线约束（`PendingApprovalResult`）**：
+- 模型配置 `ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)`：实例化后**不可原地修改**字段，且自动拒绝纯空白 `approval_id`、`target_id`、`summary`。
+- `status: Literal["pending_approval"]`（禁止直接返回 `approved` 或 `in_progress`）
+- `requires_human_approval: Literal[True]`（禁止设置为 `False`）
+- `approval_id: str`（对应写入 `approval_requests` 表的审批单号）
+- `action_type`: `draft_workorder` / `request_status_change` / `request_shutdown_advice`
+- **`target_id` 唯一冻结语义**：
+  - `draft_workorder`：新创建的草稿工单 ID（`workorder_id`，如 `"wo-001"`，写入 `workorders` 表且 `status="pending_approval"`，`payload_json` 保存完整草稿字段）；
+  - `request_status_change`：待变更状态的已有工单 ID（`workorder_id`，如 `"wo-001"`）；
+  - `request_shutdown_advice`：建议停机的设备 ID（`device_id`，如 `"cnc-01"`）。
+
+## 3. 只读 SQL 安全护栏（`validate_readonly_sql`）
+
+任何通过只读 SQL 通道查询本地 SQLite 的工具必须先经过 `validate_readonly_sql(sql: str, max_limit: int = 50) -> str` 校验：
+
+1. **严格参数类型**：`max_limit` 必须为 `1..50` 的严格 `int`，显式拒绝 `bool`（防止 `max_limit=True` 绕过）。
+2. **词法与括号深度扫描**：单遍扫描并安全掩码单引号字符串字面量（正确处理 `''` 转义）及合法引号标识符，避免误杀合法运维查询字面量（如 `WHERE message LIKE '%limit%'`、`'%update%'`、`'%replace bearing%'`、`name = 'cnc--01'`、`name = 'a;b'`）；同时拦截任何未闭合引号/括号及带引号的 SQLite 系统元数据/PRAGMA 标识符。
+3. **禁止注释与多语句**：对非字面量部分严格拦截 `--`、`/*`、`*/` 注释；允许至多一个末尾分号并剥离，语句内部任何分号抛出 `SqlGuardrailError`。
+4. **白名单与扩展黑名单**：仅允许单条 `SELECT` 或 `WITH` 语句；拦截 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`REPLACE`、`ATTACH`、`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`TRIGGER`、`EXEC`、`EXECUTE`、`LOAD_EXTENSION`、`RECURSIVE`、`EXPLAIN`、`ANALYZE`、`SAVEPOINT`、`BEGIN`、`COMMIT`、`ROLLBACK`、`ZEROBLOB`、`RANDOMBLOB`，并拦截所有表值 PRAGMA 函数（`\bPRAGMA_[A-Z0-9_]+\b`）及 SQLite 元数据表（`\bSQLITE_(MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)\b`）。
+5. **括号深度 0 层外层 `LIMIT` 校验**：仅允许括号深度 0 层的纯正整数字面量 `LIMIT n [OFFSET k]`；拒绝 `LIMIT (100)`、`LIMIT 80 OFFSET (0)`、`LIMIT 1, 100`、`LIMIT -1`、`LIMIT 0` 及表达式/多外层 `LIMIT`；无外层 `LIMIT` 时自动追加 `LIMIT {max_limit}`，超出 `max_limit` 时强制收紧为 `LIMIT {max_limit}`（保留合法整数 `OFFSET k`）。

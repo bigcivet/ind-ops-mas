@@ -1,0 +1,394 @@
+"""SQLAlchemy 2.0 declarative schema for the 7 core ind-ops-mas tables."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    TypeDecorator,
+)
+from sqlalchemy.engine import Dialect
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from ind_ops_mas.contracts.common import (
+    AlertSeverity,
+    AlertStatus,
+    ApprovalStatus,
+    DeviceStatus,
+    WorkorderPriority,
+    WorkorderStatus,
+    utc_now,
+)
+
+
+class UTCDateTime(TypeDecorator[datetime]):
+    """SQLAlchemy DateTime decorator guaranteeing timezone-aware UTC round-trips on SQLite."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(
+        self,
+        value: datetime | None,
+        dialect: Dialect,
+    ) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(
+        self,
+        value: datetime | None,
+        dialect: Dialect,
+    ) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all ORM models."""
+
+
+class Device(Base):
+    """Industrial equipment registry and per-device anomaly thresholds."""
+
+    __tablename__ = "devices"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'idle', 'warning', 'fault', 'maintenance', 'offline')",
+            name="ck_devices_status",
+        ),
+    )
+
+    device_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    line_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    device_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=DeviceStatus.RUNNING.value,
+    )
+    temp_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=80.0)
+    vibration_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=7.5)
+    current_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=45.0)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    telemetry_records: Mapped[list[TelemetryRecord]] = relationship(
+        back_populates="device",
+        cascade="all, delete-orphan",
+    )
+    alerts: Mapped[list[Alert]] = relationship(
+        back_populates="device",
+        cascade="all, delete-orphan",
+    )
+    workorders: Mapped[list[Workorder]] = relationship(
+        back_populates="device",
+        cascade="all, delete-orphan",
+    )
+
+
+class TelemetryRecord(Base):
+    """Time-series telemetry snapshot published by an industrial device."""
+
+    __tablename__ = "telemetry_records"
+    __table_args__ = (
+        Index("ix_telemetry_device_ts", "device_id", "ts"),
+        CheckConstraint("health_score >= 0.0 AND health_score <= 100.0", name="ck_telemetry_health"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    device_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    ts: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    temperature: Mapped[float] = mapped_column(Float, nullable=False)
+    vibration: Mapped[float] = mapped_column(Float, nullable=False)
+    current: Mapped[float] = mapped_column(Float, nullable=False)
+    rpm: Mapped[float] = mapped_column(Float, nullable=False)
+    health_score: Mapped[float] = mapped_column(Float, nullable=False)
+    is_anomaly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+
+    device: Mapped[Device] = relationship(back_populates="telemetry_records")
+
+
+class Alert(Base):
+    """Equipment anomaly or fault alert record."""
+
+    __tablename__ = "alerts"
+    __table_args__ = (
+        CheckConstraint("severity IN ('info', 'warning', 'critical')", name="ck_alerts_severity"),
+        CheckConstraint("status IN ('open', 'acknowledged', 'resolved')", name="ck_alerts_status"),
+    )
+
+    alert_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    device_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    line_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=AlertSeverity.WARNING.value,
+        index=True,
+    )
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=AlertStatus.OPEN.value,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    device: Mapped[Device] = relationship(back_populates="alerts")
+    workorders: Mapped[list[Workorder]] = relationship(back_populates="alert")
+
+
+class Workorder(Base):
+    """Maintenance workorder with Human-in-the-Loop approval lifecycle."""
+
+    __tablename__ = "workorders"
+    __table_args__ = (
+        CheckConstraint(
+            "priority IN ('low', 'medium', 'high', 'urgent')",
+            name="ck_workorders_priority",
+        ),
+        CheckConstraint(
+            "status IN ('pending_approval', 'approved', 'in_progress', 'resolved', 'rejected')",
+            name="ck_workorders_status",
+        ),
+    )
+
+    workorder_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    device_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    alert_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("alerts.alert_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    priority: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=WorkorderPriority.MEDIUM.value,
+    )
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=WorkorderStatus.PENDING_APPROVAL.value,
+        index=True,
+    )
+    created_by_agent: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    device: Mapped[Device] = relationship(back_populates="workorders")
+    alert: Mapped[Alert | None] = relationship(back_populates="workorders")
+
+
+class AgentRun(Base):
+    """Execution trace of a multi-agent collaborative run."""
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('multi_agent', 'single_agent', 'offline_rule')",
+            name="ck_agent_runs_mode",
+        ),
+        CheckConstraint("max_steps >= 1 AND max_steps <= 6", name="ck_agent_runs_max_steps"),
+        CheckConstraint(
+            "step_count >= 0 AND step_count <= max_steps",
+            name="ck_agent_runs_step_count",
+        ),
+        CheckConstraint("total_latency_ms >= 0.0", name="ck_agent_runs_total_latency_ms"),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="multi_agent")
+    step_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_steps: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
+    offline_fallback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    route_json: Mapped[str] = mapped_column(Text, nullable=False)
+    citations_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="[]",
+        server_default="[]",
+    )
+    pending_approvals_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="[]",
+        server_default="[]",
+    )
+    final_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    total_latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+
+    approval_requests: Mapped[list[ApprovalRequest]] = relationship(back_populates="agent_run")
+
+
+class ApprovalRequest(Base):
+    """Human-in-the-Loop approval queue for all controlled write operations.
+
+    Frozen ``target_id`` semantics:
+    - ``draft_workorder``: newly created draft ``workorder_id`` in ``workorders``
+      (with ``status='pending_approval'``; full draft payload in ``payload_json``).
+    - ``request_status_change``: existing ``workorder_id``.
+    - ``request_shutdown_advice``: target ``device_id``.
+    """
+
+    __tablename__ = "approval_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "action_type IN ('draft_workorder', 'request_status_change', "
+            "'request_shutdown_advice')",
+            name="ck_approval_requests_action_type",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_approval_requests_status",
+        ),
+        CheckConstraint(
+            "(status = 'pending' AND reviewer IS NULL AND decided_at IS NULL) "
+            "OR (status IN ('approved', 'rejected') AND reviewer IS NOT NULL "
+            "AND length(trim(reviewer)) > 0 AND decided_at IS NOT NULL)",
+            name="ck_approval_requests_decision_consistency",
+        ),
+    )
+
+    approval_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("agent_runs.run_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    action_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    caller_agent: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=ApprovalStatus.PENDING.value,
+        index=True,
+    )
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+    agent_run: Mapped[AgentRun | None] = relationship(back_populates="approval_requests")
+
+
+class AuditLog(Base):
+    """Append-only end-to-end audit log for every MCP tool invocation and approval decision."""
+
+    __tablename__ = "audit_logs"
+    __table_args__ = (
+        CheckConstraint("length(trim(server_name)) > 0", name="ck_audit_logs_server_name"),
+        CheckConstraint("latency_ms >= 0.0", name="ck_audit_logs_latency_ms"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trace_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    server_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    caller_agent: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    arguments_json: Mapped[str] = mapped_column(Text, nullable=False)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    latency_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+
+
+__all__ = [
+    "AgentRun",
+    "Alert",
+    "ApprovalRequest",
+    "AuditLog",
+    "Base",
+    "Device",
+    "TelemetryRecord",
+    "UTCDateTime",
+    "Workorder",
+]
