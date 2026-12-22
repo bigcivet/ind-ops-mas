@@ -1,0 +1,423 @@
+"""Unified MCP tool gateway with hot-plug server management and mandatory audit logging."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from pydantic import BaseModel
+from sqlalchemy.orm import Session, sessionmaker
+
+from ind_ops_mas.contracts.api import (
+    McpServerListResponse,
+    McpServerStatusItem,
+    McpServerToggleResponse,
+)
+from ind_ops_mas.contracts.common import utc_now
+from ind_ops_mas.contracts.mcp_tools import (
+    MCP_TOOL_CATALOG,
+    McpServerName,
+    McpToolEnvelope,
+    McpToolSpec,
+)
+from ind_ops_mas.db.models import AuditLog
+from ind_ops_mas.mcp_servers.knowledge_mcp import KnowledgeMcpService, build_knowledge_mcp_server
+from ind_ops_mas.mcp_servers.telemetry_mcp import TelemetryMcpService, build_telemetry_mcp_server
+from ind_ops_mas.mcp_servers.workorder_mcp import WorkorderMcpService, build_workorder_mcp_server
+
+_SERVER_METADATA: Final[
+    dict[McpServerName, tuple[Literal["read_only", "read_write_guarded"], str]]
+] = {
+    McpServerName.TELEMETRY: (
+        "read_only",
+        "只读工业遥测、设备台账、异常检测与活跃告警查询服务。",
+    ),
+    McpServerName.KNOWLEDGE: (
+        "read_only",
+        "只读工业设备维修 SOP 与故障代码知识库混合检索（RAG）服务。",
+    ),
+    McpServerName.WORKORDER: (
+        "read_write_guarded",
+        "读写权限隔离工单服务（写操作强制进入 Human-in-the-Loop 人工审批队列）。",
+    ),
+}
+
+_TOOL_TO_SERVER: Final[dict[str, McpServerName]] = {
+    spec.tool_name: spec.server for spec in MCP_TOOL_CATALOG
+}
+_TOOLS_BY_SERVER: Final[dict[McpServerName, list[str]]] = {
+    server: [spec.tool_name for spec in MCP_TOOL_CATALOG if spec.server == server]
+    for server in McpServerName
+}
+
+
+class McpServerDisabledError(RuntimeError):
+    """Raised when an MCP tool call targets a hot-unplugged / disabled MCP server.
+
+    FastAPI endpoints map this error to HTTP 503 (``MCP_SERVER_DISABLED``).
+    """
+
+    def __init__(self, server_name: McpServerName, tool_name: str | None = None) -> None:
+        self.server_name = server_name
+        self.tool_name = tool_name
+        detail = (
+            f"MCP server '{server_name.value}' is currently disabled; "
+            f"refusing tool call '{tool_name}'."
+            if tool_name
+            else f"MCP server '{server_name.value}' is currently disabled."
+        )
+        super().__init__(detail)
+
+
+class McpToolNotFoundError(KeyError):
+    """Raised when attempting to invoke an unregistered MCP tool."""
+
+    def __init__(self, tool_name: str, server_name: McpServerName | None = None) -> None:
+        self.tool_name = tool_name
+        self.server_name = server_name
+        msg = (
+            f"Unknown MCP tool '{tool_name}' for server '{server_name.value}'."
+            if server_name
+            else f"Unknown MCP tool '{tool_name}'."
+        )
+        super().__init__(msg)
+
+
+def _resolve_server_name(server_name: McpServerName | str) -> McpServerName:
+    if isinstance(server_name, McpServerName):
+        return server_name
+    try:
+        return McpServerName(str(server_name))
+    except ValueError as exc:
+        valid = ", ".join(s.value for s in McpServerName)
+        raise KeyError(
+            f"Unknown MCP server {server_name!r}; expected one of: {valid}."
+        ) from exc
+
+
+def _serialize_arguments(arguments: Mapping[str, Any] | BaseModel | None) -> str:
+    if arguments is None:
+        return "{}"
+    if isinstance(arguments, BaseModel):
+        return arguments.model_dump_json()
+    try:
+        return json.dumps(dict(arguments), ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return json.dumps({"raw": str(arguments)}, ensure_ascii=False)
+
+
+class McpToolGateway:
+    """Unified invocation gateway for telemetry-mcp, knowledge-mcp, and workorder-mcp.
+
+    Responsibilities:
+    - Manage runtime hot-plug enable/disable state for all 3 MCP servers.
+    - Enforce ``McpServerDisabledError`` rejection when a server is disabled.
+    - Wrap tool results in frozen ``McpToolEnvelope`` with accurate ``latency_ms``.
+    - Persist append-only ``audit_logs`` entries for every tool invocation attempt.
+    """
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        sop_dir: str | Path | None = None,
+        enabled_servers: Mapping[McpServerName | str, bool] | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._lock = threading.RLock()
+        self._telemetry = TelemetryMcpService(session_factory)
+        self._knowledge = KnowledgeMcpService(sop_dir=sop_dir)
+        self._workorder = WorkorderMcpService(session_factory)
+
+        self._enabled: dict[McpServerName, bool] = {
+            McpServerName.TELEMETRY: True,
+            McpServerName.KNOWLEDGE: True,
+            McpServerName.WORKORDER: True,
+        }
+        if enabled_servers is not None:
+            for srv_key, flag in enabled_servers.items():
+                self._enabled[_resolve_server_name(srv_key)] = bool(flag)
+
+    @property
+    def telemetry(self) -> TelemetryMcpService:
+        """Direct access to the underlying ``telemetry-mcp`` service."""
+        return self._telemetry
+
+    @property
+    def knowledge(self) -> KnowledgeMcpService:
+        """Direct access to the underlying ``knowledge-mcp`` service."""
+        return self._knowledge
+
+    @property
+    def workorder(self) -> WorkorderMcpService:
+        """Direct access to the underlying ``workorder-mcp`` service."""
+        return self._workorder
+
+    def get_tool_catalog(self) -> tuple[McpToolSpec, ...]:
+        """Return the frozen static catalog of all 10 standard MCP tools."""
+        return MCP_TOOL_CATALOG
+
+    def is_server_enabled(self, server_name: McpServerName | str) -> bool:
+        """Return True if the specified MCP server is currently enabled."""
+        srv = _resolve_server_name(server_name)
+        with self._lock:
+            return self._enabled[srv]
+
+    def set_server_enabled(
+        self,
+        server_name: McpServerName | str,
+        enabled: bool,
+    ) -> McpServerToggleResponse:
+        """Enable or disable a specific MCP server at runtime (hot-plug)."""
+        srv = _resolve_server_name(server_name)
+        with self._lock:
+            self._enabled[srv] = bool(enabled)
+            current_flag = self._enabled[srv]
+        return McpServerToggleResponse(
+            server_name=srv,
+            enabled=current_flag,
+            tools=list(_TOOLS_BY_SERVER[srv]),
+            updated_at=utc_now(),
+        )
+
+    def toggle_server(
+        self,
+        server_name: McpServerName | str,
+        enabled: bool | None = None,
+    ) -> McpServerToggleResponse:
+        """Toggle an MCP server's enabled state (or set explicitly when ``enabled`` is provided)."""
+        srv = _resolve_server_name(server_name)
+        with self._lock:
+            new_state = (not self._enabled[srv]) if enabled is None else bool(enabled)
+            self._enabled[srv] = new_state
+        return McpServerToggleResponse(
+            server_name=srv,
+            enabled=new_state,
+            tools=list(_TOOLS_BY_SERVER[srv]),
+            updated_at=utc_now(),
+        )
+
+    def get_server_flags(self) -> dict[str, bool]:
+        """Return ``{server_name: enabled}`` mapping compatible with ``HealthResponse``."""
+        with self._lock:
+            return {srv.value: flag for srv, flag in self._enabled.items()}
+
+    def list_servers(self) -> McpServerListResponse:
+        """Return structured status descriptors for all 3 MCP servers."""
+        with self._lock:
+            items: list[McpServerStatusItem] = []
+            for srv in McpServerName:
+                access_level, description = _SERVER_METADATA[srv]
+                items.append(
+                    McpServerStatusItem(
+                        server_name=srv,
+                        enabled=self._enabled[srv],
+                        access_level=access_level,
+                        tools=list(_TOOLS_BY_SERVER[srv]),
+                        description=description,
+                    )
+                )
+        return McpServerListResponse(servers=items, total=len(items))
+
+    def build_fastmcp_servers(self) -> dict[str, Any]:
+        """Build optional standard ``FastMCP`` server instances when ``mcp`` is installed."""
+        return {
+            McpServerName.TELEMETRY.value: build_telemetry_mcp_server(self._telemetry),
+            McpServerName.KNOWLEDGE.value: build_knowledge_mcp_server(self._knowledge),
+            McpServerName.WORKORDER.value: build_workorder_mcp_server(self._workorder),
+        }
+
+    def call_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | BaseModel | None = None,
+        *,
+        server_name: McpServerName | str | None = None,
+        caller_agent: str = "system",
+        trace_id: str | None = None,
+        run_id: str | None = None,
+    ) -> McpToolEnvelope[Any]:
+        """Invoke a registered MCP tool with hot-plug gating, timing, and mandatory audit log."""
+        if tool_name not in _TOOL_TO_SERVER:
+            resolved_srv = _resolve_server_name(server_name) if server_name is not None else None
+            raise McpToolNotFoundError(tool_name, resolved_srv)
+
+        expected_server = _TOOL_TO_SERVER[tool_name]
+        if server_name is not None:
+            requested_server = _resolve_server_name(server_name)
+            if requested_server != expected_server:
+                raise McpToolNotFoundError(tool_name, requested_server)
+
+        resolved_trace_id = trace_id or f"trace-{uuid.uuid4().hex[:12]}"
+        args_json = _serialize_arguments(arguments)
+        start = time.perf_counter()
+
+        # Hot-plug gate check
+        if not self.is_server_enabled(expected_server):
+            err = McpServerDisabledError(expected_server, tool_name)
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=expected_server.value,
+                caller_agent=caller_agent,
+                tool_name=tool_name,
+                arguments_json=args_json,
+                ok=False,
+                error_message=str(err),
+                latency_ms=latency_ms,
+            )
+            raise err
+
+        try:
+            data = self._dispatch_tool(
+                tool_name=tool_name,
+                arguments=arguments,
+                caller_agent=caller_agent,
+                trace_id=resolved_trace_id,
+                run_id=run_id,
+            )
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=expected_server.value,
+                caller_agent=caller_agent,
+                tool_name=tool_name,
+                arguments_json=args_json,
+                ok=True,
+                error_message=None,
+                latency_ms=latency_ms,
+            )
+            return McpToolEnvelope(
+                ok=True,
+                tool=tool_name,
+                data=data,
+                error=None,
+                latency_ms=latency_ms,
+            )
+        except Exception as exc:  # noqa: BLE001 - intentional top-level MCP envelope boundary
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            error_msg = str(exc) or exc.__class__.__name__
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=expected_server.value,
+                caller_agent=caller_agent,
+                tool_name=tool_name,
+                arguments_json=args_json,
+                ok=False,
+                error_message=error_msg,
+                latency_ms=latency_ms,
+            )
+            return McpToolEnvelope(
+                ok=False,
+                tool=tool_name,
+                data=None,
+                error=error_msg,
+                latency_ms=latency_ms,
+            )
+
+    def _dispatch_tool(
+        self,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any] | BaseModel | None,
+        caller_agent: str,
+        trace_id: str,
+        run_id: str | None,
+    ) -> BaseModel:
+        # Telemetry MCP (read-only)
+        if tool_name == "list_devices":
+            return self._telemetry.list_devices(arguments)
+        if tool_name == "get_device_telemetry":
+            return self._telemetry.get_device_telemetry(arguments or {})
+        if tool_name == "detect_device_anomaly":
+            return self._telemetry.detect_device_anomaly(arguments or {})
+        if tool_name == "list_active_alerts":
+            return self._telemetry.list_active_alerts(arguments)
+
+        # Knowledge MCP (read-only RAG)
+        if tool_name == "search_sop_docs":
+            return self._knowledge.search_sop_docs(arguments or {})
+
+        # Workorder MCP (read-only)
+        if tool_name == "list_workorders":
+            return self._workorder.list_workorders(arguments)
+        if tool_name == "get_workorder_detail":
+            return self._workorder.get_workorder_detail(arguments or {})
+
+        # Workorder MCP (controlled writes; gateway records the single authoritative AuditLog)
+        payload = self._inject_caller_agent(arguments, caller_agent)
+        if tool_name == "draft_workorder":
+            return self._workorder.draft_workorder(
+                payload,
+                run_id=run_id,
+                trace_id=trace_id,
+                record_audit=False,
+            )
+        if tool_name == "request_status_change":
+            return self._workorder.request_status_change(
+                payload,
+                run_id=run_id,
+                trace_id=trace_id,
+                record_audit=False,
+            )
+        if tool_name == "request_shutdown_advice":
+            return self._workorder.request_shutdown_advice(
+                payload,
+                run_id=run_id,
+                trace_id=trace_id,
+                record_audit=False,
+            )
+
+        raise McpToolNotFoundError(tool_name)
+
+    @staticmethod
+    def _inject_caller_agent(
+        arguments: Mapping[str, Any] | BaseModel | None,
+        caller_agent: str,
+    ) -> Mapping[str, Any] | BaseModel:
+        if isinstance(arguments, BaseModel):
+            return arguments
+        data = dict(arguments) if arguments is not None else {}
+        if "caller_agent" not in data and caller_agent and caller_agent != "system":
+            data["caller_agent"] = caller_agent
+        return data
+
+    def _write_audit_log(
+        self,
+        *,
+        trace_id: str,
+        server_name: str,
+        caller_agent: str,
+        tool_name: str,
+        arguments_json: str,
+        ok: bool,
+        error_message: str | None,
+        latency_ms: float,
+    ) -> None:
+        with self._session_factory() as session:
+            session.add(
+                AuditLog(
+                    trace_id=trace_id,
+                    server_name=server_name,
+                    caller_agent=caller_agent,
+                    tool_name=tool_name,
+                    arguments_json=arguments_json,
+                    ok=ok,
+                    error_message=error_message,
+                    latency_ms=max(0.0, latency_ms),
+                    created_at=utc_now(),
+                )
+            )
+            session.commit()
+
+
+__all__ = [
+    "McpServerDisabledError",
+    "McpToolGateway",
+    "McpToolNotFoundError",
+]
