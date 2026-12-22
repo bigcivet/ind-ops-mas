@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Databases & runtime artifacts
+*.db
+*.sqlite
+*.sqlite3
+*.log
+data/runtime/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
