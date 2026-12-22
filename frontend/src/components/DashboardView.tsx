@@ -84,6 +84,11 @@ export function DashboardView({
           setTelemetry([]);
           if (err instanceof ApiClientError) {
             setErrorBanner({ code: err.errorCode, message: err.message });
+          } else {
+            setErrorBanner({
+              code: "NETWORK_ERROR",
+              message: err instanceof Error ? err.message : "加载设备遥测数据失败",
+            });
           }
         }
       })

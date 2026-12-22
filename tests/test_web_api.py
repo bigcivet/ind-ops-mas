@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from ind_ops_mas.api import create_app
+from ind_ops_mas.api.runtime import Stage3OrchestratorAdapter
 from ind_ops_mas.config import Settings
 from ind_ops_mas.contracts import (
     API_ROUTES,
@@ -30,13 +36,14 @@ from ind_ops_mas.contracts import (
     HealthResponse,
     McpServerListResponse,
     McpServerName,
+    McpServerStatusItem,
     McpServerToggleResponse,
     RunMode,
     WorkorderPriority,
     WorkorderStatus,
     utc_now,
 )
-from ind_ops_mas.db.models import ApprovalRequest, AuditLog, Device, Workorder
+from ind_ops_mas.db.models import AgentRun, ApprovalRequest, AuditLog, Device, Workorder
 
 
 def _sqlite_url(db_file: Path) -> str:
@@ -679,4 +686,524 @@ def test_unknown_api_route_and_cors_headers(tmp_path: Path) -> None:
         )
         assert cors.status_code == 200
         assert cors.headers.get("access-control-allow-origin") == "http://127.0.0.1:5173"
+
+
+# ---------------------------------------------------------------------------
+# Security & Review Regression Tests (P0-1, P0-2, P1-1, P1-2, P1-3, P2-2)
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_approval_decision_prevents_toctou_race(tmp_path: Path) -> None:
+    """[P0-1] Simultaneous approved/rejected threads must yield strictly {200, 409} and 1 audit."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "concurrent_approvals.db"),
+        settings=_make_settings(),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    session_factory = app.state.runtime.session_factory
+
+    with TestClient(app) as client:
+        for round_idx in range(5):
+            wo_id = f"wo-race-{round_idx:03d}"
+            appr_id = f"appr-race-{round_idx:03d}"
+            now = utc_now()
+            with session_factory() as session:
+                session.add(
+                    Workorder(
+                        workorder_id=wo_id,
+                        device_id="cnc-01",
+                        title=f"Race test workorder {round_idx}",
+                        description="Concurrent approval guard test.",
+                        priority=WorkorderPriority.HIGH.value,
+                        status=WorkorderStatus.PENDING_APPROVAL.value,
+                        created_by_agent="operations",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                session.flush()
+                session.add(
+                    ApprovalRequest(
+                        approval_id=appr_id,
+                        run_id=None,
+                        action_type=ApprovalActionType.DRAFT_WORKORDER.value,
+                        target_id=wo_id,
+                        caller_agent="operations",
+                        tool_name="draft_workorder",
+                        payload_json=json.dumps({"workorder_id": wo_id, "device_id": "cnc-01"}),
+                        summary=f"Race test approval {round_idx}",
+                        status=ApprovalStatus.PENDING.value,
+                        created_at=now,
+                    )
+                )
+                session.commit()
+
+            barrier = threading.Barrier(2)
+
+            def submit(
+                decision: str,
+                reviewer: str,
+                _appr_id: str = appr_id,
+                _barrier: threading.Barrier = barrier,
+            ) -> tuple[int, dict]:
+                _barrier.wait(timeout=5.0)
+                r = client.post(
+                    f"/api/approvals/{_appr_id}/decision",
+                    json={"decision": decision, "reviewer": reviewer},
+                )
+                return r.status_code, r.json()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_approve = pool.submit(submit, "approved", "reviewer-a")
+                f_reject = pool.submit(submit, "rejected", "reviewer-b")
+                res_a = f_approve.result(timeout=10.0)
+                res_b = f_reject.result(timeout=10.0)
+
+            codes = {res_a[0], res_b[0]}
+            assert codes == {200, 409}, f"Round {round_idx} got unexpected codes: {codes}"
+
+            winner = res_a[1] if res_a[0] == 200 else res_b[1]
+            loser = res_b[1] if res_a[0] == 200 else res_a[1]
+
+            loser_err = ApiErrorResponse.model_validate(loser)
+            assert loser_err.ok is False
+            assert loser_err.error_code == "APPROVAL_ALREADY_DECIDED"
+
+            winner_status = winner["status"]
+            with session_factory() as session:
+                appr_row = session.scalar(
+                    select(ApprovalRequest).where(ApprovalRequest.approval_id == appr_id)
+                )
+                wo_row = session.scalar(select(Workorder).where(Workorder.workorder_id == wo_id))
+                audits = list(
+                    session.scalars(
+                        select(AuditLog).where(
+                            AuditLog.server_name == "approval-api",
+                            AuditLog.arguments_json.contains(appr_id),
+                        )
+                    ).all()
+                )
+                assert appr_row is not None and appr_row.status == winner_status
+                assert wo_row is not None and wo_row.status == winner_status
+                assert len(audits) == 1
+                assert audits[0].tool_name == f"approval_{winner_status}"
+
+
+def test_approval_malformed_payloads_missing_targets_and_terminal_transitions(
+    tmp_path: Path,
+) -> None:
+    """[P0-2] Invalid payloads/targets/terminal transitions must rollback cleanly with no 500."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "approval_validation.db"),
+        settings=_make_settings(),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    session_factory = app.state.runtime.session_factory
+    now = utc_now()
+
+    with session_factory() as session:
+        session.add(
+            Workorder(
+                workorder_id="wo-resolved-001",
+                device_id="cnc-01",
+                title="已闭环工单",
+                description="已完成维护",
+                priority=WorkorderPriority.MEDIUM.value,
+                status=WorkorderStatus.RESOLVED.value,
+                created_by_agent="operations",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.flush()
+        session.add_all(
+            [
+                # 1. draft_workorder with invalid priority enum
+                ApprovalRequest(
+                    approval_id="appr-bad-priority",
+                    action_type=ApprovalActionType.DRAFT_WORKORDER.value,
+                    target_id="wo-bad-prio",
+                    caller_agent="operations",
+                    tool_name="draft_workorder",
+                    payload_json=json.dumps(
+                        {
+                            "device_id": "cnc-01",
+                            "title": "坏优先级工单",
+                            "description": "测试非法优先级拦截",
+                            "priority": "super_critical",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    summary="Invalid priority test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+                # 2. draft_workorder with non-existent alert_id FK
+                ApprovalRequest(
+                    approval_id="appr-bad-alert",
+                    action_type=ApprovalActionType.DRAFT_WORKORDER.value,
+                    target_id="wo-bad-alert",
+                    caller_agent="operations",
+                    tool_name="draft_workorder",
+                    payload_json=json.dumps(
+                        {
+                            "device_id": "cnc-01",
+                            "alert_id": "alert-missing-999",
+                            "title": "不存在告警工单",
+                            "description": "测试缺失告警外键拦截",
+                            "priority": WorkorderPriority.HIGH.value,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    summary="Missing alert_id test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+                # 3. draft_workorder with corrupted JSON
+                ApprovalRequest(
+                    approval_id="appr-bad-json",
+                    action_type=ApprovalActionType.DRAFT_WORKORDER.value,
+                    target_id="wo-bad-json",
+                    caller_agent="operations",
+                    tool_name="draft_workorder",
+                    payload_json="{not-valid-json",
+                    summary="Corrupted JSON test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+                # 4. request_status_change targeting missing workorder
+                ApprovalRequest(
+                    approval_id="appr-missing-wo",
+                    action_type=ApprovalActionType.REQUEST_STATUS_CHANGE.value,
+                    target_id="wo-does-not-exist",
+                    caller_agent="operations",
+                    tool_name="request_status_change",
+                    payload_json=json.dumps({"target_status": WorkorderStatus.IN_PROGRESS.value}),
+                    summary="Missing workorder test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+                # 5. request_shutdown_advice targeting missing device
+                ApprovalRequest(
+                    approval_id="appr-missing-dev",
+                    action_type=ApprovalActionType.REQUEST_SHUTDOWN_ADVICE.value,
+                    target_id="device-missing-99",
+                    caller_agent="operations",
+                    tool_name="request_shutdown_advice",
+                    payload_json=json.dumps({"device_id": "device-missing-99", "reason": "test"}),
+                    summary="Missing device test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+                # 6. request_status_change trying to revert resolved workorder to in_progress
+                ApprovalRequest(
+                    approval_id="appr-terminal-revert",
+                    action_type=ApprovalActionType.REQUEST_STATUS_CHANGE.value,
+                    target_id="wo-resolved-001",
+                    caller_agent="operations",
+                    tool_name="request_status_change",
+                    payload_json=json.dumps({"target_status": WorkorderStatus.IN_PROGRESS.value}),
+                    summary="Terminal workorder revert test",
+                    status=ApprovalStatus.PENDING.value,
+                    created_at=now,
+                ),
+            ]
+        )
+        session.commit()
+
+    expected_cases = [
+        ("appr-bad-priority", 400, "VALIDATION_ERROR"),
+        ("appr-bad-alert", 404, "RESOURCE_NOT_FOUND"),
+        ("appr-bad-json", 400, "VALIDATION_ERROR"),
+        ("appr-missing-wo", 404, "RESOURCE_NOT_FOUND"),
+        ("appr-missing-dev", 404, "RESOURCE_NOT_FOUND"),
+        ("appr-terminal-revert", 409, "INVALID_STATE_TRANSITION"),
+    ]
+
+    with TestClient(app) as client:
+        for appr_id, expected_status, expected_code in expected_cases:
+            resp = client.post(
+                f"/api/approvals/{appr_id}/decision",
+                json={"decision": "approved", "reviewer": "ops-auditor"},
+            )
+            assert resp.status_code == expected_status, (
+                f"{appr_id}: expected {expected_status}, got {resp.status_code} ({resp.text})"
+            )
+            err = ApiErrorResponse.model_validate(resp.json())
+            assert err.ok is False
+            assert err.error_code == expected_code
+
+            # Verify rollback: approval remains pending, zero AuditLog written
+            with session_factory() as session:
+                row = session.scalar(
+                    select(ApprovalRequest).where(ApprovalRequest.approval_id == appr_id)
+                )
+                assert row is not None
+                assert row.status == ApprovalStatus.PENDING.value
+                assert row.reviewer is None
+                assert row.decided_at is None
+
+                audits = list(
+                    session.scalars(
+                        select(AuditLog).where(AuditLog.arguments_json.contains(appr_id))
+                    ).all()
+                )
+                assert audits == []
+
+        with session_factory() as session:
+            resolved_wo = session.scalar(
+                select(Workorder).where(Workorder.workorder_id == "wo-resolved-001")
+            )
+            assert resolved_wo is not None
+            assert resolved_wo.status == WorkorderStatus.RESOLVED.value
+
+
+def test_stage2a_mcp_gateway_adapter_and_stage2b_orchestrator_exceptions(tmp_path: Path) -> None:
+    """[P1-1] ExternalMcpManagerAdapter supports get_server_flags + McpServerListResponse."""
+
+    class McpServerDisabledError(RuntimeError):
+        def __init__(self, server_name: str) -> None:
+            super().__init__(f"MCP server '{server_name}' is disabled.")
+            self.server_name = server_name
+
+    class FakeStage2AGateway:
+        def __init__(self) -> None:
+            self._flags = {
+                "telemetry-mcp": True,
+                "knowledge-mcp": False,
+                "workorder-mcp": True,
+            }
+
+        def get_server_flags(self) -> dict[str, bool]:
+            return dict(self._flags)
+
+        def toggle_server(self, server_name: McpServerName | str, enabled: bool) -> None:
+            key = server_name.value if isinstance(server_name, McpServerName) else server_name
+            self._flags[key] = enabled
+
+        def list_servers(self) -> McpServerListResponse:
+            items = [
+                McpServerStatusItem(
+                    server_name=McpServerName.TELEMETRY,
+                    enabled=self._flags["telemetry-mcp"],
+                    access_level="read_only",
+                    tools=["list_devices", "get_device_telemetry"],
+                    description="Stage 2A telemetry gateway",
+                ),
+                McpServerStatusItem(
+                    server_name=McpServerName.KNOWLEDGE,
+                    enabled=self._flags["knowledge-mcp"],
+                    access_level="read_only",
+                    tools=["search_sop_docs"],
+                    description="Stage 2A knowledge gateway",
+                ),
+                McpServerStatusItem(
+                    server_name=McpServerName.WORKORDER,
+                    enabled=self._flags["workorder-mcp"],
+                    access_level="read_write_guarded",
+                    tools=["draft_workorder"],
+                    description="Stage 2A workorder gateway",
+                ),
+            ]
+            return McpServerListResponse(servers=items, total=len(items))
+
+    class FakeStage2BOrchestrator:
+        def __init__(self, tool_gateway: FakeStage2AGateway, *, session: object, settings: object):
+            assert isinstance(tool_gateway, FakeStage2AGateway)
+            assert session is not None
+            assert settings is not None
+            self.gateway = tool_gateway
+
+        def run(self, request: CollaborationRequest) -> CollaborationResponse:
+            if not self.gateway.get_server_flags()["knowledge-mcp"]:
+                raise McpServerDisabledError("knowledge-mcp")
+            return CollaborationResponse(
+                run_id="run-stage2b-001",
+                query=request.query,
+                mode=request.mode,
+                step_count=1,
+                max_steps=request.max_steps,
+                offline_fallback=True,
+                final_answer="Stage 2B 编排器协同执行成功。",
+                route=[
+                    AgentStepTrace(
+                        step_index=1,
+                        agent=AgentRole.COORDINATOR,
+                        action="stage2b_run",
+                        thought_summary="Completed via Stage 2B adapter.",
+                        next_agent=None,
+                        latency_ms=3.1,
+                    )
+                ],
+                citations=[],
+                pending_approvals=[],
+                total_latency_ms=3.1,
+            )
+
+    gateway = FakeStage2AGateway()
+    settings = _make_settings()
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "stage2a_2b.db"),
+        mcp_manager=gateway,
+        settings=settings,
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    app.state.runtime.orchestrator = Stage3OrchestratorAdapter(
+        FakeStage2BOrchestrator,
+        tool_gateway=app.state.runtime.mcp_manager.raw_gateway,
+        session_factory=app.state.runtime.session_factory,
+        settings=settings,
+    )
+
+    with TestClient(app) as client:
+        # Health & server list reflect get_server_flags() & McpServerListResponse unwrapping
+        health = HealthResponse.model_validate(client.get("/api/health").json())
+        assert health.mcp_servers_enabled["knowledge-mcp"] is False
+
+        servers = McpServerListResponse.model_validate(client.get("/api/mcp/servers").json())
+        assert servers.total == 3
+        by_name = {s.server_name: s for s in servers.servers}
+        assert by_name[McpServerName.KNOWLEDGE].enabled is False
+        assert by_name[McpServerName.TELEMETRY].description == "Stage 2A telemetry gateway"
+
+        # McpServerDisabledError from Stage 2B maps to 503 MCP_SERVER_DISABLED
+        blocked = client.post("/api/agents/collaborate", json={"query": "检查 cnc-01"})
+        assert blocked.status_code == 503
+        err = ApiErrorResponse.model_validate(blocked.json())
+        assert err.error_code == "MCP_SERVER_DISABLED"
+
+        # Toggle knowledge-mcp ON via API -> gateway updates & Stage 2B succeeds
+        tog = client.post("/api/mcp/servers/knowledge-mcp/toggle", json={"enabled": True})
+        assert tog.status_code == 200
+        assert gateway.get_server_flags()["knowledge-mcp"] is True
+
+        ok_resp = client.post("/api/agents/collaborate", json={"query": "检查 cnc-01"})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["run_id"] == "run-stage2b-001"
+
+
+def test_corrupted_agent_run_row_returns_sanitized_500_not_422(tmp_path: Path) -> None:
+    """[P1-2] Internal DB schema corruption must return sanitized 500 without leaking fields."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "corrupt_run.db"),
+        settings=_make_settings(),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    session_factory = app.state.runtime.session_factory
+    with session_factory() as session:
+        session.add(
+            AgentRun(
+                run_id="run-corrupt-001",
+                query="corrupted db row",
+                mode=RunMode.MULTI_AGENT.value,
+                step_count=1,
+                max_steps=6,
+                offline_fallback=True,
+                route_json='[{"corrupted_secret_field": 123}]',
+                citations_json="[]",
+                pending_approvals_json="[]",
+                final_answer="corrupt",
+                total_latency_ms=10.0,
+                created_at=utc_now(),
+            )
+        )
+        session.commit()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        resp = client.get("/api/agents/runs/run-corrupt-001")
+        assert resp.status_code == 500
+        err = ApiErrorResponse.model_validate(resp.json())
+        assert err.ok is False
+        assert err.error_code == "INTERNAL_SERVER_ERROR"
+        assert err.detail is None
+        assert "corrupted_secret_field" not in err.message
+        assert "step_index" not in err.message
+
+
+def test_whitespace_only_collaborate_query_returns_422(tmp_path: Path) -> None:
+    """[P2-2] Whitespace-only query must be rejected with 422 VALIDATION_ERROR."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "blank_query.db"),
+        settings=_make_settings(),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        resp = client.post("/api/agents/collaborate", json={"query": "   \t\n  "})
+        assert resp.status_code == 422
+        err = ApiErrorResponse.model_validate(resp.json())
+        assert err.ok is False
+        assert err.error_code == "VALIDATION_ERROR"
+
+
+def test_sync_blocking_orchestrator_does_not_block_health_endpoint(tmp_path: Path) -> None:
+    """[P1-3] Slow sync orchestrator runs in worker thread so /api/health responds promptly."""
+    started = threading.Event()
+
+    class SlowSyncOrchestrator:
+        def collaborate(self, request: CollaborationRequest) -> CollaborationResponse:
+            started.set()
+            time.sleep(0.35)
+            return CollaborationResponse(
+                run_id="run-slow-sync-001",
+                query=request.query,
+                mode=request.mode,
+                step_count=1,
+                max_steps=request.max_steps,
+                offline_fallback=True,
+                final_answer="慢速同步编排完成。",
+                route=[
+                    AgentStepTrace(
+                        step_index=1,
+                        agent=AgentRole.COORDINATOR,
+                        action="slow_sync",
+                        thought_summary="Simulated slow sync call.",
+                        next_agent=None,
+                        latency_ms=350.0,
+                    )
+                ],
+                citations=[],
+                pending_approvals=[],
+                total_latency_ms=350.0,
+            )
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "nonblocking.db"),
+        orchestrator=SlowSyncOrchestrator(),
+        settings=_make_settings(),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+
+    async def _run_concurrent() -> tuple[int, int, float]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as aclient:
+            collab_task = asyncio.create_task(
+                aclient.post("/api/agents/collaborate", json={"query": "并发非阻塞测试"})
+            )
+            # Wait until slow sync orchestrator is actively sleeping in worker thread
+            for _ in range(50):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+
+            t0 = time.perf_counter()
+            health_resp = await aclient.get("/api/health")
+            health_elapsed = time.perf_counter() - t0
+            collab_resp = await collab_task
+            return health_resp.status_code, collab_resp.status_code, health_elapsed
+
+    try:
+        health_code, collab_code, health_elapsed = asyncio.run(_run_concurrent())
+        assert health_code == 200
+        assert collab_code == 200
+        assert health_elapsed < 0.25, f"/api/health blocked for {health_elapsed:.3f}s"
+    finally:
+        app.state.runtime.engine.dispose()
+
 

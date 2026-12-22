@@ -13,7 +13,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ind_ops_mas import __version__
@@ -141,20 +140,6 @@ def create_app(
             detail={"errors": cleaned},
         )
 
-    @application.exception_handler(PydanticValidationError)
-    async def handle_pydantic_validation_error(
-        _request: Request, exc: PydanticValidationError
-    ) -> JSONResponse:
-        cleaned = _sanitize_validation_errors(list(exc.errors()))
-        is_guardrail = any("max_steps" in err.get("loc", []) for err in cleaned)
-        first_msg = cleaned[0]["msg"] if cleaned else "Validation error."
-        return _error_response(
-            status_code=422,
-            error_code="GUARDRAIL_VIOLATION" if is_guardrail else "VALIDATION_ERROR",
-            message=f"Validation error: {first_msg}",
-            detail={"errors": cleaned},
-        )
-
     @application.exception_handler(MaxStepsExceededError)
     async def handle_max_steps_error(
         _request: Request, exc: MaxStepsExceededError
@@ -188,7 +173,27 @@ def create_app(
         )
 
     @application.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, _exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        exc_name = type(exc).__name__
+        if exc_name == "McpServerDisabledError":
+            server_name = getattr(exc, "server_name", None)
+            detail = (
+                {"server_name": str(server_name), "enabled": False}
+                if server_name is not None
+                else None
+            )
+            return _error_response(
+                status_code=503,
+                error_code="MCP_SERVER_DISABLED",
+                message=str(exc) or "Dependent MCP server is currently disabled.",
+                detail=detail,
+            )
+        if exc_name == "LlmUnavailableError":
+            return _error_response(
+                status_code=503,
+                error_code="LLM_UNAVAILABLE",
+                message=str(exc) or "LLM provider is unavailable and offline fallback is disabled.",
+            )
         return _error_response(
             status_code=500,
             error_code="INTERNAL_SERVER_ERROR",

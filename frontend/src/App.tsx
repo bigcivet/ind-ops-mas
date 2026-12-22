@@ -62,17 +62,39 @@ export function App() {
           <div className="status-strip">
             <span
               className={`status-pill ${
-                health?.status === "ok" ? "status-pill-ok" : "status-pill-warn"
+                health === null
+                  ? "status-pill-neutral"
+                  : health.status === "ok"
+                    ? "status-pill-ok"
+                    : "status-pill-danger"
               }`}
             >
               <span className="status-dot" />
-              后端 {health?.db_ok ? "SQLite 正常" : "连接中"}
+              {health === null
+                ? "后端 连接中..."
+                : health.status === "ok"
+                  ? "后端 SQLite 正常"
+                  : health.db_ok
+                    ? "系统降级不可用"
+                    : "数据库异常"}
             </span>
             <span className="status-pill status-pill-neutral">
-              MCP {enabledMcpCount}/{totalMcpCount} 在线
+              {health === null ? "MCP 检测中" : `MCP ${enabledMcpCount}/${totalMcpCount} 在线`}
             </span>
-            <span className="status-pill status-pill-neutral">
-              {health?.offline_fallback ? "离线规则兜底模式" : "在线 LLM 模式"}
+            <span
+              className={`status-pill ${
+                health !== null && health.status === "degraded"
+                  ? "status-pill-warn"
+                  : "status-pill-neutral"
+              }`}
+            >
+              {health === null
+                ? "运行模式 检测中"
+                : health.status === "degraded"
+                  ? "推理服务降级（不可用）"
+                  : health.offline_fallback
+                    ? "离线规则兜底模式"
+                    : "在线 LLM 模式"}
             </span>
           </div>
         </div>

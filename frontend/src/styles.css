@@ -128,6 +128,11 @@ body {
   color: #fde68a;
 }
 
+.status-pill-danger {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}
+
 .status-pill-neutral {
   background: rgba(255, 255, 255, 0.08);
   color: #e2e8f0;

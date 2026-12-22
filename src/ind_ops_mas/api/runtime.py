@@ -10,11 +10,13 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import threading
 import time
 from datetime import timedelta
 from typing import Any, Final, Protocol
 from uuid import uuid4
 
+import anyio
 from pydantic import TypeAdapter
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
@@ -185,10 +187,11 @@ class McpManagerProtocol(Protocol):
 
 
 class LocalMcpManager:
-    """In-process MCP server hot-plug state registry backed by frozen ``MCP_TOOL_CATALOG``."""
+    """Thread-safe in-process MCP server hot-plug registry backed by ``MCP_TOOL_CATALOG``."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         cfg = settings or get_settings()
+        self._lock = threading.RLock()
         self._enabled: dict[McpServerName, bool] = {
             McpServerName.TELEMETRY: cfg.mcp_telemetry_enabled,
             McpServerName.KNOWLEDGE: cfg.mcp_knowledge_enabled,
@@ -196,19 +199,24 @@ class LocalMcpManager:
         }
 
     def is_enabled(self, server_name: McpServerName) -> bool:
-        return self._enabled[server_name]
+        with self._lock:
+            return self._enabled[server_name]
 
     def set_enabled(self, server_name: McpServerName, enabled: bool) -> bool:
-        self._enabled[server_name] = bool(enabled)
-        return self._enabled[server_name]
+        with self._lock:
+            self._enabled[server_name] = bool(enabled)
+            return self._enabled[server_name]
 
     def get_enabled_map(self) -> dict[str, bool]:
-        return {srv.value: enabled for srv, enabled in self._enabled.items()}
+        with self._lock:
+            return {srv.value: enabled for srv, enabled in self._enabled.items()}
 
     def get_tools(self, server_name: McpServerName) -> list[str]:
         return [spec.tool_name for spec in MCP_TOOL_CATALOG if spec.server == server_name]
 
     def list_servers(self) -> list[McpServerStatusItem]:
+        with self._lock:
+            enabled_snapshot = dict(self._enabled)
         items: list[McpServerStatusItem] = []
         for server_name in (
             McpServerName.TELEMETRY,
@@ -222,7 +230,7 @@ class LocalMcpManager:
             items.append(
                 McpServerStatusItem(
                     server_name=server_name,
-                    enabled=self._enabled[server_name],
+                    enabled=enabled_snapshot[server_name],
                     access_level="read_write_guarded" if has_write else "read_only",
                     tools=[spec.tool_name for spec in specs],
                     description=_SERVER_DESCRIPTIONS[server_name],
@@ -232,11 +240,16 @@ class LocalMcpManager:
 
 
 class ExternalMcpManagerAdapter:
-    """Adapter wrapping an external Stage 3 ``McpToolGateway`` into ``McpManagerProtocol``."""
+    """Adapter wrapping Stage 2A ``McpToolGateway`` into ``McpManagerProtocol``."""
 
     def __init__(self, target: Any, fallback_settings: Settings) -> None:
         self._target = target
         self._fallback = LocalMcpManager(settings=fallback_settings)
+
+    @property
+    def raw_gateway(self) -> Any:
+        """Expose the underlying Stage 2A gateway for Stage 2B orchestrator wiring."""
+        return self._target
 
     def is_enabled(self, server_name: McpServerName) -> bool:
         for attr in ("is_enabled", "is_server_enabled"):
@@ -258,11 +271,11 @@ class ExternalMcpManagerAdapter:
                 except (KeyError, TypeError, ValueError):
                     fn(server_name.value, enabled)
                 self._fallback.set_enabled(server_name, enabled)
-                return bool(enabled)
+                return self.is_enabled(server_name)
         return self._fallback.set_enabled(server_name, enabled)
 
     def get_enabled_map(self) -> dict[str, bool]:
-        for attr in ("get_enabled_map", "get_server_states", "server_states"):
+        for attr in ("get_enabled_map", "get_server_flags", "get_server_states", "server_states"):
             attr_val = getattr(self._target, attr, None)
             raw = attr_val() if callable(attr_val) else attr_val
             if isinstance(raw, dict):
@@ -279,20 +292,57 @@ class ExternalMcpManagerAdapter:
                 return list(fn(server_name))
             except (KeyError, TypeError, ValueError):
                 return list(fn(server_name.value))
+        for item in self.list_servers():
+            if item.server_name == server_name:
+                return list(item.tools)
         return self._fallback.get_tools(server_name)
 
     def list_servers(self) -> list[McpServerStatusItem]:
         fn = getattr(self._target, "list_servers", None)
         if callable(fn):
             raw = fn()
-            if isinstance(raw, list) and all(isinstance(x, McpServerStatusItem) for x in raw):
-                return raw
+            if hasattr(raw, "servers"):
+                raw = raw.servers
+            if isinstance(raw, list) and raw:
+                if all(isinstance(x, McpServerStatusItem) for x in raw):
+                    return list(raw)
+                return [McpServerStatusItem.model_validate(x) for x in raw]
         enabled_map = self.get_enabled_map()
         items = self._fallback.list_servers()
         for item in items:
             if item.server_name.value in enabled_map:
                 item.enabled = enabled_map[item.server_name.value]
         return items
+
+
+class Stage3OrchestratorAdapter:
+    """Per-request Session wrapper for Stage 2B ``MultiAgentOrchestrator``."""
+
+    def __init__(
+        self,
+        orch_cls: type[Any],
+        *,
+        tool_gateway: Any,
+        session_factory: sessionmaker[Session],
+        settings: Settings,
+    ) -> None:
+        self._orch_cls = orch_cls
+        self._tool_gateway = tool_gateway
+        self._session_factory = session_factory
+        self._settings = settings
+
+    def run(self, request: CollaborationRequest) -> Any:
+        with self._session_factory() as session:
+            orchestrator = self._orch_cls(
+                self._tool_gateway,
+                session=session,
+                settings=self._settings,
+            )
+            if hasattr(orchestrator, "run") and callable(orchestrator.run):
+                return orchestrator.run(request)
+            if hasattr(orchestrator, "collaborate") and callable(orchestrator.collaborate):
+                return orchestrator.collaborate(request)
+            return orchestrator(request)
 
 
 class LocalFallbackOrchestrator:
@@ -1250,11 +1300,11 @@ class ApiRuntime:
 
     async def run_collaboration(self, request: CollaborationRequest) -> CollaborationResponse:
         if hasattr(self.orchestrator, "collaborate") and callable(self.orchestrator.collaborate):
-            result = self.orchestrator.collaborate(request)
+            target_fn = self.orchestrator.collaborate
         elif hasattr(self.orchestrator, "run") and callable(self.orchestrator.run):
-            result = self.orchestrator.run(request)
+            target_fn = self.orchestrator.run
         elif callable(self.orchestrator):
-            result = self.orchestrator(request)
+            target_fn = self.orchestrator
         else:
             raise ApiServiceError(
                 503,
@@ -1262,15 +1312,44 @@ class ApiRuntime:
                 "Configured orchestrator does not expose a callable collaborate/run method.",
             )
 
-        if inspect.isawaitable(result):
-            result = await result
+        try:
+            if inspect.iscoroutinefunction(target_fn):
+                result = await target_fn(request)
+            else:
+                result = await anyio.to_thread.run_sync(target_fn, request)
+                if inspect.isawaitable(result):
+                    result = await result
+        except ApiServiceError:
+            raise
+        except Exception as exc:
+            exc_name = type(exc).__name__
+            if exc_name == "McpServerDisabledError":
+                server_name = getattr(exc, "server_name", None)
+                detail = (
+                    {"server_name": str(server_name), "enabled": False}
+                    if server_name is not None
+                    else None
+                )
+                raise ApiServiceError(
+                    503,
+                    "MCP_SERVER_DISABLED",
+                    str(exc) or "Dependent MCP server is currently disabled.",
+                    detail=detail,
+                ) from exc
+            if exc_name == "LlmUnavailableError":
+                raise ApiServiceError(
+                    503,
+                    "LLM_UNAVAILABLE",
+                    str(exc) or "LLM provider is unavailable and offline fallback is disabled.",
+                ) from exc
+            raise
 
         if isinstance(result, CollaborationResponse):
             response = result
         else:
             response = CollaborationResponse.model_validate(result)
 
-        self._ensure_run_persisted(response)
+        await anyio.to_thread.run_sync(self._ensure_run_persisted, response)
         return response
 
     def _ensure_run_persisted(self, response: CollaborationResponse) -> None:
@@ -1497,16 +1576,19 @@ def _try_build_stage3_mcp_manager(
     session_factory: sessionmaker[Session],
     settings: Settings,
 ) -> McpManagerProtocol:
-    """Use Stage 3 ``McpToolGateway`` if merged and constructible, else ``LocalMcpManager``."""
+    """Use Stage 2A ``McpToolGateway`` if merged and constructible, else ``LocalMcpManager``."""
     try:
         import ind_ops_mas.mcp_servers as mcp_pkg
 
         gateway_cls = getattr(mcp_pkg, "McpToolGateway", None)
         if gateway_cls is not None:
-            gateway = gateway_cls(session_factory=session_factory, settings=settings)
+            gateway = gateway_cls(
+                session_factory=session_factory,
+                enabled_servers=settings.mcp_server_flags,
+            )
             return ExternalMcpManagerAdapter(gateway, fallback_settings=settings)
     except (ImportError, AttributeError, TypeError) as exc:
-        logger.debug("Stage 3 McpToolGateway unavailable, using LocalMcpManager: %s", exc)
+        logger.debug("Stage 2A McpToolGateway unavailable, using LocalMcpManager: %s", exc)
     return LocalMcpManager(settings=settings)
 
 
@@ -1515,12 +1597,25 @@ def _try_build_stage3_orchestrator(
     mcp_manager: McpManagerProtocol,
     settings: Settings,
 ) -> Any:
-    """Use Stage 3 ``MultiAgentOrchestrator`` if merged and constructible, else local fallback."""
+    """Use Stage 2B ``MultiAgentOrchestrator`` if merged and constructible, else local fallback."""
     try:
         import ind_ops_mas.agents as agents_pkg
 
         orch_cls = getattr(agents_pkg, "MultiAgentOrchestrator", None)
         if orch_cls is not None:
+            raw_gateway = getattr(mcp_manager, "raw_gateway", mcp_manager)
+            sig = inspect.signature(orch_cls.__init__)
+            params = sig.parameters
+            if "tool_gateway" in params or (
+                len(params) >= 2 and "session_factory" not in params
+            ):
+                # Stage 2B signature: MultiAgentOrchestrator(tool_gateway, *, session=None, settings=None)
+                return Stage3OrchestratorAdapter(
+                    orch_cls,
+                    tool_gateway=raw_gateway,
+                    session_factory=session_factory,
+                    settings=settings,
+                )
             return orch_cls(
                 session_factory=session_factory,
                 mcp_manager=mcp_manager,
@@ -1528,7 +1623,7 @@ def _try_build_stage3_orchestrator(
             )
     except (ImportError, AttributeError, TypeError) as exc:
         logger.debug(
-            "Stage 3 MultiAgentOrchestrator unavailable, using LocalFallbackOrchestrator: %s",
+            "Stage 2B MultiAgentOrchestrator unavailable, using LocalFallbackOrchestrator: %s",
             exc,
         )
     return LocalFallbackOrchestrator(
@@ -1588,6 +1683,7 @@ __all__ = [
     "LocalFallbackOrchestrator",
     "LocalMcpManager",
     "McpManagerProtocol",
+    "Stage3OrchestratorAdapter",
     "build_runtime",
     "seed_initial_demo_data",
 ]

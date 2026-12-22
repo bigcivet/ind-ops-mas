@@ -64,6 +64,7 @@ export function CollaborationView({
   const [activeRun, setActiveRun] = useState<CollaborationResponse | null>(null);
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialDeviceId) setDeviceId(initialDeviceId);
@@ -72,10 +73,15 @@ export function CollaborationView({
 
   const loadHistory = useCallback(async () => {
     try {
+      setHistoryError(null);
       const res = await apiClient.listAgentRuns(20);
       setRuns(res.runs);
-    } catch {
-      // Keep existing list on transient error
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setHistoryError(`[${err.errorCode}] ${err.message}`);
+      } else {
+        setHistoryError(err instanceof Error ? err.message : "拉取历史运行轨迹失败");
+      }
     }
   }, []);
 
@@ -422,6 +428,10 @@ export function CollaborationView({
             刷新
           </button>
         </div>
+
+        {historyError && (
+          <div className="alert-banner alert-banner-error">{historyError}</div>
+        )}
 
         {runs.length === 0 ? (
           <div className="empty-box">暂无历史协同运行记录，请发起一次诊断。</div>

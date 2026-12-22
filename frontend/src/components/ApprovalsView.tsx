@@ -115,6 +115,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
               <input
                 type="text"
                 className="input input-sm"
+                maxLength={64}
                 value={reviewer}
                 onChange={(e) => setReviewer(e.target.value)}
                 placeholder="如 ops-engineer-01"
@@ -207,6 +208,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                       <input
                         type="text"
                         className="input"
+                        maxLength={1000}
                         placeholder="输入审批意见（可选），例如：已核实主轴温升告警，批准派发检修工单"
                         value={comments[item.approval_id] ?? ""}
                         onChange={(e) =>

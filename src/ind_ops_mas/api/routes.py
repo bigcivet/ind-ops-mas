@@ -9,7 +9,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Path, Query, Request
 from pydantic import TypeAdapter
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select, text, update
+from sqlalchemy.orm import Session
 
 from ind_ops_mas import __version__
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
@@ -72,6 +73,9 @@ _CITATIONS_ADAPTER: TypeAdapter[list[SopDocChunk]] = TypeAdapter(list[SopDocChun
 _APPROVALS_ADAPTER: TypeAdapter[list[PendingApprovalResult]] = TypeAdapter(
     list[PendingApprovalResult]
 )
+_TERMINAL_WORKORDER_STATUSES: frozenset[WorkorderStatus] = frozenset(
+    {WorkorderStatus.RESOLVED, WorkorderStatus.REJECTED}
+)
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -97,6 +101,38 @@ def _parse_json_object(raw: str) -> dict[str, Any]:
         return {"raw": parsed}
     except (json.JSONDecodeError, TypeError):
         return {}
+
+
+def _parse_strict_payload_json(raw: str, approval_id: str) -> dict[str, Any]:
+    """Strictly parse approval payload_json as a JSON object; reject corrupted payloads."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ApiServiceError(
+            400,
+            "VALIDATION_ERROR",
+            f"Approval '{approval_id}' contains malformed JSON payload.",
+            detail={"approval_id": approval_id},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ApiServiceError(
+            400,
+            "VALIDATION_ERROR",
+            f"Approval '{approval_id}' payload must be a JSON object.",
+            detail={"approval_id": approval_id},
+        )
+    return parsed
+
+
+def _begin_sqlite_immediate_if_needed(session: Session) -> None:
+    """Serialize SQLite write transactions early to prevent TOCTOU races and busy deadlocks."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    conn = session.connection()
+    dbapi_conn = getattr(conn.connection, "dbapi_connection", conn.connection)
+    if not getattr(dbapi_conn, "in_transaction", False):
+        session.execute(text("BEGIN IMMEDIATE"))
 
 
 # ---------------------------------------------------------------------------
@@ -138,28 +174,43 @@ def list_devices(
             stmt = stmt.where(Device.status == status.value)
         devices = list(session.scalars(stmt).all())
 
-        items: list[DeviceItem] = []
-        for dev in devices:
-            latest_score = session.scalar(
-                select(TelemetryRecord.health_score)
-                .where(TelemetryRecord.device_id == dev.device_id)
-                .order_by(desc(TelemetryRecord.ts), desc(TelemetryRecord.id))
-                .limit(1)
-            )
-            items.append(
-                DeviceItem(
-                    device_id=dev.device_id,
-                    name=dev.name,
-                    line_id=dev.line_id,
-                    device_type=dev.device_type,
-                    status=DeviceStatus(dev.status),
-                    temp_threshold=dev.temp_threshold,
-                    vibration_threshold=dev.vibration_threshold,
-                    current_threshold=dev.current_threshold,
-                    latest_health_score=latest_score,
-                    updated_at=dev.updated_at,
+        latest_scores: dict[str, float] = {}
+        if devices:
+            device_ids = [dev.device_id for dev in devices]
+            ranked = (
+                select(
+                    TelemetryRecord.device_id.label("device_id"),
+                    TelemetryRecord.health_score.label("health_score"),
+                    func.row_number()
+                    .over(
+                        partition_by=TelemetryRecord.device_id,
+                        order_by=(desc(TelemetryRecord.ts), desc(TelemetryRecord.id)),
+                    )
+                    .label("rn"),
                 )
+                .where(TelemetryRecord.device_id.in_(device_ids))
+                .subquery()
             )
+            score_rows = session.execute(
+                select(ranked.c.device_id, ranked.c.health_score).where(ranked.c.rn == 1)
+            ).all()
+            latest_scores = {row.device_id: float(row.health_score) for row in score_rows}
+
+        items = [
+            DeviceItem(
+                device_id=dev.device_id,
+                name=dev.name,
+                line_id=dev.line_id,
+                device_type=dev.device_type,
+                status=DeviceStatus(dev.status),
+                temp_threshold=dev.temp_threshold,
+                vibration_threshold=dev.vibration_threshold,
+                current_threshold=dev.current_threshold,
+                latest_health_score=latest_scores.get(dev.device_id),
+                updated_at=dev.updated_at,
+            )
+            for dev in devices
+        ]
 
     return DeviceListResponse(devices=items, total=len(items))
 
@@ -265,6 +316,14 @@ async def collaborate_agents(
     payload: CollaborationRequest,
 ) -> CollaborationResponse:
     runtime = _get_runtime(request)
+
+    if not payload.query.strip():
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Query must not be blank or whitespace-only.",
+            detail={"field": "query"},
+        )
 
     if (
         payload.mode != RunMode.OFFLINE_RULE
@@ -405,156 +464,323 @@ def decide_approval(
     t0 = time.perf_counter()
 
     with runtime.session_factory() as session:
-        approval = session.scalar(
-            select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id)
-        )
-        if approval is None:
-            raise ApiServiceError(
-                404,
-                "RESOURCE_NOT_FOUND",
-                f"Approval request '{approval_id}' not found.",
-                detail={"approval_id": approval_id},
+        try:
+            _begin_sqlite_immediate_if_needed(session)
+            now = utc_now()
+
+            # Atomic conditional UPDATE prevents concurrent TOCTOU double-approval races.
+            claim_result = session.execute(
+                update(ApprovalRequest)
+                .where(
+                    ApprovalRequest.approval_id == approval_id,
+                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                )
+                .values(
+                    status=decision_req.decision,
+                    reviewer=decision_req.reviewer,
+                    review_comment=decision_req.comment,
+                    decided_at=now,
+                )
             )
 
-        if approval.status != ApprovalStatus.PENDING.value:
-            raise ApiServiceError(
-                409,
-                "APPROVAL_ALREADY_DECIDED",
-                (
-                    f"Approval {approval_id} has already been {approval.status} "
-                    "and cannot be decided again."
-                ),
-                detail={"approval_id": approval_id, "current_status": approval.status},
-            )
-
-        now = utc_now()
-        action_type = ApprovalActionType(approval.action_type)
-        payload = _parse_json_object(approval.payload_json)
-        executed_effect: str
-
-        if action_type == ApprovalActionType.DRAFT_WORKORDER:
-            wo = session.scalar(
-                select(Workorder).where(Workorder.workorder_id == approval.target_id)
-            )
-            if decision_req.decision == "approved":
-                if wo is not None:
-                    wo.status = WorkorderStatus.APPROVED.value
-                    wo.updated_at = now
-                elif isinstance(payload.get("device_id"), str):
-                    dev = session.scalar(
-                        select(Device).where(Device.device_id == payload["device_id"])
+            if claim_result.rowcount == 0:
+                existing = session.scalar(
+                    select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id)
+                )
+                session.rollback()
+                if existing is None:
+                    raise ApiServiceError(
+                        404,
+                        "RESOURCE_NOT_FOUND",
+                        f"Approval request '{approval_id}' not found.",
+                        detail={"approval_id": approval_id},
                     )
-                    if dev is not None:
+                raise ApiServiceError(
+                    409,
+                    "APPROVAL_ALREADY_DECIDED",
+                    (
+                        f"Approval {approval_id} has already been {existing.status} "
+                        "and cannot be decided again."
+                    ),
+                    detail={"approval_id": approval_id, "current_status": existing.status},
+                )
+
+            approval = session.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id)
+            )
+            if approval is None:
+                raise ApiServiceError(
+                    404,
+                    "RESOURCE_NOT_FOUND",
+                    f"Approval request '{approval_id}' not found.",
+                    detail={"approval_id": approval_id},
+                )
+
+            action_type = ApprovalActionType(approval.action_type)
+            executed_effect: str
+
+            if action_type == ApprovalActionType.DRAFT_WORKORDER:
+                wo = session.scalar(
+                    select(Workorder).where(Workorder.workorder_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if wo is not None:
+                        current_status = WorkorderStatus(wo.status)
+                        if current_status in _TERMINAL_WORKORDER_STATUSES:
+                            raise ApiServiceError(
+                                409,
+                                "INVALID_STATE_TRANSITION",
+                                (
+                                    f"Workorder '{wo.workorder_id}' is in terminal status "
+                                    f"'{current_status.value}' and cannot transition to approved."
+                                ),
+                                detail={
+                                    "workorder_id": wo.workorder_id,
+                                    "current_status": current_status.value,
+                                    "target_status": WorkorderStatus.APPROVED.value,
+                                },
+                            )
+                        wo.status = WorkorderStatus.APPROVED.value
+                        wo.updated_at = now
+                    else:
+                        payload = _parse_strict_payload_json(approval.payload_json, approval_id)
+                        raw_device_id = payload.get("device_id")
+                        if not isinstance(raw_device_id, str) or not raw_device_id.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty device_id.",
+                                detail={"approval_id": approval_id, "field": "device_id"},
+                            )
+                        device_id = raw_device_id.strip()
+                        dev = session.scalar(select(Device).where(Device.device_id == device_id))
+                        if dev is None:
+                            raise ApiServiceError(
+                                404,
+                                "RESOURCE_NOT_FOUND",
+                                f"Target device '{device_id}' for draft workorder not found.",
+                                detail={"approval_id": approval_id, "device_id": device_id},
+                            )
+
+                        raw_priority = payload.get("priority", WorkorderPriority.MEDIUM.value)
+                        if not isinstance(raw_priority, str):
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                f"Invalid workorder priority '{raw_priority}' in approval payload.",
+                                detail={"approval_id": approval_id, "priority": raw_priority},
+                            )
+                        try:
+                            priority = WorkorderPriority(raw_priority)
+                        except ValueError as exc:
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                f"Invalid workorder priority '{raw_priority}' in approval payload.",
+                                detail={"approval_id": approval_id, "priority": raw_priority},
+                            ) from exc
+
+                        raw_alert_id = payload.get("alert_id")
+                        alert_id: str | None = None
+                        if raw_alert_id is not None:
+                            if not isinstance(raw_alert_id, str) or not raw_alert_id.strip():
+                                raise ApiServiceError(
+                                    400,
+                                    "VALIDATION_ERROR",
+                                    "Draft workorder payload alert_id must be a non-empty string.",
+                                    detail={"approval_id": approval_id, "field": "alert_id"},
+                                )
+                            candidate_alert_id = raw_alert_id.strip()
+                            alert_row = session.scalar(
+                                select(Alert).where(Alert.alert_id == candidate_alert_id)
+                            )
+                            if alert_row is None:
+                                raise ApiServiceError(
+                                    404,
+                                    "RESOURCE_NOT_FOUND",
+                                    f"Referenced alert '{candidate_alert_id}' not found.",
+                                    detail={
+                                        "approval_id": approval_id,
+                                        "alert_id": candidate_alert_id,
+                                    },
+                                )
+                            alert_id = alert_row.alert_id
+
+                        raw_title = payload.get("title")
+                        raw_description = payload.get("description")
+                        if not isinstance(raw_title, str) or not raw_title.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty title.",
+                                detail={"approval_id": approval_id, "field": "title"},
+                            )
+                        if not isinstance(raw_description, str) or not raw_description.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty description.",
+                                detail={"approval_id": approval_id, "field": "description"},
+                            )
+
                         session.add(
                             Workorder(
                                 workorder_id=approval.target_id,
                                 device_id=dev.device_id,
-                                alert_id=payload.get("alert_id"),
-                                title=str(payload.get("title") or approval.summary[:200]),
-                                description=str(payload.get("description") or approval.summary),
-                                priority=str(
-                                    payload.get("priority") or WorkorderPriority.MEDIUM.value
-                                ),
+                                alert_id=alert_id,
+                                title=raw_title.strip()[:200],
+                                description=raw_description.strip(),
+                                priority=priority.value,
                                 status=WorkorderStatus.APPROVED.value,
                                 created_by_agent=approval.caller_agent,
                                 created_at=now,
                                 updated_at=now,
                             )
                         )
-                executed_effect = (
-                    f"Workorder {approval.target_id} status transitioned to approved."
-                )
-            else:
-                if wo is not None:
-                    wo.status = WorkorderStatus.REJECTED.value
-                    wo.updated_at = now
-                executed_effect = (
-                    f"Workorder {approval.target_id} status transitioned to rejected."
-                )
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to approved."
+                    )
+                else:
+                    if wo is not None:
+                        wo.status = WorkorderStatus.REJECTED.value
+                        wo.updated_at = now
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to rejected."
+                    )
 
-        elif action_type == ApprovalActionType.REQUEST_STATUS_CHANGE:
-            wo = session.scalar(
-                select(Workorder).where(Workorder.workorder_id == approval.target_id)
-            )
-            if decision_req.decision == "approved":
-                raw_target_status = payload.get("target_status")
-                try:
-                    target_status = WorkorderStatus(str(raw_target_status))
-                except ValueError as exc:
-                    raise ApiServiceError(
-                        400,
-                        "VALIDATION_ERROR",
-                        f"Invalid target_status '{raw_target_status}' in approval payload.",
-                        detail={"approval_id": approval_id, "target_status": raw_target_status},
-                    ) from exc
-                if wo is not None:
+            elif action_type == ApprovalActionType.REQUEST_STATUS_CHANGE:
+                wo = session.scalar(
+                    select(Workorder).where(Workorder.workorder_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if wo is None:
+                        raise ApiServiceError(
+                            404,
+                            "RESOURCE_NOT_FOUND",
+                            f"Target workorder '{approval.target_id}' not found.",
+                            detail={
+                                "approval_id": approval_id,
+                                "workorder_id": approval.target_id,
+                            },
+                        )
+                    payload = _parse_strict_payload_json(approval.payload_json, approval_id)
+                    raw_target_status = payload.get("target_status")
+                    if not isinstance(raw_target_status, str):
+                        raise ApiServiceError(
+                            400,
+                            "VALIDATION_ERROR",
+                            f"Invalid target_status '{raw_target_status}' in approval payload.",
+                            detail={
+                                "approval_id": approval_id,
+                                "target_status": raw_target_status,
+                            },
+                        )
+                    try:
+                        target_status = WorkorderStatus(raw_target_status)
+                    except ValueError as exc:
+                        raise ApiServiceError(
+                            400,
+                            "VALIDATION_ERROR",
+                            f"Invalid target_status '{raw_target_status}' in approval payload.",
+                            detail={
+                                "approval_id": approval_id,
+                                "target_status": raw_target_status,
+                            },
+                        ) from exc
+
+                    current_status = WorkorderStatus(wo.status)
+                    if current_status in _TERMINAL_WORKORDER_STATUSES:
+                        raise ApiServiceError(
+                            409,
+                            "INVALID_STATE_TRANSITION",
+                            (
+                                f"Cannot transition workorder '{wo.workorder_id}' from terminal "
+                                f"status '{current_status.value}' to '{target_status.value}'."
+                            ),
+                            detail={
+                                "workorder_id": wo.workorder_id,
+                                "current_status": current_status.value,
+                                "target_status": target_status.value,
+                            },
+                        )
+
                     wo.status = target_status.value
                     wo.updated_at = now
-                executed_effect = (
-                    f"Workorder {approval.target_id} status transitioned to {target_status.value}."
-                )
-            else:
-                executed_effect = (
-                    f"Status change request for workorder {approval.target_id} was rejected."
-                )
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to "
+                        f"{target_status.value}."
+                    )
+                else:
+                    executed_effect = (
+                        f"Status change request for workorder {approval.target_id} was rejected."
+                    )
 
-        else:  # ApprovalActionType.REQUEST_SHUTDOWN_ADVICE
-            device = session.scalar(select(Device).where(Device.device_id == approval.target_id))
-            if decision_req.decision == "approved":
-                if device is not None:
+            else:  # ApprovalActionType.REQUEST_SHUTDOWN_ADVICE
+                device = session.scalar(
+                    select(Device).where(Device.device_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if device is None:
+                        raise ApiServiceError(
+                            404,
+                            "RESOURCE_NOT_FOUND",
+                            f"Target device '{approval.target_id}' not found.",
+                            detail={
+                                "approval_id": approval_id,
+                                "device_id": approval.target_id,
+                            },
+                        )
                     device.status = DeviceStatus.MAINTENANCE.value
                     device.updated_at = now
-                executed_effect = (
-                    f"Shutdown advice approved for device {approval.target_id}; "
-                    "device status transitioned to maintenance."
-                )
-            else:
-                executed_effect = (
-                    f"Shutdown advice for device {approval.target_id} was rejected; "
-                    "device status unchanged."
-                )
+                    executed_effect = (
+                        f"Shutdown advice approved for device {approval.target_id}; "
+                        "device status transitioned to maintenance."
+                    )
+                else:
+                    executed_effect = (
+                        f"Shutdown advice for device {approval.target_id} was rejected; "
+                        "device status unchanged."
+                    )
 
-        approval.status = decision_req.decision
-        approval.reviewer = decision_req.reviewer
-        approval.review_comment = decision_req.comment
-        approval.decided_at = now
-
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        session.add(
-            AuditLog(
-                trace_id=f"trace-appr-{uuid4().hex[:12]}",
-                server_name="approval-api",
-                caller_agent=decision_req.reviewer,
-                tool_name=f"approval_{decision_req.decision}",
-                arguments_json=json.dumps(
-                    {
-                        "approval_id": approval_id,
-                        "action_type": action_type.value,
-                        "target_id": approval.target_id,
-                        "decision": decision_req.decision,
-                        "comment": decision_req.comment,
-                        "executed_effect": executed_effect,
-                    },
-                    ensure_ascii=False,
-                ),
-                ok=True,
-                error_message=None,
-                latency_ms=latency_ms,
-                created_at=now,
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            session.add(
+                AuditLog(
+                    trace_id=f"trace-appr-{uuid4().hex[:12]}",
+                    server_name="approval-api",
+                    caller_agent=decision_req.reviewer,
+                    tool_name=f"approval_{decision_req.decision}",
+                    arguments_json=json.dumps(
+                        {
+                            "approval_id": approval_id,
+                            "action_type": action_type.value,
+                            "target_id": approval.target_id,
+                            "decision": decision_req.decision,
+                            "comment": decision_req.comment,
+                            "executed_effect": executed_effect,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    ok=True,
+                    error_message=None,
+                    latency_ms=latency_ms,
+                    created_at=now,
+                )
             )
-        )
-        session.commit()
+            session.commit()
 
-        return ApprovalDecisionResponse(
-            approval_id=approval.approval_id,
-            status=decision_req.decision,
-            action_type=action_type,
-            target_id=approval.target_id,
-            reviewer=decision_req.reviewer,
-            review_comment=decision_req.comment,
-            decided_at=now,
-            executed_effect=executed_effect,
-        )
+            return ApprovalDecisionResponse(
+                approval_id=approval.approval_id,
+                status=decision_req.decision,
+                action_type=action_type,
+                target_id=approval.target_id,
+                reviewer=decision_req.reviewer,
+                review_comment=decision_req.comment,
+                decided_at=now,
+                executed_effect=executed_effect,
+            )
+        except Exception:
+            session.rollback()
+            raise
 
 
 # ---------------------------------------------------------------------------
