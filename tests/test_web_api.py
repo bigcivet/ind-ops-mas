@@ -206,11 +206,14 @@ def test_collaborate_modes_guardrails_and_run_replay(tmp_path: Path) -> None:
         assert collab.offline_fallback is True
         assert len(collab.citations) >= 1
         assert collab.citations[0].doc_name.endswith(".md")
-        assert len(collab.pending_approvals) == 1
-        pending = collab.pending_approvals[0]
-        assert pending.status == "pending_approval"
-        assert pending.requires_human_approval is True
-        assert pending.action_type == ApprovalActionType.DRAFT_WORKORDER
+        assert len(collab.pending_approvals) >= 1
+        assert all(
+            p.status == "pending_approval" and p.requires_human_approval is True
+            for p in collab.pending_approvals
+        )
+        assert any(
+            p.action_type == ApprovalActionType.DRAFT_WORKORDER for p in collab.pending_approvals
+        )
 
         # 2. Single-agent mode ablation
         single_resp = client.post(

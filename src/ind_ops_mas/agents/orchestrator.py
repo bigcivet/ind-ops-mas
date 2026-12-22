@@ -144,6 +144,7 @@ class MultiAgentOrchestrator:
                     use_rag=use_rag,
                     use_tools=use_tools,
                     force_offline=initial_offline,
+                    release_read_tx=not managed_transaction,
                 )
             else:
                 # MULTI_AGENT and OFFLINE_RULE both execute the deterministic 3-role state machine;
@@ -154,6 +155,7 @@ class MultiAgentOrchestrator:
                     use_rag=use_rag,
                     use_tools=use_tools,
                     force_offline=initial_offline,
+                    release_read_tx=not managed_transaction,
                 )
 
             assert state.step_count <= state.max_steps <= MAX_AGENT_STEPS
@@ -198,10 +200,14 @@ class MultiAgentOrchestrator:
             total_latency_ms=total_latency_ms,
         )
 
-    def _known_device_ids(self) -> list[str]:
+    def _known_device_ids(self, *, release_read_tx: bool = False) -> list[str]:
         if self.session is None:
             return []
-        return list(self.session.scalars(select(Device.device_id)).all())
+        ids = list(self.session.scalars(select(Device.device_id)).all())
+        if release_read_tx:
+            # Release SQLite SHARED lock immediately before independent gateway sessions write.
+            self.session.rollback()
+        return ids
 
     def _run_multi_agent_state_machine(
         self,
@@ -211,12 +217,13 @@ class MultiAgentOrchestrator:
         use_rag: bool,
         use_tools: bool,
         force_offline: bool,
+        release_read_tx: bool = False,
     ) -> None:
         plan: CoordinatorPlan | None = None
         diagnostics_report: DiagnosticReport | None = None
         operations_report: OperationsReport | None = None
         has_planned = False
-        known_device_ids = self._known_device_ids()
+        known_device_ids = self._known_device_ids(release_read_tx=release_read_tx)
 
         while not state.finished and state.step_count < state.max_steps:
             if state.current_agent == AgentRole.COORDINATOR:
@@ -307,6 +314,7 @@ class MultiAgentOrchestrator:
         use_rag: bool,
         use_tools: bool,
         force_offline: bool,
+        release_read_tx: bool = False,
     ) -> None:
         """Single-agent ablation baseline executing within 1 ``coordinator`` step."""
         start = time.perf_counter()
@@ -314,7 +322,7 @@ class MultiAgentOrchestrator:
             request=request,
             state=state,
             force_offline=force_offline,
-            known_device_ids=self._known_device_ids(),
+            known_device_ids=self._known_device_ids(release_read_tx=release_read_tx),
         )
         if plan_offline:
             state.offline_fallback = True

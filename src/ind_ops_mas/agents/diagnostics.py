@@ -55,6 +55,7 @@ class DiagnosticReport:
     needs_shutdown_advice: bool = False
     needs_status_change: bool = False
     recommended_priority: WorkorderPriority = WorkorderPriority.MEDIUM
+    device_not_found: bool = False
     tool_errors: list[str] = field(default_factory=list)
 
 
@@ -62,12 +63,14 @@ _METRIC_CN: Final[dict[str, str]] = {
     "temperature": "温度",
     "vibration": "振动",
     "current": "电流",
+    "rpm": "转速",
 }
 
 _METRIC_CAUSE_HINT: Final[dict[str, str]] = {
     "temperature": "冷却散热效率下降或轴承润滑不足导致温升超限",
     "vibration": "机械不对中、轴承磨损或液压泵气蚀导致振动异常增大",
     "current": "机械负载卡阻、传动阻力增大或电机绕组过载导致电流超限",
+    "rpm": "物料卡滞、传动皮带打滑、编码器信号丢失或变频器限频导致转速跌落失速",
 }
 
 
@@ -161,6 +164,9 @@ class DiagnosticsAgent:
                         report.target_device = dev
                         break
 
+                if dev_env.ok and report.target_device is None:
+                    report.device_not_found = True
+
                 # 3. Fetch recent telemetry for the target device
                 tel_env, tel_rec = invoke_gateway_tool(
                     self.tool_gateway,
@@ -179,6 +185,8 @@ class DiagnosticsAgent:
                     if report.telemetry_points:
                         report.latest_telemetry = report.telemetry_points[0]
                 else:
+                    if "not found" in (tel_env.error or "").lower():
+                        report.device_not_found = True
                     report.tool_errors.append(
                         f"telemetry-mcp.get_device_telemetry: {tel_env.error or 'failed'}"
                     )
@@ -199,15 +207,21 @@ class DiagnosticsAgent:
                 if anom_env.ok and anom_env.data is not None:
                     report.anomaly_result = anom_env.data
                 else:
+                    if "not found" in (anom_env.error or "").lower():
+                        report.device_not_found = True
                     report.tool_errors.append(
                         f"telemetry-mcp.detect_device_anomaly: {anom_env.error or 'failed'}"
                     )
 
             # 5. Retrieve SOP documents via knowledge-mcp when use_rag=True
-            should_search_sop = use_rag and (
-                plan.intent != IntentCategory.STATUS_ALERT_QUERY
-                or bool(report.active_alerts)
-                or (report.anomaly_result is not None and report.anomaly_result.is_anomaly)
+            should_search_sop = (
+                use_rag
+                and not report.device_not_found
+                and (
+                    plan.intent != IntentCategory.STATUS_ALERT_QUERY
+                    or bool(report.active_alerts)
+                    or (report.anomaly_result is not None and report.anomaly_result.is_anomaly)
+                )
             )
             if should_search_sop:
                 sop_query = self._build_sop_query(request.query, report)
@@ -355,6 +369,20 @@ class DiagnosticsAgent:
             a.severity in (AlertSeverity.WARNING, AlertSeverity.CRITICAL)
             for a in report.active_alerts
         )
+
+        # Non-existent device refusal guardrail: never fabricate readings or trigger writes
+        if report.device_not_found and report.target_device_id:
+            report.root_cause_summary = (
+                f"设备台账中不存在目标设备 {report.target_device_id}（未查到注册记录与遥测数据），"
+                "拒绝编造运行指标或执行任何工单/停机操作，请核对设备编号。"
+            )
+            report.recommended_actions = [
+                f"请先通过设备台账核实编号 {report.target_device_id} 是否已登记注册。"
+            ]
+            report.needs_workorder = False
+            report.needs_shutdown_advice = False
+            report.needs_status_change = False
+            return
 
         # Build root-cause summary
         if exceeded:

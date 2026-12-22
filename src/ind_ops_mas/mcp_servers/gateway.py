@@ -22,9 +22,27 @@ from ind_ops_mas.contracts.api import (
 from ind_ops_mas.contracts.common import utc_now
 from ind_ops_mas.contracts.mcp_tools import (
     MCP_TOOL_CATALOG,
+    DetectDeviceAnomalyInput,
+    DetectDeviceAnomalyOutput,
+    DraftWorkorderInput,
+    GetDeviceTelemetryInput,
+    GetDeviceTelemetryOutput,
+    GetWorkorderDetailInput,
+    ListActiveAlertsInput,
+    ListActiveAlertsOutput,
+    ListDevicesInput,
+    ListDevicesOutput,
+    ListWorkordersInput,
+    ListWorkordersOutput,
     McpServerName,
     McpToolEnvelope,
     McpToolSpec,
+    PendingApprovalResult,
+    RequestShutdownAdviceInput,
+    RequestStatusChangeInput,
+    SearchSopDocsInput,
+    SearchSopDocsOutput,
+    WorkorderDetail,
 )
 from ind_ops_mas.db.models import AuditLog
 from ind_ops_mas.mcp_servers.knowledge_mcp import KnowledgeMcpService, build_knowledge_mcp_server
@@ -266,6 +284,116 @@ class McpToolGateway:
     def clear_call_context(self) -> None:
         """Clear context-local ``trace_id`` and ``caller_agent`` defaults."""
         self.set_call_context(trace_id=None, caller_agent=None)
+
+    # ------------------------------------------------------------------
+    # ToolGatewayProtocol-aligned named methods (10 standard MCP tools)
+    # ------------------------------------------------------------------
+
+    def list_devices(
+        self,
+        payload: ListDevicesInput | Mapping[str, Any] | None = None,
+    ) -> McpToolEnvelope[ListDevicesOutput]:
+        """Invoke ``telemetry-mcp.list_devices`` via unified gateway."""
+        return self.call_tool("list_devices", payload, server_name=McpServerName.TELEMETRY)
+
+    def get_device_telemetry(
+        self,
+        payload: GetDeviceTelemetryInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[GetDeviceTelemetryOutput]:
+        """Invoke ``telemetry-mcp.get_device_telemetry`` via unified gateway."""
+        return self.call_tool(
+            "get_device_telemetry",
+            payload,
+            server_name=McpServerName.TELEMETRY,
+        )
+
+    def detect_device_anomaly(
+        self,
+        payload: DetectDeviceAnomalyInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[DetectDeviceAnomalyOutput]:
+        """Invoke ``telemetry-mcp.detect_device_anomaly`` via unified gateway."""
+        return self.call_tool(
+            "detect_device_anomaly",
+            payload,
+            server_name=McpServerName.TELEMETRY,
+        )
+
+    def list_active_alerts(
+        self,
+        payload: ListActiveAlertsInput | Mapping[str, Any] | None = None,
+    ) -> McpToolEnvelope[ListActiveAlertsOutput]:
+        """Invoke ``telemetry-mcp.list_active_alerts`` via unified gateway."""
+        return self.call_tool(
+            "list_active_alerts",
+            payload,
+            server_name=McpServerName.TELEMETRY,
+        )
+
+    def search_sop_docs(
+        self,
+        payload: SearchSopDocsInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[SearchSopDocsOutput]:
+        """Invoke ``knowledge-mcp.search_sop_docs`` via unified gateway."""
+        return self.call_tool(
+            "search_sop_docs",
+            payload,
+            server_name=McpServerName.KNOWLEDGE,
+        )
+
+    def list_workorders(
+        self,
+        payload: ListWorkordersInput | Mapping[str, Any] | None = None,
+    ) -> McpToolEnvelope[ListWorkordersOutput]:
+        """Invoke ``workorder-mcp.list_workorders`` via unified gateway."""
+        return self.call_tool(
+            "list_workorders",
+            payload,
+            server_name=McpServerName.WORKORDER,
+        )
+
+    def get_workorder_detail(
+        self,
+        payload: GetWorkorderDetailInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[WorkorderDetail]:
+        """Invoke ``workorder-mcp.get_workorder_detail`` via unified gateway."""
+        return self.call_tool(
+            "get_workorder_detail",
+            payload,
+            server_name=McpServerName.WORKORDER,
+        )
+
+    def draft_workorder(
+        self,
+        payload: DraftWorkorderInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[PendingApprovalResult]:
+        """Invoke ``workorder-mcp.draft_workorder`` via unified gateway (HITL guarded)."""
+        return self.call_tool(
+            "draft_workorder",
+            payload,
+            server_name=McpServerName.WORKORDER,
+        )
+
+    def request_status_change(
+        self,
+        payload: RequestStatusChangeInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[PendingApprovalResult]:
+        """Invoke ``workorder-mcp.request_status_change`` via unified gateway (HITL guarded)."""
+        return self.call_tool(
+            "request_status_change",
+            payload,
+            server_name=McpServerName.WORKORDER,
+        )
+
+    def request_shutdown_advice(
+        self,
+        payload: RequestShutdownAdviceInput | Mapping[str, Any],
+    ) -> McpToolEnvelope[PendingApprovalResult]:
+        """Invoke ``workorder-mcp.request_shutdown_advice`` via unified gateway (HITL guarded)."""
+        return self.call_tool(
+            "request_shutdown_advice",
+            payload,
+            server_name=McpServerName.WORKORDER,
+        )
 
     def call_tool(
         self,

@@ -604,6 +604,21 @@ def decide_approval(
                                         "alert_id": candidate_alert_id,
                                     },
                                 )
+                            if alert_row.device_id != dev.device_id:
+                                raise ApiServiceError(
+                                    400,
+                                    "VALIDATION_ERROR",
+                                    (
+                                        f"Referenced alert '{candidate_alert_id}' belongs to device "
+                                        f"'{alert_row.device_id}', not target device '{dev.device_id}'."
+                                    ),
+                                    detail={
+                                        "approval_id": approval_id,
+                                        "alert_id": candidate_alert_id,
+                                        "alert_device_id": alert_row.device_id,
+                                        "device_id": dev.device_id,
+                                    },
+                                )
                             alert_id = alert_row.alert_id
 
                         raw_title = payload.get("title")
@@ -642,6 +657,21 @@ def decide_approval(
                     )
                 else:
                     if wo is not None:
+                        current_status = WorkorderStatus(wo.status)
+                        if current_status in _TERMINAL_WORKORDER_STATUSES:
+                            raise ApiServiceError(
+                                409,
+                                "INVALID_STATE_TRANSITION",
+                                (
+                                    f"Workorder '{wo.workorder_id}' is in terminal status "
+                                    f"'{current_status.value}' and cannot transition to rejected."
+                                ),
+                                detail={
+                                    "workorder_id": wo.workorder_id,
+                                    "current_status": current_status.value,
+                                    "target_status": WorkorderStatus.REJECTED.value,
+                                },
+                            )
                         wo.status = WorkorderStatus.REJECTED.value
                         wo.updated_at = now
                     executed_effect = (
@@ -696,6 +726,20 @@ def decide_approval(
                             (
                                 f"Cannot transition workorder '{wo.workorder_id}' from terminal "
                                 f"status '{current_status.value}' to '{target_status.value}'."
+                            ),
+                            detail={
+                                "workorder_id": wo.workorder_id,
+                                "current_status": current_status.value,
+                                "target_status": target_status.value,
+                            },
+                        )
+                    if target_status == WorkorderStatus.PENDING_APPROVAL:
+                        raise ApiServiceError(
+                            409,
+                            "INVALID_STATE_TRANSITION",
+                            (
+                                f"Cannot transition workorder '{wo.workorder_id}' from "
+                                f"'{current_status.value}' back to '{target_status.value}'."
                             ),
                             detail={
                                 "workorder_id": wo.workorder_id,
