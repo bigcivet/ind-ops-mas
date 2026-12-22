@@ -1,0 +1,102 @@
+"""Centralized application settings loaded from environment variables or .env.
+
+Defaults are tailored for zero-key offline execution on Windows localhost (127.0.0.1).
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for ind-ops-mas."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="IND_OPS_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # OpenAI-compatible LLM settings (zero-key safe defaults)
+    llm_api_base: str = Field(
+        default="https://api.openai.com/v1",
+        description="OpenAI-compatible API base URL.",
+    )
+    llm_api_key: str = Field(
+        default="",
+        description="API key for LLM provider; empty triggers offline rule fallback.",
+    )
+    llm_model: str = Field(
+        default="gpt-4o-mini",
+        description="Model identifier for online LLM collaboration.",
+    )
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    offline_fallback: bool = Field(
+        default=True,
+        description="Allow deterministic offline fallback when API key is missing or unreachable.",
+    )
+
+    # Database settings
+    database_url: str = Field(
+        default="sqlite:///./data/runtime/ind_ops_mas.db",
+        description="SQLAlchemy 2.0 database URL (defaults to local SQLite file).",
+    )
+
+    # MQTT broker settings
+    mqtt_enabled: bool = Field(
+        default=False,
+        description="Whether to connect to an external MQTT broker; False uses in-process/mock mode.",
+    )
+    mqtt_host: str = Field(default="127.0.0.1")
+    mqtt_port: int = Field(default=1883, ge=1, le=65535)
+    mqtt_client_id: str = Field(default="ind-ops-mas-local", min_length=1, max_length=64)
+    mqtt_username: str = Field(default="")
+    mqtt_password: str = Field(default="")
+    mqtt_topic_prefix: str = Field(default="factory", min_length=1, max_length=32)
+
+    # MCP server feature toggles (hot-plug)
+    mcp_telemetry_enabled: bool = Field(default=True)
+    mcp_knowledge_enabled: bool = Field(default=True)
+    mcp_workorder_enabled: bool = Field(default=True)
+    mcp_timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
+
+    # Multi-agent guardrail ceiling (hard limit <= 6)
+    agent_max_steps: int = Field(
+        default=6,
+        ge=1,
+        le=6,
+        description="Hard upper bound on multi-agent execution steps (<= 6).",
+    )
+
+    # FastAPI server binding
+    api_host: str = Field(default="127.0.0.1")
+    api_port: int = Field(default=8000, ge=1, le=65535)
+
+    @property
+    def is_offline_mode(self) -> bool:
+        """Return True when no LLM API key is configured."""
+        return not self.llm_api_key.strip()
+
+    @property
+    def mcp_server_flags(self) -> dict[str, bool]:
+        """Return current enabled/disabled status for the 3 standard MCP servers."""
+        return {
+            "telemetry-mcp": self.mcp_telemetry_enabled,
+            "knowledge-mcp": self.mcp_knowledge_enabled,
+            "workorder-mcp": self.mcp_workorder_enabled,
+        }
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
+
+
+def clear_settings_cache() -> None:
+    """Clear the cached Settings instance (useful for tests)."""
+    get_settings.cache_clear()
