@@ -1,0 +1,230 @@
+"""FastAPI application factory, unified ApiErrorResponse handlers, CORS, and static UI mount."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ind_ops_mas import __version__
+from ind_ops_mas.api.routes import router
+from ind_ops_mas.api.runtime import ApiServiceError, build_runtime
+from ind_ops_mas.config import Settings
+from ind_ops_mas.contracts.agents import MaxStepsExceededError
+from ind_ops_mas.contracts.api import ApiErrorResponse
+
+_LOCAL_CORS_ORIGINS: list[str] = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+]
+
+
+def _sanitize_validation_errors(errors: list[Any]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for err in errors:
+        if not isinstance(err, dict):
+            sanitized.append({"msg": str(err)})
+            continue
+        item: dict[str, Any] = {
+            "loc": [str(part) for part in err.get("loc", ())],
+            "msg": str(err.get("msg", "Validation error")),
+            "type": str(err.get("type", "value_error")),
+        }
+        ctx = err.get("ctx")
+        if isinstance(ctx, dict):
+            item["ctx"] = {str(k): str(v) for k, v in ctx.items()}
+        sanitized.append(item)
+    return sanitized
+
+
+def _error_response(
+    *,
+    status_code: int,
+    error_code: str,
+    message: str,
+    detail: dict[str, Any] | None = None,
+    trace_id: str | None = None,
+) -> JSONResponse:
+    envelope = ApiErrorResponse(
+        error_code=error_code,
+        message=message[:1000],
+        detail=detail,
+        trace_id=trace_id or f"trace-{uuid4().hex[:12]}",
+    )
+    return JSONResponse(status_code=status_code, content=envelope.model_dump(mode="json"))
+
+
+def _resolve_frontend_dist_dir() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[3]
+    dist_dir = repo_root / "frontend" / "dist"
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file():
+        return dist_dir
+    return None
+
+
+def create_app(
+    db_url: str | None = None,
+    *,
+    orchestrator: Any | None = None,
+    mcp_manager: Any | None = None,
+    settings: Settings | None = None,
+    seed_demo_data: bool = True,
+    mount_frontend: bool = True,
+) -> FastAPI:
+    """Create and configure the ind-ops-mas FastAPI application."""
+    runtime = build_runtime(
+        db_url=db_url,
+        orchestrator=orchestrator,
+        mcp_manager=mcp_manager,
+        settings=settings,
+        seed_demo_data=seed_demo_data,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            runtime.engine.dispose()
+
+    application = FastAPI(
+        title="用于工业设备运维的多智能体协同系统 (ind-ops-mas)",
+        version=__version__,
+        description="Industrial equipment O&M multi-agent collaboration REST API.",
+        lifespan=lifespan,
+    )
+    application.state.runtime = runtime
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=_LOCAL_CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @application.exception_handler(ApiServiceError)
+    async def handle_api_service_error(
+        _request: Request, exc: ApiServiceError
+    ) -> JSONResponse:
+        return _error_response(
+            status_code=exc.status_code,
+            error_code=exc.error_code,
+            message=exc.message,
+            detail=exc.detail,
+            trace_id=exc.trace_id,
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def handle_request_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        cleaned = _sanitize_validation_errors(list(exc.errors()))
+        is_guardrail = any("max_steps" in err.get("loc", []) for err in cleaned)
+        first_msg = cleaned[0]["msg"] if cleaned else "Request validation failed."
+        return _error_response(
+            status_code=422,
+            error_code="GUARDRAIL_VIOLATION" if is_guardrail else "VALIDATION_ERROR",
+            message=f"Request validation failed: {first_msg}",
+            detail={"errors": cleaned},
+        )
+
+    @application.exception_handler(MaxStepsExceededError)
+    async def handle_max_steps_error(
+        _request: Request, exc: MaxStepsExceededError
+    ) -> JSONResponse:
+        return _error_response(
+            status_code=422,
+            error_code="GUARDRAIL_VIOLATION",
+            message=str(exc) or "Multi-agent execution exceeded MAX_AGENT_STEPS guardrail.",
+        )
+
+    @application.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(
+        _request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code_map = {
+            400: "BAD_REQUEST",
+            404: "RESOURCE_NOT_FOUND",
+            405: "METHOD_NOT_ALLOWED",
+            409: "CONFLICT",
+            422: "VALIDATION_ERROR",
+            503: "SERVICE_UNAVAILABLE",
+        }
+        error_code = code_map.get(exc.status_code, f"HTTP_{exc.status_code}")
+        detail_obj = exc.detail if isinstance(exc.detail, dict) else None
+        msg = exc.detail if isinstance(exc.detail, str) and exc.detail.strip() else error_code
+        return _error_response(
+            status_code=exc.status_code,
+            error_code=error_code,
+            message=msg,
+            detail=detail_obj,
+        )
+
+    @application.exception_handler(Exception)
+    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        exc_name = type(exc).__name__
+        if exc_name == "McpServerDisabledError":
+            server_name = getattr(exc, "server_name", None)
+            detail = (
+                {"server_name": str(server_name), "enabled": False}
+                if server_name is not None
+                else None
+            )
+            return _error_response(
+                status_code=503,
+                error_code="MCP_SERVER_DISABLED",
+                message=str(exc) or "Dependent MCP server is currently disabled.",
+                detail=detail,
+            )
+        if exc_name == "LlmUnavailableError":
+            return _error_response(
+                status_code=503,
+                error_code="LLM_UNAVAILABLE",
+                message=str(exc) or "LLM provider is unavailable and offline fallback is disabled.",
+            )
+        return _error_response(
+            status_code=500,
+            error_code="INTERNAL_SERVER_ERROR",
+            message="An unexpected internal server error occurred.",
+        )
+
+    application.include_router(router)
+
+    if mount_frontend:
+        dist_dir = _resolve_frontend_dist_dir()
+        if dist_dir is not None:
+            application.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="web-ui")
+
+    return application
+
+
+_default_app: FastAPI | None = None
+
+
+def get_default_app() -> FastAPI:
+    """Lazily build the default ASGI app for ``uvicorn ind_ops_mas.api.app:app``."""
+    global _default_app
+    if _default_app is None:
+        _default_app = create_app()
+    return _default_app
+
+
+def __getattr__(name: str) -> Any:
+    if name == "app":
+        return get_default_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["create_app", "get_default_app"]

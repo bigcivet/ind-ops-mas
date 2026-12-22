@@ -1,0 +1,855 @@
+"""Frozen REST API router implementing all 11 endpoints in ``contracts/api.py``."""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Annotated, Any
+from uuid import uuid4
+
+from fastapi import APIRouter, Path, Query, Request
+from pydantic import TypeAdapter
+from sqlalchemy import desc, func, select, text, update
+from sqlalchemy.orm import Session
+
+from ind_ops_mas import __version__
+from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
+from ind_ops_mas.contracts.agents import (
+    AgentStepTrace,
+    CollaborationRequest,
+    CollaborationResponse,
+    RunMode,
+)
+from ind_ops_mas.contracts.api import (
+    AgentRunDetailResponse,
+    AgentRunListResponse,
+    AgentRunSummary,
+    AlertItem,
+    AlertListResponse,
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    ApprovalItem,
+    ApprovalListResponse,
+    DeviceItem,
+    DeviceListResponse,
+    DeviceTelemetryResponse,
+    HealthResponse,
+    McpServerListResponse,
+    McpServerToggleRequest,
+    McpServerToggleResponse,
+)
+from ind_ops_mas.contracts.common import (
+    DEVICE_ID_PATTERN,
+    LINE_ID_PATTERN,
+    AlertSeverity,
+    AlertStatus,
+    ApprovalActionType,
+    ApprovalStatus,
+    DeviceStatus,
+    WorkorderPriority,
+    WorkorderStatus,
+    utc_now,
+)
+from ind_ops_mas.contracts.mcp_tools import (
+    McpServerName,
+    PendingApprovalResult,
+    SopDocChunk,
+    TelemetryPoint,
+)
+from ind_ops_mas.db.models import (
+    AgentRun,
+    Alert,
+    ApprovalRequest,
+    AuditLog,
+    Device,
+    TelemetryRecord,
+    Workorder,
+)
+
+router = APIRouter()
+
+_ROUTE_ADAPTER: TypeAdapter[list[AgentStepTrace]] = TypeAdapter(list[AgentStepTrace])
+_CITATIONS_ADAPTER: TypeAdapter[list[SopDocChunk]] = TypeAdapter(list[SopDocChunk])
+_APPROVALS_ADAPTER: TypeAdapter[list[PendingApprovalResult]] = TypeAdapter(
+    list[PendingApprovalResult]
+)
+_TERMINAL_WORKORDER_STATUSES: frozenset[WorkorderStatus] = frozenset(
+    {WorkorderStatus.RESOLVED, WorkorderStatus.REJECTED}
+)
+
+
+def _get_runtime(request: Request) -> ApiRuntime:
+    runtime: ApiRuntime = request.app.state.runtime
+    return runtime
+
+
+def _require_mcp_enabled(runtime: ApiRuntime, server_name: McpServerName) -> None:
+    if not runtime.mcp_manager.is_enabled(server_name):
+        raise ApiServiceError(
+            503,
+            "MCP_SERVER_DISABLED",
+            f"MCP server '{server_name.value}' is currently disabled via hot-plug toggle.",
+            detail={"server_name": server_name.value, "enabled": False},
+        )
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+        return {"raw": parsed}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def _parse_strict_payload_json(raw: str, approval_id: str) -> dict[str, Any]:
+    """Strictly parse approval payload_json as a JSON object; reject corrupted payloads."""
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ApiServiceError(
+            400,
+            "VALIDATION_ERROR",
+            f"Approval '{approval_id}' contains malformed JSON payload.",
+            detail={"approval_id": approval_id},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ApiServiceError(
+            400,
+            "VALIDATION_ERROR",
+            f"Approval '{approval_id}' payload must be a JSON object.",
+            detail={"approval_id": approval_id},
+        )
+    return parsed
+
+
+def _begin_sqlite_immediate_if_needed(session: Session) -> None:
+    """Serialize SQLite write transactions early to prevent TOCTOU races and busy deadlocks."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    conn = session.connection()
+    dbapi_conn = getattr(conn.connection, "dbapi_connection", conn.connection)
+    if not getattr(dbapi_conn, "in_transaction", False):
+        session.execute(text("BEGIN IMMEDIATE"))
+
+
+# ---------------------------------------------------------------------------
+# 1. Monitoring & Alerts (4 endpoints)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/health", response_model=HealthResponse, tags=["monitoring"])
+def get_health(request: Request) -> HealthResponse:
+    runtime = _get_runtime(request)
+    db_ok = runtime.check_db_ok()
+    mcp_enabled_map = runtime.mcp_manager.get_enabled_map()
+    healthy = db_ok and runtime.settings.can_execute_llm_or_fallback
+    return HealthResponse(
+        status="ok" if healthy else "degraded",
+        version=__version__,
+        offline_fallback=runtime.settings.is_offline_mode,
+        db_ok=db_ok,
+        mqtt_connected=runtime.mqtt_connected,
+        mcp_servers_enabled=mcp_enabled_map,
+        timestamp=utc_now(),
+    )
+
+
+@router.get("/api/devices", response_model=DeviceListResponse, tags=["monitoring"])
+def list_devices(
+    request: Request,
+    line_id: Annotated[str | None, Query(pattern=LINE_ID_PATTERN)] = None,
+    status: DeviceStatus | None = None,
+) -> DeviceListResponse:
+    runtime = _get_runtime(request)
+    _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
+
+    with runtime.session_factory() as session:
+        stmt = select(Device).order_by(Device.device_id)
+        if line_id is not None:
+            stmt = stmt.where(Device.line_id == line_id)
+        if status is not None:
+            stmt = stmt.where(Device.status == status.value)
+        devices = list(session.scalars(stmt).all())
+
+        latest_scores: dict[str, float] = {}
+        if devices:
+            device_ids = [dev.device_id for dev in devices]
+            ranked = (
+                select(
+                    TelemetryRecord.device_id.label("device_id"),
+                    TelemetryRecord.health_score.label("health_score"),
+                    func.row_number()
+                    .over(
+                        partition_by=TelemetryRecord.device_id,
+                        order_by=(desc(TelemetryRecord.ts), desc(TelemetryRecord.id)),
+                    )
+                    .label("rn"),
+                )
+                .where(TelemetryRecord.device_id.in_(device_ids))
+                .subquery()
+            )
+            score_rows = session.execute(
+                select(ranked.c.device_id, ranked.c.health_score).where(ranked.c.rn == 1)
+            ).all()
+            latest_scores = {row.device_id: float(row.health_score) for row in score_rows}
+
+        items = [
+            DeviceItem(
+                device_id=dev.device_id,
+                name=dev.name,
+                line_id=dev.line_id,
+                device_type=dev.device_type,
+                status=DeviceStatus(dev.status),
+                temp_threshold=dev.temp_threshold,
+                vibration_threshold=dev.vibration_threshold,
+                current_threshold=dev.current_threshold,
+                latest_health_score=latest_scores.get(dev.device_id),
+                updated_at=dev.updated_at,
+            )
+            for dev in devices
+        ]
+
+    return DeviceListResponse(devices=items, total=len(items))
+
+
+@router.get(
+    "/api/devices/{device_id}/telemetry",
+    response_model=DeviceTelemetryResponse,
+    tags=["monitoring"],
+)
+def get_device_telemetry(
+    request: Request,
+    device_id: Annotated[str, Path(pattern=DEVICE_ID_PATTERN)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    only_anomalies: bool = False,
+) -> DeviceTelemetryResponse:
+    runtime = _get_runtime(request)
+    _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
+
+    with runtime.session_factory() as session:
+        device = session.scalar(select(Device).where(Device.device_id == device_id))
+        if device is None:
+            raise ApiServiceError(
+                404,
+                "RESOURCE_NOT_FOUND",
+                f"Device '{device_id}' not found.",
+                detail={"device_id": device_id},
+            )
+
+        stmt = select(TelemetryRecord).where(TelemetryRecord.device_id == device_id)
+        if only_anomalies:
+            stmt = stmt.where(TelemetryRecord.is_anomaly.is_(True))
+        stmt = stmt.order_by(desc(TelemetryRecord.ts), desc(TelemetryRecord.id)).limit(limit)
+        rows = list(session.scalars(stmt).all())
+        rows.reverse()
+
+        points = [
+            TelemetryPoint(
+                id=row.id,
+                device_id=row.device_id,
+                ts=row.ts,
+                temperature=row.temperature,
+                vibration=row.vibration,
+                current=row.current,
+                rpm=row.rpm,
+                health_score=row.health_score,
+                is_anomaly=row.is_anomaly,
+            )
+            for row in rows
+        ]
+
+    return DeviceTelemetryResponse(device_id=device_id, records=points, count=len(points))
+
+
+@router.get("/api/alerts", response_model=AlertListResponse, tags=["monitoring"])
+def list_alerts(
+    request: Request,
+    device_id: Annotated[str | None, Query(pattern=DEVICE_ID_PATTERN)] = None,
+    line_id: Annotated[str | None, Query(pattern=LINE_ID_PATTERN)] = None,
+    severity: AlertSeverity | None = None,
+    status: AlertStatus | None = None,
+) -> AlertListResponse:
+    runtime = _get_runtime(request)
+    _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
+
+    with runtime.session_factory() as session:
+        stmt = select(Alert).order_by(desc(Alert.created_at), desc(Alert.alert_id))
+        if device_id is not None:
+            stmt = stmt.where(Alert.device_id == device_id)
+        if line_id is not None:
+            stmt = stmt.where(Alert.line_id == line_id)
+        if severity is not None:
+            stmt = stmt.where(Alert.severity == severity.value)
+        if status is not None:
+            stmt = stmt.where(Alert.status == status.value)
+        rows = list(session.scalars(stmt).all())
+
+        items = [
+            AlertItem(
+                alert_id=row.alert_id,
+                device_id=row.device_id,
+                line_id=row.line_id,
+                severity=AlertSeverity(row.severity),
+                category=row.category,
+                message=row.message,
+                status=AlertStatus(row.status),
+                created_at=row.created_at,
+                resolved_at=row.resolved_at,
+            )
+            for row in rows
+        ]
+
+    return AlertListResponse(alerts=items, total=len(items))
+
+
+# ---------------------------------------------------------------------------
+# 2. Multi-Agent Collaboration (3 endpoints)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/agents/collaborate", response_model=CollaborationResponse, tags=["agents"])
+async def collaborate_agents(
+    request: Request,
+    payload: CollaborationRequest,
+) -> CollaborationResponse:
+    runtime = _get_runtime(request)
+
+    if not payload.query.strip():
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Query must not be blank or whitespace-only.",
+            detail={"field": "query"},
+        )
+
+    if (
+        payload.mode != RunMode.OFFLINE_RULE
+        and not runtime.settings.has_llm_api_key
+        and (not runtime.settings.offline_fallback or not payload.allow_offline_fallback)
+    ):
+        raise ApiServiceError(
+            503,
+            "LLM_UNAVAILABLE",
+            "LLM API key is not configured and offline fallback is disabled.",
+            detail={
+                "settings_offline_fallback": runtime.settings.offline_fallback,
+                "allow_offline_fallback": payload.allow_offline_fallback,
+            },
+        )
+
+    return await runtime.run_collaboration(payload)
+
+
+@router.get("/api/agents/runs", response_model=AgentRunListResponse, tags=["agents"])
+def list_agent_runs(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> AgentRunListResponse:
+    runtime = _get_runtime(request)
+
+    with runtime.session_factory() as session:
+        rows = list(
+            session.scalars(
+                select(AgentRun)
+                .order_by(desc(AgentRun.created_at), desc(AgentRun.run_id))
+                .limit(limit)
+            ).all()
+        )
+        summaries = [
+            AgentRunSummary(
+                run_id=row.run_id,
+                query=row.query,
+                mode=RunMode(row.mode),
+                step_count=row.step_count,
+                max_steps=row.max_steps,
+                offline_fallback=row.offline_fallback,
+                total_latency_ms=row.total_latency_ms,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
+
+    return AgentRunListResponse(runs=summaries, total=len(summaries))
+
+
+@router.get("/api/agents/runs/{run_id}", response_model=AgentRunDetailResponse, tags=["agents"])
+def get_agent_run(
+    request: Request,
+    run_id: Annotated[str, Path(min_length=3, max_length=64)],
+) -> AgentRunDetailResponse:
+    runtime = _get_runtime(request)
+
+    with runtime.session_factory() as session:
+        row = session.scalar(select(AgentRun).where(AgentRun.run_id == run_id))
+        if row is None:
+            raise ApiServiceError(
+                404,
+                "RESOURCE_NOT_FOUND",
+                f"Agent run '{run_id}' not found.",
+                detail={"run_id": run_id},
+            )
+
+        return AgentRunDetailResponse(
+            run_id=row.run_id,
+            query=row.query,
+            mode=RunMode(row.mode),
+            step_count=row.step_count,
+            max_steps=row.max_steps,
+            offline_fallback=row.offline_fallback,
+            final_answer=row.final_answer,
+            route=_ROUTE_ADAPTER.validate_json(row.route_json),
+            citations=_CITATIONS_ADAPTER.validate_json(row.citations_json),
+            pending_approvals=_APPROVALS_ADAPTER.validate_json(row.pending_approvals_json),
+            total_latency_ms=row.total_latency_ms,
+            created_at=row.created_at,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Human-in-the-Loop Approval Workflow (2 endpoints)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/approvals", response_model=ApprovalListResponse, tags=["approvals"])
+def list_approvals(
+    request: Request,
+    status: ApprovalStatus | None = None,
+) -> ApprovalListResponse:
+    runtime = _get_runtime(request)
+
+    with runtime.session_factory() as session:
+        stmt = select(ApprovalRequest).order_by(
+            desc(ApprovalRequest.created_at), desc(ApprovalRequest.approval_id)
+        )
+        if status is not None:
+            stmt = stmt.where(ApprovalRequest.status == status.value)
+        rows = list(session.scalars(stmt).all())
+
+        items = [
+            ApprovalItem(
+                approval_id=row.approval_id,
+                run_id=row.run_id,
+                action_type=ApprovalActionType(row.action_type),
+                target_id=row.target_id,
+                caller_agent=row.caller_agent,
+                tool_name=row.tool_name,
+                payload=_parse_json_object(row.payload_json),
+                summary=row.summary,
+                status=ApprovalStatus(row.status),
+                reviewer=row.reviewer,
+                review_comment=row.review_comment,
+                created_at=row.created_at,
+                decided_at=row.decided_at,
+            )
+            for row in rows
+        ]
+
+    return ApprovalListResponse(approvals=items, total=len(items))
+
+
+@router.post(
+    "/api/approvals/{approval_id}/decision",
+    response_model=ApprovalDecisionResponse,
+    tags=["approvals"],
+)
+def decide_approval(
+    request: Request,
+    approval_id: Annotated[str, Path(min_length=3, max_length=64)],
+    decision_req: ApprovalDecisionRequest,
+) -> ApprovalDecisionResponse:
+    runtime = _get_runtime(request)
+    t0 = time.perf_counter()
+
+    with runtime.session_factory() as session:
+        try:
+            _begin_sqlite_immediate_if_needed(session)
+            now = utc_now()
+
+            # Atomic conditional UPDATE prevents concurrent TOCTOU double-approval races.
+            claim_result = session.execute(
+                update(ApprovalRequest)
+                .where(
+                    ApprovalRequest.approval_id == approval_id,
+                    ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                )
+                .values(
+                    status=decision_req.decision,
+                    reviewer=decision_req.reviewer,
+                    review_comment=decision_req.comment,
+                    decided_at=now,
+                )
+            )
+
+            if claim_result.rowcount == 0:
+                existing = session.scalar(
+                    select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id)
+                )
+                session.rollback()
+                if existing is None:
+                    raise ApiServiceError(
+                        404,
+                        "RESOURCE_NOT_FOUND",
+                        f"Approval request '{approval_id}' not found.",
+                        detail={"approval_id": approval_id},
+                    )
+                raise ApiServiceError(
+                    409,
+                    "APPROVAL_ALREADY_DECIDED",
+                    (
+                        f"Approval {approval_id} has already been {existing.status} "
+                        "and cannot be decided again."
+                    ),
+                    detail={"approval_id": approval_id, "current_status": existing.status},
+                )
+
+            approval = session.scalar(
+                select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id)
+            )
+            if approval is None:
+                raise ApiServiceError(
+                    404,
+                    "RESOURCE_NOT_FOUND",
+                    f"Approval request '{approval_id}' not found.",
+                    detail={"approval_id": approval_id},
+                )
+
+            action_type = ApprovalActionType(approval.action_type)
+            executed_effect: str
+
+            if action_type == ApprovalActionType.DRAFT_WORKORDER:
+                wo = session.scalar(
+                    select(Workorder).where(Workorder.workorder_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if wo is not None:
+                        current_status = WorkorderStatus(wo.status)
+                        if current_status in _TERMINAL_WORKORDER_STATUSES:
+                            raise ApiServiceError(
+                                409,
+                                "INVALID_STATE_TRANSITION",
+                                (
+                                    f"Workorder '{wo.workorder_id}' is in terminal status "
+                                    f"'{current_status.value}' and cannot transition to approved."
+                                ),
+                                detail={
+                                    "workorder_id": wo.workorder_id,
+                                    "current_status": current_status.value,
+                                    "target_status": WorkorderStatus.APPROVED.value,
+                                },
+                            )
+                        wo.status = WorkorderStatus.APPROVED.value
+                        wo.updated_at = now
+                    else:
+                        payload = _parse_strict_payload_json(approval.payload_json, approval_id)
+                        raw_device_id = payload.get("device_id")
+                        if not isinstance(raw_device_id, str) or not raw_device_id.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty device_id.",
+                                detail={"approval_id": approval_id, "field": "device_id"},
+                            )
+                        device_id = raw_device_id.strip()
+                        dev = session.scalar(select(Device).where(Device.device_id == device_id))
+                        if dev is None:
+                            raise ApiServiceError(
+                                404,
+                                "RESOURCE_NOT_FOUND",
+                                f"Target device '{device_id}' for draft workorder not found.",
+                                detail={"approval_id": approval_id, "device_id": device_id},
+                            )
+
+                        raw_priority = payload.get("priority", WorkorderPriority.MEDIUM.value)
+                        if not isinstance(raw_priority, str):
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                f"Invalid workorder priority '{raw_priority}' in approval payload.",
+                                detail={"approval_id": approval_id, "priority": raw_priority},
+                            )
+                        try:
+                            priority = WorkorderPriority(raw_priority)
+                        except ValueError as exc:
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                f"Invalid workorder priority '{raw_priority}' in approval payload.",
+                                detail={"approval_id": approval_id, "priority": raw_priority},
+                            ) from exc
+
+                        raw_alert_id = payload.get("alert_id")
+                        alert_id: str | None = None
+                        if raw_alert_id is not None:
+                            if not isinstance(raw_alert_id, str) or not raw_alert_id.strip():
+                                raise ApiServiceError(
+                                    400,
+                                    "VALIDATION_ERROR",
+                                    "Draft workorder payload alert_id must be a non-empty string.",
+                                    detail={"approval_id": approval_id, "field": "alert_id"},
+                                )
+                            candidate_alert_id = raw_alert_id.strip()
+                            alert_row = session.scalar(
+                                select(Alert).where(Alert.alert_id == candidate_alert_id)
+                            )
+                            if alert_row is None:
+                                raise ApiServiceError(
+                                    404,
+                                    "RESOURCE_NOT_FOUND",
+                                    f"Referenced alert '{candidate_alert_id}' not found.",
+                                    detail={
+                                        "approval_id": approval_id,
+                                        "alert_id": candidate_alert_id,
+                                    },
+                                )
+                            alert_id = alert_row.alert_id
+
+                        raw_title = payload.get("title")
+                        raw_description = payload.get("description")
+                        if not isinstance(raw_title, str) or not raw_title.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty title.",
+                                detail={"approval_id": approval_id, "field": "title"},
+                            )
+                        if not isinstance(raw_description, str) or not raw_description.strip():
+                            raise ApiServiceError(
+                                400,
+                                "VALIDATION_ERROR",
+                                "Draft workorder payload must specify a non-empty description.",
+                                detail={"approval_id": approval_id, "field": "description"},
+                            )
+
+                        session.add(
+                            Workorder(
+                                workorder_id=approval.target_id,
+                                device_id=dev.device_id,
+                                alert_id=alert_id,
+                                title=raw_title.strip()[:200],
+                                description=raw_description.strip(),
+                                priority=priority.value,
+                                status=WorkorderStatus.APPROVED.value,
+                                created_by_agent=approval.caller_agent,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to approved."
+                    )
+                else:
+                    if wo is not None:
+                        wo.status = WorkorderStatus.REJECTED.value
+                        wo.updated_at = now
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to rejected."
+                    )
+
+            elif action_type == ApprovalActionType.REQUEST_STATUS_CHANGE:
+                wo = session.scalar(
+                    select(Workorder).where(Workorder.workorder_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if wo is None:
+                        raise ApiServiceError(
+                            404,
+                            "RESOURCE_NOT_FOUND",
+                            f"Target workorder '{approval.target_id}' not found.",
+                            detail={
+                                "approval_id": approval_id,
+                                "workorder_id": approval.target_id,
+                            },
+                        )
+                    payload = _parse_strict_payload_json(approval.payload_json, approval_id)
+                    raw_target_status = payload.get("target_status")
+                    if not isinstance(raw_target_status, str):
+                        raise ApiServiceError(
+                            400,
+                            "VALIDATION_ERROR",
+                            f"Invalid target_status '{raw_target_status}' in approval payload.",
+                            detail={
+                                "approval_id": approval_id,
+                                "target_status": raw_target_status,
+                            },
+                        )
+                    try:
+                        target_status = WorkorderStatus(raw_target_status)
+                    except ValueError as exc:
+                        raise ApiServiceError(
+                            400,
+                            "VALIDATION_ERROR",
+                            f"Invalid target_status '{raw_target_status}' in approval payload.",
+                            detail={
+                                "approval_id": approval_id,
+                                "target_status": raw_target_status,
+                            },
+                        ) from exc
+
+                    current_status = WorkorderStatus(wo.status)
+                    if current_status in _TERMINAL_WORKORDER_STATUSES:
+                        raise ApiServiceError(
+                            409,
+                            "INVALID_STATE_TRANSITION",
+                            (
+                                f"Cannot transition workorder '{wo.workorder_id}' from terminal "
+                                f"status '{current_status.value}' to '{target_status.value}'."
+                            ),
+                            detail={
+                                "workorder_id": wo.workorder_id,
+                                "current_status": current_status.value,
+                                "target_status": target_status.value,
+                            },
+                        )
+
+                    wo.status = target_status.value
+                    wo.updated_at = now
+                    executed_effect = (
+                        f"Workorder {approval.target_id} status transitioned to "
+                        f"{target_status.value}."
+                    )
+                else:
+                    executed_effect = (
+                        f"Status change request for workorder {approval.target_id} was rejected."
+                    )
+
+            else:  # ApprovalActionType.REQUEST_SHUTDOWN_ADVICE
+                device = session.scalar(
+                    select(Device).where(Device.device_id == approval.target_id)
+                )
+                if decision_req.decision == "approved":
+                    if device is None:
+                        raise ApiServiceError(
+                            404,
+                            "RESOURCE_NOT_FOUND",
+                            f"Target device '{approval.target_id}' not found.",
+                            detail={
+                                "approval_id": approval_id,
+                                "device_id": approval.target_id,
+                            },
+                        )
+                    device.status = DeviceStatus.MAINTENANCE.value
+                    device.updated_at = now
+                    executed_effect = (
+                        f"Shutdown advice approved for device {approval.target_id}; "
+                        "device status transitioned to maintenance."
+                    )
+                else:
+                    executed_effect = (
+                        f"Shutdown advice for device {approval.target_id} was rejected; "
+                        "device status unchanged."
+                    )
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            session.add(
+                AuditLog(
+                    trace_id=f"trace-appr-{uuid4().hex[:12]}",
+                    server_name="approval-api",
+                    caller_agent=decision_req.reviewer,
+                    tool_name=f"approval_{decision_req.decision}",
+                    arguments_json=json.dumps(
+                        {
+                            "approval_id": approval_id,
+                            "action_type": action_type.value,
+                            "target_id": approval.target_id,
+                            "decision": decision_req.decision,
+                            "comment": decision_req.comment,
+                            "executed_effect": executed_effect,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    ok=True,
+                    error_message=None,
+                    latency_ms=latency_ms,
+                    created_at=now,
+                )
+            )
+            session.commit()
+
+            return ApprovalDecisionResponse(
+                approval_id=approval.approval_id,
+                status=decision_req.decision,
+                action_type=action_type,
+                target_id=approval.target_id,
+                reviewer=decision_req.reviewer,
+                review_comment=decision_req.comment,
+                decided_at=now,
+                executed_effect=executed_effect,
+            )
+        except Exception:
+            session.rollback()
+            raise
+
+
+# ---------------------------------------------------------------------------
+# 4. MCP Server Hot-Plug Status (2 endpoints)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/mcp/servers", response_model=McpServerListResponse, tags=["mcp"])
+def list_mcp_servers(request: Request) -> McpServerListResponse:
+    runtime = _get_runtime(request)
+    servers = runtime.mcp_manager.list_servers()
+    return McpServerListResponse(servers=servers, total=len(servers))
+
+
+@router.post(
+    "/api/mcp/servers/{server_name}/toggle",
+    response_model=McpServerToggleResponse,
+    tags=["mcp"],
+)
+def toggle_mcp_server(
+    request: Request,
+    server_name: str,
+    toggle_req: McpServerToggleRequest,
+) -> McpServerToggleResponse:
+    runtime = _get_runtime(request)
+    t0 = time.perf_counter()
+
+    try:
+        resolved_server = McpServerName(server_name)
+    except ValueError as exc:
+        raise ApiServiceError(
+            404,
+            "RESOURCE_NOT_FOUND",
+            f"MCP server '{server_name}' not found.",
+            detail={
+                "server_name": server_name,
+                "valid_servers": [s.value for s in McpServerName],
+            },
+        ) from exc
+
+    new_state = runtime.mcp_manager.set_enabled(resolved_server, toggle_req.enabled)
+    tools = runtime.mcp_manager.get_tools(resolved_server)
+    now = utc_now()
+
+    with runtime.session_factory() as session:
+        session.add(
+            AuditLog(
+                trace_id=f"trace-mcp-{uuid4().hex[:12]}",
+                server_name=resolved_server.value,
+                caller_agent="operator",
+                tool_name="toggle_mcp_server",
+                arguments_json=json.dumps(
+                    {"server_name": resolved_server.value, "enabled": new_state},
+                    ensure_ascii=False,
+                ),
+                ok=True,
+                error_message=None,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                created_at=now,
+            )
+        )
+        session.commit()
+
+    return McpServerToggleResponse(
+        server_name=resolved_server,
+        enabled=new_state,
+        tools=tools,
+        updated_at=now,
+    )
+
+
+__all__ = ["router"]
