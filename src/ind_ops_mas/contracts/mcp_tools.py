@@ -49,7 +49,8 @@ _FORBIDDEN_SQLITE_META: Final[re.Pattern[str]] = re.compile(
     flags=re.IGNORECASE,
 )
 _FORBIDDEN_IDENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:PRAGMA_[A-Z0-9_]+|SQLITE_(?:MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA))$",
+    r"^(?:PRAGMA_[A-Z0-9_]+|SQLITE_(?:MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)"
+    r"|LOAD_EXTENSION|ZEROBLOB|RANDOMBLOB)$",
     flags=re.IGNORECASE,
 )
 _SELECT_OR_WITH_START: Final[re.Pattern[str]] = re.compile(
@@ -201,6 +202,8 @@ def validate_readonly_sql(sql: str, *, max_limit: int = MAX_READONLY_SQL_LIMIT) 
         )
     if not isinstance(sql, str) or not sql.strip():
         raise SqlGuardrailError("SQL query must be a non-empty string.")
+    if "\x00" in sql:
+        raise SqlGuardrailError("NUL bytes are forbidden in SQL")
 
     original = sql.strip()
     masked, depths = _scan_and_mask_sql(original)
