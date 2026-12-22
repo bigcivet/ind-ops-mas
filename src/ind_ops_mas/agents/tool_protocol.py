@@ -28,6 +28,7 @@ from ind_ops_mas.contracts.common import (
     DeviceStatus,
     WorkorderPriority,
     WorkorderStatus,
+    utc_now,
 )
 from ind_ops_mas.contracts.mcp_tools import (
     AlertSummary,
@@ -325,6 +326,14 @@ def _dump_arguments(payload: BaseModel) -> dict[str, Any]:
     return payload.model_dump(mode="json")
 
 
+def _truncate_summary(text: str, *, max_len: int = 1000) -> str:
+    """Safely truncate an approval summary to satisfy ``PendingApprovalResult`` <= 1000 chars."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return f"{cleaned[: max_len - 3].rstrip()}..."
+
+
 class DbBackedToolAdapter:
     """Standalone SQLite-backed implementation of ``ToolGatewayProtocol``.
 
@@ -365,6 +374,11 @@ class DbBackedToolAdapter:
         )
         self._active_trace_id: str | None = None
         self._active_caller_agent: str | None = None
+        self._auto_commit: bool = True
+
+    def set_auto_commit(self, enabled: bool) -> None:
+        """Control whether tool calls commit immediately or defer to the orchestrator."""
+        self._auto_commit = bool(enabled)
 
     def set_call_context(
         self,
@@ -402,13 +416,16 @@ class DbBackedToolAdapter:
             server_name=server.value,
             caller_agent=resolved_caller,
             tool_name=tool_name,
-            arguments_json=json.dumps(arguments, ensure_ascii=False),
+            arguments_json=json.dumps(arguments, ensure_ascii=False, allow_nan=False),
             ok=ok,
             error_message=error_message,
             latency_ms=max(0.0, latency_ms),
         )
         self.session.add(log)
-        self.session.commit()
+        if self._auto_commit:
+            self.session.commit()
+        else:
+            self.session.flush()
 
     def _guard_server_enabled(
         self,
@@ -1055,9 +1072,19 @@ class DbBackedToolAdapter:
 
         workorder_id = f"wo-{uuid4().hex[:10]}"
         approval_id = f"appr-{uuid4().hex[:10]}"
-        summary = (
+        created_at = utc_now()
+        summary = _truncate_summary(
             f"起草设备 {payload.device_id} 维修工单 {workorder_id}"
             f"（优先级 {payload.priority.value}）：{payload.title}"
+        )
+
+        # Validate frozen PendingApprovalResult BEFORE persisting ORM rows or audit log
+        result = PendingApprovalResult(
+            approval_id=approval_id,
+            action_type=ApprovalActionType.DRAFT_WORKORDER,
+            target_id=workorder_id,
+            summary=summary,
+            created_at=created_at,
         )
 
         workorder = Workorder(
@@ -1069,6 +1096,8 @@ class DbBackedToolAdapter:
             priority=payload.priority.value,
             status=WorkorderStatus.PENDING_APPROVAL.value,
             created_by_agent=payload.caller_agent,
+            created_at=created_at,
+            updated_at=created_at,
         )
         approval_payload = {
             **args,
@@ -1082,9 +1111,10 @@ class DbBackedToolAdapter:
             target_id=workorder_id,
             caller_agent=payload.caller_agent,
             tool_name="draft_workorder",
-            payload_json=json.dumps(approval_payload, ensure_ascii=False),
-            summary=summary,
+            payload_json=json.dumps(approval_payload, ensure_ascii=False, allow_nan=False),
+            summary=result.summary,
             status=ApprovalStatus.PENDING.value,
+            created_at=created_at,
         )
         self.session.add_all([workorder, approval])
         self.session.flush()
@@ -1098,13 +1128,6 @@ class DbBackedToolAdapter:
             error_message=None,
             latency_ms=latency_ms,
             caller_agent=payload.caller_agent,
-        )
-        result = PendingApprovalResult(
-            approval_id=approval_id,
-            action_type=ApprovalActionType.DRAFT_WORKORDER,
-            target_id=workorder_id,
-            summary=summary,
-            created_at=approval.created_at,
         )
         return McpToolEnvelope(
             ok=True,
@@ -1152,10 +1175,21 @@ class DbBackedToolAdapter:
             )
 
         approval_id = f"appr-{uuid4().hex[:10]}"
-        summary = (
+        created_at = utc_now()
+        summary = _truncate_summary(
             f"申请将工单 {workorder.workorder_id} 状态由 {workorder.status} 变更为 "
             f"{payload.target_status.value}：{payload.reason}"
         )
+
+        # Validate frozen PendingApprovalResult BEFORE persisting ORM row or audit log
+        result = PendingApprovalResult(
+            approval_id=approval_id,
+            action_type=ApprovalActionType.REQUEST_STATUS_CHANGE,
+            target_id=workorder.workorder_id,
+            summary=summary,
+            created_at=created_at,
+        )
+
         approval = ApprovalRequest(
             approval_id=approval_id,
             run_id=None,
@@ -1163,9 +1197,10 @@ class DbBackedToolAdapter:
             target_id=workorder.workorder_id,
             caller_agent=payload.caller_agent,
             tool_name="request_status_change",
-            payload_json=json.dumps(args, ensure_ascii=False),
-            summary=summary,
+            payload_json=json.dumps(args, ensure_ascii=False, allow_nan=False),
+            summary=result.summary,
             status=ApprovalStatus.PENDING.value,
+            created_at=created_at,
         )
         self.session.add(approval)
         self.session.flush()
@@ -1179,13 +1214,6 @@ class DbBackedToolAdapter:
             error_message=None,
             latency_ms=latency_ms,
             caller_agent=payload.caller_agent,
-        )
-        result = PendingApprovalResult(
-            approval_id=approval_id,
-            action_type=ApprovalActionType.REQUEST_STATUS_CHANGE,
-            target_id=workorder.workorder_id,
-            summary=summary,
-            created_at=approval.created_at,
         )
         return McpToolEnvelope(
             ok=True,
@@ -1233,15 +1261,26 @@ class DbBackedToolAdapter:
             )
 
         approval_id = f"appr-{uuid4().hex[:10]}"
+        created_at = utc_now()
         downtime_note = (
             f"（预计停机 {payload.estimated_downtime_minutes} 分钟）"
             if payload.estimated_downtime_minutes is not None
             else ""
         )
-        summary = (
+        summary = _truncate_summary(
             f"建议对设备 {device.device_id} 执行受控停机保护{downtime_note}"
             f"（严重度 {payload.severity.value}）：{payload.reason}"
         )
+
+        # Validate frozen PendingApprovalResult BEFORE persisting ORM row or audit log
+        result = PendingApprovalResult(
+            approval_id=approval_id,
+            action_type=ApprovalActionType.REQUEST_SHUTDOWN_ADVICE,
+            target_id=device.device_id,
+            summary=summary,
+            created_at=created_at,
+        )
+
         approval = ApprovalRequest(
             approval_id=approval_id,
             run_id=None,
@@ -1249,9 +1288,10 @@ class DbBackedToolAdapter:
             target_id=device.device_id,
             caller_agent=payload.caller_agent,
             tool_name="request_shutdown_advice",
-            payload_json=json.dumps(args, ensure_ascii=False),
-            summary=summary,
+            payload_json=json.dumps(args, ensure_ascii=False, allow_nan=False),
+            summary=result.summary,
             status=ApprovalStatus.PENDING.value,
+            created_at=created_at,
         )
         self.session.add(approval)
         self.session.flush()
@@ -1265,13 +1305,6 @@ class DbBackedToolAdapter:
             error_message=None,
             latency_ms=latency_ms,
             caller_agent=payload.caller_agent,
-        )
-        result = PendingApprovalResult(
-            approval_id=approval_id,
-            action_type=ApprovalActionType.REQUEST_SHUTDOWN_ADVICE,
-            target_id=device.device_id,
-            summary=summary,
-            created_at=approval.created_at,
         )
         return McpToolEnvelope(
             ok=True,
@@ -1298,14 +1331,19 @@ def invoke_gateway_tool(
     """
     start = time.perf_counter()
     arguments = _dump_arguments(payload)
-    if isinstance(gateway, DbBackedToolAdapter):
-        gateway.set_call_context(trace_id=trace_id, caller_agent=caller_agent.value)
+    context_setter = getattr(gateway, "set_call_context", None)
+    if callable(context_setter):
+        context_setter(trace_id=trace_id, caller_agent=caller_agent.value)
 
     try:
         method: Callable[[Any], McpToolEnvelope[Any]] | None = getattr(gateway, tool_name, None)
         if method is None:
             raise AttributeError(f"Tool gateway does not implement '{tool_name}'.")
         envelope = method(payload)
+        if not isinstance(envelope, McpToolEnvelope):
+            raise TypeError(
+                f"Tool '{tool_name}' returned {type(envelope).__name__}, expected McpToolEnvelope."
+            )
     except Exception as exc:  # noqa: BLE001 - intentional graceful degradation boundary
         latency_ms = _elapsed_ms(start)
         err_msg = f"{type(exc).__name__}: {exc}"
@@ -1317,8 +1355,8 @@ def invoke_gateway_tool(
             latency_ms=latency_ms,
         )
     finally:
-        if isinstance(gateway, DbBackedToolAdapter):
-            gateway.set_call_context(trace_id=None, caller_agent=None)
+        if callable(context_setter):
+            context_setter(trace_id=None, caller_agent=None)
 
     record = ToolInvocationRecord(
         trace_id=trace_id,

@@ -166,6 +166,7 @@ class OperationsAgent:
                 target_wo_id = report.existing_workorders[0].workorder_id
             if target_wo_id is not None:
                 target_status = plan.requested_workorder_status or WorkorderStatus.IN_PROGRESS
+                query_snippet = request.query.strip()[:120] or "默认工单状态变更请求"
                 sc_env, sc_rec = invoke_gateway_tool(
                     self.tool_gateway,
                     server=McpServerName.WORKORDER,
@@ -173,7 +174,7 @@ class OperationsAgent:
                     payload=RequestStatusChangeInput(
                         workorder_id=target_wo_id,
                         target_status=target_status,
-                        reason=f"依据运维指令「{request.query[:120]}」申请变更工单状态，待人工审批。",
+                        reason=f"依据运维指令「{query_snippet}」申请变更工单状态，待人工审批。",
                         caller_agent=caller.value,
                     ),
                     trace_id=state.run_id,
@@ -338,7 +339,8 @@ class OperationsAgent:
         else:
             title = f"{device_id} 工业设备异常处理维修工单"
 
-        desc_parts = [f"运维诉求：{request.query}"]
+        query_text = request.query.strip() or "工业设备异常排查与维修"
+        desc_parts = [f"运维诉求：{query_text}"]
         if diagnostics_report is not None:
             if diagnostics_report.root_cause_summary:
                 desc_parts.append(f"诊断结论：{diagnostics_report.root_cause_summary}")
@@ -375,14 +377,15 @@ class OperationsAgent:
                 if diagnostics_report.anomaly_result.severity == AlertSeverity.CRITICAL
                 else AlertSeverity.WARNING
             )
-        reason_parts = [f"触发停机评估：{request.query[:160]}"]
+        query_snippet = request.query.strip()[:160] or "设备高危异常停机评估"
+        reason_parts = [f"触发停机评估：{query_snippet}"]
         if diagnostics_report and diagnostics_report.root_cause_summary:
             reason_parts.append(diagnostics_report.root_cause_summary)
         if diagnostics_report and diagnostics_report.citations:
             reason_parts.append(
                 f"依据 {format_sop_citation(diagnostics_report.citations[0])} 建议先人工确认后受控停机。"
             )
-        reason = "；".join(reason_parts)[:980]
+        reason = "；".join(reason_parts)[:900]
         return RequestShutdownAdviceInput(
             device_id=device_id,
             reason=reason,

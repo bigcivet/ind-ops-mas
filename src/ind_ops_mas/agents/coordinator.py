@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Final
@@ -37,16 +38,43 @@ class IntentCategory(str, Enum):
 
 
 _DEVICE_ID_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b((?:cnc|pump|motor|comp|robot|conveyor|dev|machine|sensor)[-_][a-z0-9_-]{1,32})\b",
+    r"(?<![a-z0-9_-])([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)(?![a-z0-9_-])",
     flags=re.IGNORECASE,
 )
 _LINE_ID_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(line[-_][a-z0-9_-]{1,24})\b",
+    r"(?<![a-z0-9_-])(line[-_][a-z0-9_-]{1,24})(?![a-z0-9_-])",
     flags=re.IGNORECASE,
 )
 _WORKORDER_ID_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(wo-[a-z0-9_-]{2,40})\b",
+    r"(?<![a-z0-9_-])(wo-[a-z0-9_-]{2,40})(?![a-z0-9_-])",
     flags=re.IGNORECASE,
+)
+_NON_DEVICE_ID_PREFIXES: Final[tuple[str, ...]] = (
+    "line-",
+    "line_",
+    "wo-",
+    "appr-",
+    "alert-",
+    "run-",
+    "trace-",
+)
+_NON_DEVICE_IDENTIFIERS: Final[frozenset[str]] = frozenset(
+    {
+        "telemetry-mcp",
+        "knowledge-mcp",
+        "workorder-mcp",
+        "in_progress",
+        "pending_approval",
+        "multi_agent",
+        "single_agent",
+        "offline_rule",
+        "draft_workorder",
+        "request_status_change",
+        "request_shutdown_advice",
+        "status_alert_query",
+        "fault_diagnosis",
+        "workorder_operation",
+    }
 )
 _DEVICE_ID_VALID_RE: Final[re.Pattern[str]] = re.compile(DEVICE_ID_PATTERN)
 _LINE_ID_VALID_RE: Final[re.Pattern[str]] = re.compile(LINE_ID_PATTERN)
@@ -98,6 +126,11 @@ _STATUS_CHANGE_KEYWORDS: Final[tuple[str, ...]] = (
     "工单状态",
     "设为处理中",
     "标记为已解决",
+    "标记为已完成",
+    "设为已解决",
+    "关闭工单",
+    "结单",
+    "完工",
     "request_status_change",
 )
 _SHUTDOWN_KEYWORDS: Final[tuple[str, ...]] = (
@@ -158,7 +191,10 @@ class CoordinatorPlan:
 def _extract_target_status(query_lower: str) -> WorkorderStatus | None:
     if any(k in query_lower for k in ("in_progress", "处理中", "开始维修", "执行中", "推进")):
         return WorkorderStatus.IN_PROGRESS
-    if any(k in query_lower for k in ("resolved", "已解决", "已完成", "关闭工单", "完工")):
+    if any(
+        k in query_lower
+        for k in ("resolved", "已解决", "已完成", "关闭工单", "完工", "结单")
+    ):
         return WorkorderStatus.RESOLVED
     if any(k in query_lower for k in ("approved", "已批准", "批准")):
         return WorkorderStatus.APPROVED
@@ -167,16 +203,43 @@ def _extract_target_status(query_lower: str) -> WorkorderStatus | None:
     return None
 
 
+def match_known_device_id(query: str, known_device_ids: Sequence[str]) -> str | None:
+    """Match a known registered device ID against ``query`` (case-insensitive, longest first)."""
+    if not query.strip() or not known_device_ids:
+        return None
+    q_lower = query.lower()
+    for dev_id in sorted(known_device_ids, key=len, reverse=True):
+        candidate = dev_id.strip().lower()
+        if not candidate:
+            continue
+        pattern = re.compile(
+            rf"(?<![a-z0-9_-]){re.escape(candidate)}(?![a-z0-9_-])",
+            flags=re.IGNORECASE,
+        )
+        if pattern.search(q_lower):
+            return dev_id
+    return None
+
+
 def _extract_identifiers(
     request: CollaborationRequest,
+    known_device_ids: Sequence[str] = (),
 ) -> tuple[str | None, str | None, str | None]:
     device_id = request.device_id
+    if device_id is None and known_device_ids:
+        device_id = match_known_device_id(request.query, known_device_ids)
     if device_id is None:
-        dev_match = _DEVICE_ID_EXTRACT_RE.search(request.query)
-        if dev_match:
-            candidate = dev_match.group(1).lower()
+        for match in _DEVICE_ID_EXTRACT_RE.finditer(request.query):
+            candidate = match.group(1).lower()
+            if candidate in _NON_DEVICE_IDENTIFIERS:
+                continue
+            if candidate.startswith(_NON_DEVICE_ID_PREFIXES):
+                continue
+            if not any(ch.isdigit() for ch in candidate):
+                continue
             if _DEVICE_ID_VALID_RE.fullmatch(candidate):
                 device_id = candidate
+                break
 
     line_id = request.line_id
     if line_id is None:
@@ -191,9 +254,31 @@ def _extract_identifiers(
     return device_id, line_id, workorder_id
 
 
-def _classify_rule_based(request: CollaborationRequest) -> CoordinatorPlan:
-    q_lower = request.query.lower()
-    device_id, line_id, workorder_id = _extract_identifiers(request)
+def _classify_rule_based(
+    request: CollaborationRequest,
+    known_device_ids: Sequence[str] = (),
+) -> CoordinatorPlan:
+    q_stripped = request.query.strip()
+    q_lower = q_stripped.lower()
+    device_id, line_id, workorder_id = _extract_identifiers(
+        request,
+        known_device_ids=known_device_ids,
+    )
+
+    if not q_stripped:
+        return CoordinatorPlan(
+            intent=IntentCategory.STATUS_ALERT_QUERY,
+            target_device_id=device_id,
+            target_line_id=line_id,
+            target_workorder_id=workorder_id,
+            requested_workorder_status=None,
+            explicit_workorder_request=False,
+            explicit_status_change_request=False,
+            explicit_shutdown_request=False,
+            is_read_only_workorder_query=False,
+            next_agent=AgentRole.DIAGNOSTICS,
+            rationale="输入为空白查询，安全降级为只读设备状态与活跃告警概览巡检。",
+        )
 
     has_diagnosis = any(kw in q_lower for kw in _DIAGNOSIS_KEYWORDS)
     explicit_workorder = any(kw in q_lower for kw in _WORKORDER_WRITE_KEYWORDS)
@@ -297,10 +382,11 @@ class CoordinatorAgent:
         request: CollaborationRequest,
         state: CollaborationState,
         force_offline: bool,
+        known_device_ids: Sequence[str] = (),
     ) -> tuple[CoordinatorPlan, AgentStepTrace, bool]:
         """Parse intent & targets and produce the opening ``coordinator`` step trace."""
         start = time.perf_counter()
-        baseline_plan = _classify_rule_based(request)
+        baseline_plan = _classify_rule_based(request, known_device_ids=known_device_ids)
 
         def _fallback_json() -> dict[str, Any]:
             return {
@@ -335,32 +421,50 @@ class CoordinatorAgent:
             allow_offline_fallback=request.allow_offline_fallback,
         )
 
-        # Merge valid LLM intent/rationale while preserving deterministic guardrails.
+        # Merge valid LLM intent/rationale while preserving strict deterministic guardrails.
         intent = baseline_plan.intent
         next_agent = baseline_plan.next_agent
         rationale = baseline_plan.rationale
         if not llm_result.used_offline_fallback and llm_result.data:
-            raw_intent = str(llm_result.data.get("intent", "")).strip()
-            # Never downgrade explicit workorder/shutdown requests to pure query
-            if raw_intent in {item.value for item in IntentCategory} and not (
+            raw_intent_val = llm_result.data.get("intent")
+            raw_intent = raw_intent_val.strip() if isinstance(raw_intent_val, str) else ""
+            raw_next_val = llm_result.data.get("next_agent")
+            raw_next = raw_next_val.strip() if isinstance(raw_next_val, str) else ""
+            raw_rationale_val = llm_result.data.get("rationale")
+            raw_rationale = (
+                raw_rationale_val.strip() if isinstance(raw_rationale_val, str) else ""
+            )
+
+            # Lock read-only status/alert queries and read-only workorder queries against
+            # LLM prompt-injection escalation or routing hijack.
+            readonly_status_locked = baseline_plan.intent == IntentCategory.STATUS_ALERT_QUERY
+            readonly_wo_locked = baseline_plan.is_read_only_workorder_query
+            explicit_write_locked = (
                 baseline_plan.explicit_workorder_request
                 or baseline_plan.explicit_status_change_request
                 or baseline_plan.explicit_shutdown_request
+            )
+
+            if (
+                not readonly_status_locked
+                and not readonly_wo_locked
+                and not explicit_write_locked
+                and raw_intent in {IntentCategory.STATUS_ALERT_QUERY.value, IntentCategory.FAULT_DIAGNOSIS.value}
             ):
                 intent = IntentCategory(raw_intent)
-            raw_next = str(llm_result.data.get("next_agent", "")).strip()
-            if raw_next in (AgentRole.DIAGNOSTICS.value, AgentRole.OPERATIONS.value):
-                if (
-                    raw_next == AgentRole.OPERATIONS.value
-                    and (
-                        baseline_plan.is_read_only_workorder_query
-                        or baseline_plan.explicit_status_change_request
-                    )
+
+            if readonly_status_locked:
+                next_agent = AgentRole.DIAGNOSTICS
+            elif readonly_wo_locked:
+                next_agent = AgentRole.OPERATIONS
+            elif raw_next in (AgentRole.DIAGNOSTICS.value, AgentRole.OPERATIONS.value):
+                if raw_next == AgentRole.OPERATIONS.value and (
+                    baseline_plan.explicit_status_change_request
                 ):
                     next_agent = AgentRole.OPERATIONS
                 elif raw_next == AgentRole.DIAGNOSTICS.value:
                     next_agent = AgentRole.DIAGNOSTICS
-            raw_rationale = str(llm_result.data.get("rationale", "")).strip()
+
             if raw_rationale:
                 rationale = raw_rationale[:900]
 
@@ -511,7 +615,8 @@ class CoordinatorAgent:
         if offline_fallback:
             notes.append("本次推理启用了本地确定性离线规则兜底（offline_fallback=True）。")
         if diagnostics_report is None and operations_report is None:
-            notes.append(f"已受理运维请求「{request.query}」，当前未调用外部 MCP 工具。")
+            query_preview = request.query.strip() or "(空查询)"
+            notes.append(f"已受理运维请求「{query_preview}」，当前未调用外部 MCP 工具。")
 
         if notes:
             lines.append("【运行说明】")
@@ -639,4 +744,5 @@ __all__ = [
     "CoordinatorPlan",
     "IntentCategory",
     "format_sop_citation",
+    "match_known_device_id",
 ]

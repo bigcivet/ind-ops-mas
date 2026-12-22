@@ -29,7 +29,7 @@ from ind_ops_mas.contracts.agents import (
 )
 from ind_ops_mas.contracts.api import AgentRunDetailResponse
 from ind_ops_mas.contracts.mcp_tools import PendingApprovalResult, SopDocChunk
-from ind_ops_mas.db.models import AgentRun, ApprovalRequest
+from ind_ops_mas.db.models import AgentRun, ApprovalRequest, Device
 
 _ROUTE_ADAPTER: Final[TypeAdapter[list[AgentStepTrace]]] = TypeAdapter(list[AgentStepTrace])
 _CITATIONS_ADAPTER: Final[TypeAdapter[list[SopDocChunk]]] = TypeAdapter(list[SopDocChunk])
@@ -129,30 +129,45 @@ class MultiAgentOrchestrator:
             offline_fallback=initial_offline,
         )
 
-        if request.mode == RunMode.SINGLE_AGENT:
-            self._run_single_agent(
-                request=request,
-                state=state,
-                use_rag=use_rag,
-                use_tools=use_tools,
-                force_offline=initial_offline,
-            )
-        else:
-            # MULTI_AGENT and OFFLINE_RULE both execute the deterministic 3-role state machine;
-            # OFFLINE_RULE forces local rules with zero external LLM HTTP traffic.
-            self._run_multi_agent_state_machine(
-                request=request,
-                state=state,
-                use_rag=use_rag,
-                use_tools=use_tools,
-                force_offline=initial_offline,
-            )
+        # Defer commits on adapters that support it so mid-run failures roll back cleanly
+        # without leaving orphan ApprovalRequest(run_id=None) rows.
+        auto_commit_setter = getattr(self.tool_gateway, "set_auto_commit", None)
+        managed_transaction = self.session is not None and callable(auto_commit_setter)
+        if managed_transaction:
+            auto_commit_setter(False)
 
-        assert state.step_count <= state.max_steps <= MAX_AGENT_STEPS
-        assert state.final_answer is not None and state.final_answer.strip()
+        try:
+            if request.mode == RunMode.SINGLE_AGENT:
+                self._run_single_agent(
+                    request=request,
+                    state=state,
+                    use_rag=use_rag,
+                    use_tools=use_tools,
+                    force_offline=initial_offline,
+                )
+            else:
+                # MULTI_AGENT and OFFLINE_RULE both execute the deterministic 3-role state machine;
+                # OFFLINE_RULE forces local rules with zero external LLM HTTP traffic.
+                self._run_multi_agent_state_machine(
+                    request=request,
+                    state=state,
+                    use_rag=use_rag,
+                    use_tools=use_tools,
+                    force_offline=initial_offline,
+                )
 
-        total_latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
-        created_at = self._persist_run(state=state, total_latency_ms=total_latency_ms)
+            assert state.step_count <= state.max_steps <= MAX_AGENT_STEPS
+            assert state.final_answer is not None and state.final_answer.strip()
+
+            total_latency_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 3)
+            created_at = self._persist_run(state=state, total_latency_ms=total_latency_ms)
+        except Exception:
+            if managed_transaction and self.session is not None:
+                self.session.rollback()
+            raise
+        finally:
+            if managed_transaction:
+                auto_commit_setter(True)
 
         if created_at is not None:
             return CollaborationResponse(
@@ -183,6 +198,11 @@ class MultiAgentOrchestrator:
             total_latency_ms=total_latency_ms,
         )
 
+    def _known_device_ids(self) -> list[str]:
+        if self.session is None:
+            return []
+        return list(self.session.scalars(select(Device.device_id)).all())
+
     def _run_multi_agent_state_machine(
         self,
         *,
@@ -196,6 +216,7 @@ class MultiAgentOrchestrator:
         diagnostics_report: DiagnosticReport | None = None
         operations_report: OperationsReport | None = None
         has_planned = False
+        known_device_ids = self._known_device_ids()
 
         while not state.finished and state.step_count < state.max_steps:
             if state.current_agent == AgentRole.COORDINATOR:
@@ -204,6 +225,7 @@ class MultiAgentOrchestrator:
                         request=request,
                         state=state,
                         force_offline=force_offline or state.offline_fallback,
+                        known_device_ids=known_device_ids,
                     )
                     if used_offline:
                         state.offline_fallback = True
@@ -292,6 +314,7 @@ class MultiAgentOrchestrator:
             request=request,
             state=state,
             force_offline=force_offline,
+            known_device_ids=self._known_device_ids(),
         )
         if plan_offline:
             state.offline_fallback = True

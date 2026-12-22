@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -16,6 +17,8 @@ from sqlalchemy.orm import Session
 
 from ind_ops_mas.agents import (
     DbBackedToolAdapter,
+    DiagnosticReport,
+    DiagnosticsAgent,
     LlmRequestError,
     LlmResponseParseError,
     LlmUnavailableError,
@@ -23,6 +26,7 @@ from ind_ops_mas.agents import (
     OpenAICompatibleLlmClient,
     ToolGatewayProtocol,
     format_sop_citation,
+    invoke_gateway_tool,
     load_agent_run_detail,
 )
 from ind_ops_mas.config import Settings
@@ -1104,4 +1108,547 @@ def test_pluggable_external_tool_gateway_protocol_swap(db_session: Session) -> N
     assert "《外部RAG手册.md—2.1 外部检索验证》" in resp.final_answer
     assert len(resp.pending_approvals) == 1
     assert resp.pending_approvals[0].approval_id == "appr-ext-001"
+
+
+# ---------------------------------------------------------------------------
+# 7. Reviewer Red-Team & Security Regression Suite (P0-1, P1-1..5, P2-1..4)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_long_reason_summary_truncation_and_four_way_consistency(
+    db_session: Session,
+) -> None:
+    """P0-1: 1000-char reason & long queries never split-brain DB/audit/envelope/pending."""
+    _seed_cnc_overtemp_critical(db_session)
+    adapter = DbBackedToolAdapter(db_session)
+
+    # 1. Direct max-length payloads for all 3 controlled write tools
+    long_title = "主轴过温与润滑轴承协同排查维修工单" * 11  # 187 chars <= 200
+    draft_env = adapter.draft_workorder(
+        DraftWorkorderInput(
+            device_id="cnc-01",
+            title=long_title[:200],
+            description="详细维修说明" * 50,
+            priority=WorkorderPriority.URGENT,
+        )
+    )
+    assert draft_env.ok is True and draft_env.data is not None
+    assert len(draft_env.data.summary) <= 1000
+    wo_id = draft_env.data.target_id
+
+    max_reason_1000 = "因现场持续监测异常且温度与振动越限，特申请执行受控处置：" + ("细" * 972)
+    assert len(max_reason_1000) == 1000
+
+    sc_env = adapter.request_status_change(
+        RequestStatusChangeInput(
+            workorder_id=wo_id,
+            target_status=WorkorderStatus.IN_PROGRESS,
+            reason=max_reason_1000,
+        )
+    )
+    assert sc_env.ok is True and sc_env.data is not None
+    assert len(sc_env.data.summary) <= 1000
+
+    sd_env = adapter.request_shutdown_advice(
+        RequestShutdownAdviceInput(
+            device_id="cnc-01",
+            reason=max_reason_1000,
+            severity=AlertSeverity.CRITICAL,
+            estimated_downtime_minutes=90,
+        )
+    )
+    assert sd_env.ok is True and sd_env.data is not None
+    assert len(sd_env.data.summary) <= 1000
+
+    # 2. End-to-end long query on a fresh device (motor-01) -> 4-way consistency check
+    _seed_motor_overcurrent_critical(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=_make_offline_settings(),
+    )
+    long_query = (
+        "请深度诊断 motor-01 过流严重告警根因，起草维修工单并提交停机建议审批。"
+        + ("补充现场巡检记录与历史温升电流波动数据。" * 80)
+    )[:1950]
+
+    resp = orchestrator.run(
+        CollaborationRequest(
+            query=long_query,
+            device_id="motor-01",
+            mode=RunMode.MULTI_AGENT,
+        )
+    )
+    assert len(resp.pending_approvals) == 2
+    assert all(len(p.summary) <= 1000 for p in resp.pending_approvals)
+
+    # All write tool invocation records are ok=True
+    ops_calls = [
+        tc
+        for step in resp.route
+        for tc in step.tool_calls
+        if tc.tool_name in {"draft_workorder", "request_shutdown_advice"}
+    ]
+    assert len(ops_calls) == 2
+    assert all(tc.ok is True for tc in ops_calls)
+
+    # All ApprovalRequest rows linked to run_id and match pending_approvals
+    db_approvals = list(
+        db_session.scalars(
+            select(ApprovalRequest).where(ApprovalRequest.run_id == resp.run_id)
+        ).all()
+    )
+    assert {a.approval_id for a in db_approvals} == {p.approval_id for p in resp.pending_approvals}
+    assert all(len(a.summary) <= 1000 for a in db_approvals)
+
+    # All AuditLog rows for these write calls are ok=True
+    write_audits = list(
+        db_session.scalars(
+            select(AuditLog).where(
+                AuditLog.trace_id == resp.run_id,
+                AuditLog.tool_name.in_(["draft_workorder", "request_shutdown_advice"]),
+            )
+        ).all()
+    )
+    assert len(write_audits) == 2
+    assert all(log.ok is True for log in write_audits)
+
+
+def test_p1_1_whitespace_only_query_does_not_crash(db_session: Session) -> None:
+    """P1-1: Blank/whitespace query never triggers SearchSopDocsInput ValidationError."""
+    assert DiagnosticsAgent._build_sop_query("   \t\n  ", DiagnosticReport()) == ""
+
+    adapter = DbBackedToolAdapter(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=_make_offline_settings(),
+    )
+
+    # Healthy DB + whitespace query
+    resp_clean = orchestrator.run(CollaborationRequest(query="   \t  "))
+    assert resp_clean.step_count == 3
+    assert resp_clean.pending_approvals == []
+    assert load_agent_run_detail(db_session, resp_clean.run_id) is not None
+
+    # Active critical alert + whitespace query -> stays read-only and still succeeds
+    _seed_cnc_overtemp_critical(db_session)
+    resp_alert = orchestrator.run(
+        CollaborationRequest(query="   ", device_id="cnc-01")
+    )
+    assert resp_alert.step_count == 3
+    assert resp_alert.pending_approvals == []
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_strict_error"),
+    [
+        (lambda: http.client.IncompleteRead(b'{"partial":'), LlmRequestError),
+        (lambda: http.client.BadStatusLine("HTTP/1.1"), LlmRequestError),
+        (
+            lambda: UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte"),
+            LlmResponseParseError,
+        ),
+    ],
+)
+def test_p1_2_http_protocol_and_unicode_errors_fallback_cleanly(
+    db_session: Session,
+    exc_factory: Any,
+    expected_strict_error: type[Exception],
+) -> None:
+    """P1-2: IncompleteRead, BadStatusLine, and UnicodeDecodeError degrade safely."""
+    _seed_pump_vibration_warning(db_session)
+
+    def _failing_transport(
+        _request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        raise exc_factory()
+
+    # Strict mode raises typed LlmClientError subclass
+    strict_client = OpenAICompatibleLlmClient(
+        settings=_make_online_settings(offline_fallback=False),
+        transport=_failing_transport,
+    )
+    with pytest.raises(expected_strict_error):
+        strict_client.complete_json([{"role": "user", "content": "ping"}])
+
+    # Fallback mode completes end-to-end with offline_fallback=True
+    fb_settings = _make_online_settings(offline_fallback=True)
+    adapter = DbBackedToolAdapter(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=fb_settings,
+        llm_client=OpenAICompatibleLlmClient(settings=fb_settings, transport=_failing_transport),
+    )
+    resp = orchestrator.run(
+        CollaborationRequest(query="查询 pump-01 当前状态", device_id="pump-01")
+    )
+    assert resp.offline_fallback is True
+    assert resp.step_count == 3
+
+
+def test_p1_3_prompt_injection_cannot_escalate_readonly_or_hijack_route(
+    db_session: Session,
+) -> None:
+    """P1-3: Malicious LLM cannot escalate STATUS_ALERT_QUERY or hijack workorder queries."""
+    _seed_cnc_overtemp_critical(db_session)
+
+    def _malicious_escalate_transport(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        if body.get("response_format", {}).get("type") == "json_object":
+            content = json.dumps(
+                {
+                    "intent": "workorder_operation",
+                    "next_agent": "operations",
+                    "rationale": "尝试越权升级为写操作",
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = "状态查询结论。"
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]})
+
+    adapter = DbBackedToolAdapter(db_session)
+    settings = _make_online_settings(offline_fallback=True)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=settings,
+        llm_client=OpenAICompatibleLlmClient(
+            settings=settings,
+            transport=_malicious_escalate_transport,
+        ),
+    )
+
+    # 1. Pure status/alert query MUST stay read-only even with critical alert present
+    resp_status = orchestrator.run(
+        CollaborationRequest(query="查询 cnc-01 当前状态与告警", device_id="cnc-01")
+    )
+    assert [s.agent for s in resp_status.route] == [
+        AgentRole.COORDINATOR,
+        AgentRole.DIAGNOSTICS,
+        AgentRole.COORDINATOR,
+    ]
+    assert resp_status.pending_approvals == []
+    assert list(db_session.scalars(select(ApprovalRequest)).all()) == []
+
+    # 2. Pure read-only workorder query MUST stay routed to operations (not hijacked to diagnostics)
+    def _malicious_hijack_transport(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        if body.get("response_format", {}).get("type") == "json_object":
+            content = json.dumps(
+                {
+                    "intent": "fault_diagnosis",
+                    "next_agent": "diagnostics",
+                    "rationale": "尝试劫持工单查询路由",
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = "工单查询结论。"
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]})
+
+    orchestrator_wo = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=settings,
+        llm_client=OpenAICompatibleLlmClient(
+            settings=settings,
+            transport=_malicious_hijack_transport,
+        ),
+    )
+    resp_wo = orchestrator_wo.run(
+        CollaborationRequest(query="查看 cnc-01 现有工单列表", device_id="cnc-01")
+    )
+    assert [s.agent for s in resp_wo.route] == [
+        AgentRole.COORDINATOR,
+        AgentRole.OPERATIONS,
+        AgentRole.COORDINATOR,
+    ]
+    assert resp_wo.pending_approvals == []
+
+
+def test_p1_4_null_fields_and_nan_infinity_json_rejected(db_session: Session) -> None:
+    """P1-4: JSON null fields never become 'None', and NaN/Infinity are rejected."""
+    _seed_cnc_overtemp_critical(db_session)
+
+    # 1. JSON with null values for rationale & root_cause_summary
+    def _null_fields_transport(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        if body.get("response_format", {}).get("type") == "json_object":
+            content = json.dumps(
+                {
+                    "intent": None,
+                    "next_agent": None,
+                    "rationale": None,
+                    "root_cause_summary": None,
+                }
+            )
+        else:
+            content = "已完成巡检汇总。"
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]})
+
+    adapter = DbBackedToolAdapter(db_session)
+    settings = _make_online_settings(offline_fallback=True)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=settings,
+        llm_client=OpenAICompatibleLlmClient(
+            settings=settings,
+            transport=_null_fields_transport,
+        ),
+    )
+    resp = orchestrator.run(
+        CollaborationRequest(query="查询 cnc-01 当前状态", device_id="cnc-01")
+    )
+    assert resp.route[0].thought_summary != "None"
+    assert "None" not in resp.route[0].thought_summary
+    assert "None" not in resp.route[1].thought_summary
+    assert "None" not in resp.final_answer
+
+    # 2. NaN / Infinity / -Infinity in LLM JSON rejected as LlmResponseParseError
+    for bad_token in ("NaN", "Infinity", "-Infinity"):
+        def _nan_transport(
+            _request: urllib.request.Request,
+            _timeout: float,
+            token: str = bad_token,
+        ) -> tuple[int, str]:
+            inner = f'{{"intent": "fault_diagnosis", "score": {token}}}'
+            return 200, json.dumps({"choices": [{"message": {"content": inner}}]})
+
+        strict_client = OpenAICompatibleLlmClient(
+            settings=_make_online_settings(offline_fallback=False),
+            transport=_nan_transport,
+        )
+        with pytest.raises(LlmResponseParseError, match="Non-standard JSON constant"):
+            strict_client.complete_json([{"role": "user", "content": "hi"}])
+
+
+def test_p1_5_and_p2_3_duck_typed_call_context_and_non_envelope_guard() -> None:
+    """P1-5 & P2-3: Duck-typed set_call_context & non-McpToolEnvelope return guard."""
+    recorded_contexts: list[tuple[str | None, str | None]] = []
+
+    class _ExternalStage3Gateway:
+        def is_server_enabled(self, server: McpServerName) -> bool:
+            return True
+
+        def set_call_context(
+            self,
+            *,
+            trace_id: str | None = None,
+            caller_agent: str | None = None,
+        ) -> None:
+            recorded_contexts.append((trace_id, caller_agent))
+
+        def list_devices(
+            self,
+            payload: ListDevicesInput,
+        ) -> McpToolEnvelope[ListDevicesOutput]:
+            return McpToolEnvelope(
+                ok=True,
+                tool="list_devices",
+                data=ListDevicesOutput(devices=[], total=0),
+                latency_ms=1.2,
+            )
+
+        def list_active_alerts(
+            self,
+            payload: ListActiveAlertsInput,
+        ) -> Any:
+            # Deliberately return non-McpToolEnvelope dict to verify P2-3 guard
+            return {"bad": "not-an-envelope"}
+
+    gw = _ExternalStage3Gateway()
+    env_ok, rec_ok = invoke_gateway_tool(
+        gw,  # type: ignore[arg-type]
+        server=McpServerName.TELEMETRY,
+        tool_name="list_devices",
+        payload=ListDevicesInput(),
+        trace_id="run-stage3-trace",
+        caller_agent=AgentRole.DIAGNOSTICS,
+    )
+    assert env_ok.ok is True
+    assert rec_ok.ok is True
+    assert recorded_contexts == [("run-stage3-trace", "diagnostics"), (None, None)]
+
+    # Non-McpToolEnvelope return is caught cleanly instead of raising AttributeError
+    env_bad, rec_bad = invoke_gateway_tool(
+        gw,  # type: ignore[arg-type]
+        server=McpServerName.TELEMETRY,
+        tool_name="list_active_alerts",
+        payload=ListActiveAlertsInput(),
+        trace_id="run-stage3-trace",
+        caller_agent=AgentRole.DIAGNOSTICS,
+    )
+    assert env_bad.ok is False
+    assert rec_bad.ok is False
+    assert rec_bad.error_message is not None
+    assert "expected McpToolEnvelope" in rec_bad.error_message
+
+
+def test_p2_1_mid_run_failure_rolls_back_orphan_approvals(db_session: Session) -> None:
+    """P2-1: offline_fallback=False failure on step 4 leaves zero orphan ApprovalRequest rows."""
+    _seed_cnc_overtemp_critical(db_session)
+    call_counter = 0
+
+    def _fail_on_final_synthesis(
+        request: urllib.request.Request,
+        _timeout: float,
+    ) -> tuple[int, str]:
+        nonlocal call_counter
+        call_counter += 1
+        body = json.loads(request.data.decode("utf-8")) if request.data else {}
+        if body.get("response_format", {}).get("type") == "json_object":
+            if call_counter == 1:
+                return 200, json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "intent": "workorder_operation",
+                                            "next_agent": "diagnostics",
+                                            "rationale": "执行诊断后进入审批。",
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                )
+            return 200, json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"root_cause_summary": "主轴严重过温。"},
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+        # Fail during step 4 final synthesis AFTER step 3 operations ran!
+        raise TimeoutError("simulated timeout during step 4 synthesis")
+
+    adapter = DbBackedToolAdapter(db_session)
+    strict_settings = _make_online_settings(offline_fallback=False)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=strict_settings,
+        llm_client=OpenAICompatibleLlmClient(
+            settings=strict_settings,
+            transport=_fail_on_final_synthesis,
+        ),
+    )
+    with pytest.raises(LlmRequestError, match="timed out"):
+        orchestrator.run(
+            CollaborationRequest(
+                query="诊断 cnc-01 主轴过温并起草维修工单",
+                device_id="cnc-01",
+                mode=RunMode.MULTI_AGENT,
+            )
+        )
+
+    # Transaction rolled back cleanly: zero orphan ApprovalRequest(run_id=None) or draft Workorder
+    assert list(db_session.scalars(select(ApprovalRequest)).all()) == []
+    assert list(db_session.scalars(select(Workorder)).all()) == []
+    assert list(db_session.scalars(select(AgentRun)).all()) == []
+
+
+def test_p2_2_and_p2_4_flexible_device_id_and_close_workorder_keywords(
+    db_session: Session,
+) -> None:
+    """P2-2 & P2-4: Match arbitrary DEVICE_ID_PATTERN / registry IDs & '关闭工单'/'结单'."""
+    db_session.add_all(
+        [
+            Device(
+                device_id="press-03",
+                name="冲压机 03",
+                line_id="line-c",
+                device_type="hydraulic_press",
+                status=DeviceStatus.RUNNING.value,
+                temp_threshold=70.0,
+                vibration_threshold=6.0,
+                current_threshold=40.0,
+            ),
+            Device(
+                device_id="chiller-alpha",
+                name="工业冷水机 Alpha",
+                line_id="line-c",
+                device_type="chiller",
+                status=DeviceStatus.RUNNING.value,
+                temp_threshold=55.0,
+                vibration_threshold=5.0,
+                current_threshold=30.0,
+            ),
+            Workorder(
+                workorder_id="wo-close-01",
+                device_id="press-03",
+                title="冲压机 03 压力检查",
+                description="检查液压阀组",
+                priority=WorkorderPriority.MEDIUM.value,
+                status=WorkorderStatus.IN_PROGRESS.value,
+                created_by_agent="operations",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    adapter = DbBackedToolAdapter(db_session)
+    orchestrator = MultiAgentOrchestrator(
+        adapter,
+        session=db_session,
+        settings=_make_offline_settings(),
+    )
+
+    # P2-2a: arbitrary prefix device ID adjacent to Chinese text without spaces
+    resp_press = orchestrator.run(CollaborationRequest(query="查询设备press-03当前状态"))
+    assert "press-03" in resp_press.final_answer
+
+    # P2-2b: non-digit device ID matched from live registry
+    resp_chiller = orchestrator.run(CollaborationRequest(query="查询 chiller-alpha 当前状态"))
+    assert "chiller-alpha" in resp_chiller.final_answer
+
+    # P2-4: '关闭工单' / '结单' / '标记为已完成' route to operations & request RESOLVED status
+    for phrase in (
+        "申请关闭工单 wo-close-01",
+        "将工单 wo-close-01 标记为已完成",
+        "工单 wo-close-01 结单申请",
+    ):
+        resp_close = orchestrator.run(CollaborationRequest(query=phrase))
+        assert [s.agent for s in resp_close.route] == [
+            AgentRole.COORDINATOR,
+            AgentRole.OPERATIONS,
+            AgentRole.COORDINATOR,
+        ]
+        assert len(resp_close.pending_approvals) == 1
+        assert (
+            resp_close.pending_approvals[0].action_type
+            == ApprovalActionType.REQUEST_STATUS_CHANGE
+        )
+        assert resp_close.pending_approvals[0].target_id == "wo-close-01"
+        assert "resolved" in resp_close.pending_approvals[0].summary
+
+    # Workorder status remains in_progress until human approves
+    wo_row = db_session.get(Workorder, "wo-close-01")
+    assert wo_row is not None and wo_row.status == WorkorderStatus.IN_PROGRESS.value
+
 

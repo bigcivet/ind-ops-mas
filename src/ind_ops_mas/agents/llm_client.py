@@ -6,6 +6,7 @@ API keys) and honors ``Settings.can_execute_llm_or_fallback`` semantics strictly
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -63,6 +64,22 @@ def _default_urllib_transport(
         return int(status), body
 
 
+def _reject_non_standard_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
+    raise LlmResponseParseError(f"Non-standard JSON constant is forbidden: {token}")
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    return json.loads(raw_text, parse_constant=_reject_non_standard_json_constant)
+
+
+def _strict_json_dumps(data: Any) -> str:
+    try:
+        return json.dumps(data, ensure_ascii=False, allow_nan=False)
+    except ValueError as exc:
+        raise LlmResponseParseError(f"Failed to serialize strict JSON: {exc}") from exc
+
+
 def _extract_json_object(raw_content: str) -> dict[str, Any]:
     """Parse a JSON object from raw LLM content, tolerating optional Markdown code fences."""
     cleaned = raw_content.strip()
@@ -71,14 +88,14 @@ def _extract_json_object(raw_content: str) -> dict[str, Any]:
         cleaned = fence_match.group(1).strip()
 
     try:
-        parsed = json.loads(cleaned)
+        parsed = _strict_json_loads(cleaned)
     except json.JSONDecodeError as exc:
         # Attempt best-effort extraction of the outermost JSON object if wrapped in prose.
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             try:
-                parsed = json.loads(cleaned[start : end + 1])
+                parsed = _strict_json_loads(cleaned[start : end + 1])
             except json.JSONDecodeError as nested_exc:
                 raise LlmResponseParseError(
                     f"Failed to parse JSON from LLM content: {nested_exc}"
@@ -184,7 +201,7 @@ class OpenAICompatibleLlmClient:
         if expect_json:
             body_dict["response_format"] = {"type": "json_object"}
 
-        raw_body = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+        raw_body = _strict_json_dumps(body_dict).encode("utf-8")
         request = urllib.request.Request(
             url=self.completions_url,
             data=raw_body,
@@ -203,18 +220,26 @@ class OpenAICompatibleLlmClient:
             ) from exc
         except urllib.error.URLError as exc:
             raise LlmRequestError(f"LLM endpoint unreachable: {exc.reason}") from exc
+        except http.client.HTTPException as exc:
+            raise LlmRequestError(
+                f"LLM HTTP protocol error ({type(exc).__name__}): {exc}"
+            ) from exc
         except TimeoutError as exc:
             raise LlmRequestError(
                 f"LLM request timed out after {self.timeout_seconds}s."
             ) from exc
         except OSError as exc:
             raise LlmRequestError(f"LLM network I/O error: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            raise LlmResponseParseError(
+                f"LLM response body is not valid UTF-8: {exc}"
+            ) from exc
 
         if status_code < 200 or status_code >= 300:
             raise LlmRequestError(f"LLM endpoint returned unexpected status {status_code}.")
 
         try:
-            envelope = json.loads(response_text)
+            envelope = _strict_json_loads(response_text)
         except json.JSONDecodeError as exc:
             raise LlmResponseParseError(f"LLM HTTP response is not valid JSON: {exc}") from exc
 
@@ -277,7 +302,7 @@ class OpenAICompatibleLlmClient:
             data = fallback_fn()
             return LlmCompletionResult(
                 used_offline_fallback=True,
-                text=json.dumps(data, ensure_ascii=False),
+                text=_strict_json_dumps(data),
                 data=data,
                 fallback_reason="explicit_offline_mode" if force_offline else "missing_api_key",
                 latency_ms=round(max(0.0, (time.perf_counter() - start) * 1000.0), 3),
@@ -287,7 +312,7 @@ class OpenAICompatibleLlmClient:
             data = self.complete_json(messages, temperature=temperature)
             return LlmCompletionResult(
                 used_offline_fallback=False,
-                text=json.dumps(data, ensure_ascii=False),
+                text=_strict_json_dumps(data),
                 data=data,
                 fallback_reason=None,
                 latency_ms=round(max(0.0, (time.perf_counter() - start) * 1000.0), 3),
@@ -298,7 +323,7 @@ class OpenAICompatibleLlmClient:
             data = fallback_fn()
             return LlmCompletionResult(
                 used_offline_fallback=True,
-                text=json.dumps(data, ensure_ascii=False),
+                text=_strict_json_dumps(data),
                 data=data,
                 fallback_reason=f"llm_error:{type(exc).__name__}",
                 latency_ms=round(max(0.0, (time.perf_counter() - start) * 1000.0), 3),

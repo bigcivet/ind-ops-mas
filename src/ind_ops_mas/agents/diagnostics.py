@@ -6,7 +6,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Final
 
-from ind_ops_mas.agents.coordinator import CoordinatorPlan, IntentCategory, format_sop_citation
+from ind_ops_mas.agents.coordinator import (
+    CoordinatorPlan,
+    IntentCategory,
+    format_sop_citation,
+    match_known_device_id,
+)
 from ind_ops_mas.agents.llm_client import OpenAICompatibleLlmClient
 from ind_ops_mas.agents.tool_protocol import ToolGatewayProtocol, invoke_gateway_tool
 from ind_ops_mas.contracts.agents import (
@@ -137,7 +142,13 @@ class DiagnosticsAgent:
                     f"telemetry-mcp.list_active_alerts: {alert_env.error or 'failed'}"
                 )
 
-            # Resolve target device if omitted in the query: prefer highest-severity active alert
+            # Resolve target device if omitted in plan: first match against live device registry,
+            # then fall back to highest-severity active alert / faulted device.
+            if report.target_device_id is None and report.devices:
+                report.target_device_id = match_known_device_id(
+                    request.query,
+                    [dev.device_id for dev in report.devices],
+                )
             if report.target_device_id is None:
                 report.target_device_id = self._infer_target_device_id(
                     report.active_alerts,
@@ -200,29 +211,30 @@ class DiagnosticsAgent:
             )
             if should_search_sop:
                 sop_query = self._build_sop_query(request.query, report)
-                sop_env, sop_rec = invoke_gateway_tool(
-                    self.tool_gateway,
-                    server=McpServerName.KNOWLEDGE,
-                    tool_name="search_sop_docs",
-                    payload=SearchSopDocsInput(
-                        query=sop_query,
-                        top_k=3,
-                        device_type=(
-                            report.target_device.device_type
-                            if report.target_device is not None
-                            else None
+                if sop_query:
+                    sop_env, sop_rec = invoke_gateway_tool(
+                        self.tool_gateway,
+                        server=McpServerName.KNOWLEDGE,
+                        tool_name="search_sop_docs",
+                        payload=SearchSopDocsInput(
+                            query=sop_query,
+                            top_k=3,
+                            device_type=(
+                                report.target_device.device_type
+                                if report.target_device is not None
+                                else None
+                            ),
                         ),
-                    ),
-                    trace_id=state.run_id,
-                    caller_agent=caller,
-                )
-                tool_calls.append(sop_rec)
-                if sop_env.ok and sop_env.data is not None:
-                    report.citations = list(sop_env.data.results)
-                else:
-                    report.tool_errors.append(
-                        f"knowledge-mcp.search_sop_docs: {sop_env.error or 'failed'}"
+                        trace_id=state.run_id,
+                        caller_agent=caller,
                     )
+                    tool_calls.append(sop_rec)
+                    if sop_env.ok and sop_env.data is not None:
+                        report.citations = list(sop_env.data.results)
+                    else:
+                        report.tool_errors.append(
+                            f"knowledge-mcp.search_sop_docs: {sop_env.error or 'failed'}"
+                        )
 
         # Deterministic assessment & optional online LLM enrichment
         self._populate_deterministic_diagnosis(plan=plan, report=report)
@@ -313,7 +325,10 @@ class DiagnosticsAgent:
 
     @staticmethod
     def _build_sop_query(query: str, report: DiagnosticReport) -> str:
-        parts = [query]
+        parts: list[str] = []
+        cleaned_query = query.strip()
+        if cleaned_query:
+            parts.append(cleaned_query)
         if report.anomaly_result is not None:
             for finding in report.anomaly_result.findings:
                 if finding.exceeded:
@@ -322,7 +337,8 @@ class DiagnosticsAgent:
             if report.anomaly_result.severity == AlertSeverity.CRITICAL:
                 parts.append("紧急停机")
         for alert in report.active_alerts[:3]:
-            parts.append(alert.category)
+            if alert.category.strip():
+                parts.append(alert.category.strip())
         combined = " ".join(parts).strip()
         return combined[:500]
 
@@ -466,9 +482,9 @@ class DiagnosticsAgent:
             allow_offline_fallback=allow_offline_fallback,
         )
         if not result.used_offline_fallback and result.data:
-            refined = str(result.data.get("root_cause_summary", "")).strip()
-            if refined:
-                report.root_cause_summary = refined[:600]
+            raw_refined = result.data.get("root_cause_summary")
+            if isinstance(raw_refined, str) and raw_refined.strip():
+                report.root_cause_summary = raw_refined.strip()[:600]
         return result.used_offline_fallback
 
     @staticmethod
