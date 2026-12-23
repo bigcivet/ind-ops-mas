@@ -422,6 +422,7 @@ def _action_type_cn(action_type: ApprovalActionType) -> str:
         ApprovalActionType.DRAFT_WORKORDER: "草稿维修工单",
         ApprovalActionType.REQUEST_STATUS_CHANGE: "工单状态变更申请",
         ApprovalActionType.REQUEST_SHUTDOWN_ADVICE: "设备受控停机建议",
+        ApprovalActionType.EXTERNAL_MCP_WRITE: "外部 MCP 受控写操作",
     }
     return mapping.get(action_type, action_type.value)
 

@@ -128,6 +128,19 @@ class Settings(BaseSettings):
         description="Hard upper bound on multi-agent execution steps (<= 6).",
     )
 
+    # Local credential encryption master key
+    secret_key: str = Field(
+        default="",
+        description=(
+            "Master secret key for local credential encryption (IND_OPS_SECRET_KEY). "
+            "When empty, a random key is auto-generated once at local_key_path."
+        ),
+    )
+    local_key_path: str = Field(
+        default="./data/.local_key",
+        description="Filesystem path for the auto-generated local master encryption key.",
+    )
+
     # FastAPI server binding
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000, ge=1, le=65535)

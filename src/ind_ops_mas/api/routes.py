@@ -63,11 +63,17 @@ from ind_ops_mas.db.models import (
     Alert,
     ApprovalRequest,
     AuditLog,
+    CustomMcpServer,
     Device,
     TelemetryRecord,
     Workorder,
 )
-from ind_ops_mas.security import UserRole
+from ind_ops_mas.mcp_servers.external_mcp import (
+    invoke_external_mcp_tool,
+    parse_discovered_tools_json,
+)
+from ind_ops_mas.mcp_servers.gateway import custom_mcp_row_to_status_item
+from ind_ops_mas.security import UserRole, decrypt_secret, redact_secret, resolve_master_key
 
 router = APIRouter()
 
@@ -150,15 +156,28 @@ def _begin_sqlite_immediate_if_needed(session: Session) -> None:
 def get_health(request: Request) -> HealthResponse:
     runtime = _get_runtime(request)
     db_ok = runtime.check_db_ok()
-    mcp_enabled_map = runtime.mcp_manager.get_enabled_map()
-    healthy = db_ok and runtime.settings.can_execute_llm_or_fallback
+    mcp_enabled_map = dict(runtime.mcp_manager.get_enabled_map())
+    if db_ok:
+        with runtime.session_factory() as session:
+            for ext_row in session.scalars(
+                select(CustomMcpServer).order_by(
+                    CustomMcpServer.created_at.asc(),
+                    CustomMcpServer.server_name.asc(),
+                )
+            ).all():
+                mcp_enabled_map.setdefault(ext_row.server_name, bool(ext_row.enabled))
+    eff_llm = runtime.llm_config_service.resolve_effective()
+    healthy = db_ok and eff_llm.can_execute_llm_or_fallback
     return HealthResponse(
         status="ok" if healthy else "degraded",
         version=__version__,
-        offline_fallback=runtime.settings.is_offline_mode,
+        offline_fallback=eff_llm.is_offline_mode,
         db_ok=db_ok,
         mqtt_connected=runtime.mqtt_connected,
         mcp_servers_enabled=mcp_enabled_map,
+        llm_provider=eff_llm.provider,
+        llm_model=eff_llm.model,
+        llm_source=eff_llm.source,
         timestamp=utc_now(),
     )
 
@@ -343,17 +362,18 @@ async def collaborate_agents(
             detail={"field": "query"},
         )
 
+    eff_llm = runtime.llm_config_service.resolve_effective()
     if (
         payload.mode != RunMode.OFFLINE_RULE
-        and not runtime.settings.has_llm_api_key
-        and (not runtime.settings.offline_fallback or not payload.allow_offline_fallback)
+        and not eff_llm.is_online_ready
+        and (not eff_llm.offline_fallback or not payload.allow_offline_fallback)
     ):
         raise ApiServiceError(
             503,
             "LLM_UNAVAILABLE",
             "LLM API key is not configured and offline fallback is disabled.",
             detail={
-                "settings_offline_fallback": runtime.settings.offline_fallback,
+                "settings_offline_fallback": eff_llm.offline_fallback,
                 "allow_offline_fallback": payload.allow_offline_fallback,
             },
         )
@@ -784,6 +804,125 @@ def decide_approval(
                         f"Status change request for workorder {approval.target_id} was rejected."
                     )
 
+            elif action_type == ApprovalActionType.EXTERNAL_MCP_WRITE:
+                ext_dispatch: dict[str, Any] | None = None
+                if decision_req.decision == "approved":
+                    payload = _parse_strict_payload_json(approval.payload_json, approval_id)
+                    ext_server_name = str(payload.get("server_name") or "").strip()
+                    ext_tool_name = str(payload.get("tool_name") or approval.tool_name).strip()
+                    ext_args = payload.get("arguments")
+                    if not ext_server_name or not ext_tool_name:
+                        raise ApiServiceError(
+                            400,
+                            "VALIDATION_ERROR",
+                            "External MCP write approval payload missing server_name or tool_name.",
+                            detail={"approval_id": approval_id},
+                        )
+                    ext_row = session.scalar(
+                        select(CustomMcpServer).where(
+                            CustomMcpServer.server_name == ext_server_name
+                        )
+                    )
+                    if ext_row is None:
+                        raise ApiServiceError(
+                            404,
+                            "RESOURCE_NOT_FOUND",
+                            f"External MCP server '{ext_server_name}' not found.",
+                            detail={"approval_id": approval_id, "server_name": ext_server_name},
+                        )
+                    if not ext_row.enabled:
+                        raise ApiServiceError(
+                            503,
+                            "MCP_SERVER_DISABLED",
+                            f"External MCP server '{ext_server_name}' is currently disabled.",
+                            detail={"server_name": ext_server_name, "enabled": False},
+                        )
+                    ext_dispatch = {
+                        "server_name": ext_row.server_name,
+                        "endpoint_url": ext_row.endpoint_url,
+                        "auth_header_name": ext_row.auth_header_name,
+                        "auth_token_encrypted": ext_row.auth_token_encrypted,
+                        "tool_name": ext_tool_name,
+                        "arguments": ext_args if isinstance(ext_args, dict) else {},
+                    }
+                    # Commit approval claim before performing outbound network call.
+                    session.commit()
+
+                    raw_token: str | None = None
+                    try:
+                        master_key = resolve_master_key(
+                            secret_key=runtime.settings.secret_key,
+                            key_file=runtime.settings.local_key_path,
+                        )
+                        raw_token = (
+                            decrypt_secret(
+                                ext_dispatch["auth_token_encrypted"],
+                                master_key=master_key,
+                            )
+                            if ext_dispatch["auth_token_encrypted"]
+                            else None
+                        )
+                        invoke_external_mcp_tool(
+                            endpoint_url=ext_dispatch["endpoint_url"],
+                            tool_name=ext_dispatch["tool_name"],
+                            arguments=ext_dispatch["arguments"],
+                            auth_header_name=ext_dispatch["auth_header_name"],
+                            auth_token=raw_token,
+                        )
+                        executed_effect = (
+                            f"Approved and executed external MCP write tool "
+                            f"{ext_server_name}.{ext_tool_name}."
+                        )
+                        ext_ok = True
+                        ext_err: str | None = None
+                    except Exception as exc:  # noqa: BLE001
+                        ext_ok = False
+                        ext_err = redact_secret(str(exc) or exc.__class__.__name__, raw_token)
+                        executed_effect = (
+                            f"Approved external MCP write {ext_server_name}.{ext_tool_name}, "
+                            f"but remote execution failed: {ext_err}"
+                        )
+
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    session.add(
+                        AuditLog(
+                            trace_id=f"trace-appr-{uuid4().hex[:12]}",
+                            server_name="approval-api",
+                            caller_agent=effective_reviewer,
+                            tool_name=f"approval_{decision_req.decision}",
+                            arguments_json=json.dumps(
+                                {
+                                    "approval_id": approval_id,
+                                    "action_type": action_type.value,
+                                    "target_id": approval.target_id,
+                                    "decision": decision_req.decision,
+                                    "comment": decision_req.comment,
+                                    "executed_effect": executed_effect,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            ok=ext_ok,
+                            error_message=ext_err,
+                            latency_ms=latency_ms,
+                            created_at=now,
+                        )
+                    )
+                    session.commit()
+                    return ApprovalDecisionResponse(
+                        approval_id=approval.approval_id,
+                        status=decision_req.decision,
+                        action_type=action_type,
+                        target_id=approval.target_id,
+                        reviewer=effective_reviewer,
+                        review_comment=decision_req.comment,
+                        decided_at=now,
+                        executed_effect=executed_effect,
+                    )
+                executed_effect = (
+                    f"External MCP write request {approval.target_id} was rejected; "
+                    "remote tool was not executed."
+                )
+
             else:  # ApprovalActionType.REQUEST_SHUTDOWN_ADVICE
                 device = session.scalar(
                     select(Device).where(Device.device_id == approval.target_id)
@@ -861,7 +1000,24 @@ def decide_approval(
 def list_mcp_servers(request: Request) -> McpServerListResponse:
     runtime = _get_runtime(request)
     resolve_auth_context(request)
-    servers = runtime.mcp_manager.list_servers()
+    servers = list(runtime.mcp_manager.list_servers())
+    seen = {
+        s.server_name.value if isinstance(s.server_name, McpServerName) else str(s.server_name)
+        for s in servers
+    }
+    with runtime.session_factory() as session:
+        ext_rows = list(
+            session.scalars(
+                select(CustomMcpServer).order_by(
+                    CustomMcpServer.created_at.asc(),
+                    CustomMcpServer.server_name.asc(),
+                )
+            ).all()
+        )
+    for row in ext_rows:
+        if row.server_name not in seen:
+            servers.append(custom_mcp_row_to_status_item(row))
+            seen.add(row.server_name)
     return McpServerListResponse(servers=servers, total=len(servers))
 
 
@@ -880,32 +1036,73 @@ def toggle_mcp_server(
     caller_name = auth_ctx.user.username if auth_ctx.user is not None else "operator"
     t0 = time.perf_counter()
 
+    resolved_builtin: McpServerName | None = None
     try:
-        resolved_server = McpServerName(server_name)
-    except ValueError as exc:
-        raise ApiServiceError(
-            404,
-            "RESOURCE_NOT_FOUND",
-            f"MCP server '{server_name}' not found.",
-            detail={
-                "server_name": server_name,
-                "valid_servers": [s.value for s in McpServerName],
-            },
-        ) from exc
+        resolved_builtin = McpServerName(server_name)
+    except ValueError:
+        resolved_builtin = None
 
-    new_state = runtime.mcp_manager.set_enabled(resolved_server, toggle_req.enabled)
-    tools = runtime.mcp_manager.get_tools(resolved_server)
     now = utc_now()
 
+    if resolved_builtin is not None:
+        new_state = runtime.mcp_manager.set_enabled(resolved_builtin, toggle_req.enabled)
+        tools = runtime.mcp_manager.get_tools(resolved_builtin)
+        with runtime.session_factory() as session:
+            session.add(
+                AuditLog(
+                    trace_id=f"trace-mcp-{uuid4().hex[:12]}",
+                    server_name=resolved_builtin.value,
+                    caller_agent=caller_name,
+                    tool_name="toggle_mcp_server",
+                    arguments_json=json.dumps(
+                        {"server_name": resolved_builtin.value, "enabled": new_state},
+                        ensure_ascii=False,
+                    ),
+                    ok=True,
+                    error_message=None,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    created_at=now,
+                )
+            )
+            session.commit()
+
+        return McpServerToggleResponse(
+            server_name=resolved_builtin,
+            enabled=new_state,
+            tools=tools,
+            updated_at=now,
+        )
+
+    # Custom external MCP server toggle (persisted in SQLite + audited)
     with runtime.session_factory() as session:
+        ext_row = session.scalar(
+            select(CustomMcpServer).where(CustomMcpServer.server_name == server_name)
+        )
+        if ext_row is None:
+            raise ApiServiceError(
+                404,
+                "RESOURCE_NOT_FOUND",
+                f"MCP server '{server_name}' not found.",
+                detail={
+                    "server_name": server_name,
+                    "valid_servers": [s.value for s in McpServerName],
+                },
+            )
+        ext_row.enabled = bool(toggle_req.enabled)
+        ext_row.updated_at = now
+        tools = [t.name for t in parse_discovered_tools_json(ext_row.discovered_tools_json)]
         session.add(
             AuditLog(
                 trace_id=f"trace-mcp-{uuid4().hex[:12]}",
-                server_name=resolved_server.value,
+                server_name=ext_row.server_name,
                 caller_agent=caller_name,
                 tool_name="toggle_mcp_server",
                 arguments_json=json.dumps(
-                    {"server_name": resolved_server.value, "enabled": new_state},
+                    {
+                        "server_name": ext_row.server_name,
+                        "enabled": ext_row.enabled,
+                        "is_builtin": False,
+                    },
                     ensure_ascii=False,
                 ),
                 ok=True,
@@ -915,13 +1112,12 @@ def toggle_mcp_server(
             )
         )
         session.commit()
-
-    return McpServerToggleResponse(
-        server_name=resolved_server,
-        enabled=new_state,
-        tools=tools,
-        updated_at=now,
-    )
+        return McpServerToggleResponse(
+            server_name=ext_row.server_name,
+            enabled=bool(ext_row.enabled),
+            tools=tools,
+            updated_at=now,
+        )
 
 
 __all__ = ["router"]

@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ind_ops_mas import __version__
 from ind_ops_mas.api.extended_routes import extended_router
+from ind_ops_mas.api.extensions_routes import extensions_router
 from ind_ops_mas.api.knowledge_routes import knowledge_router
 from ind_ops_mas.api.routes import router
 from ind_ops_mas.api.runtime import ApiServiceError, build_runtime
@@ -318,6 +319,7 @@ def create_app(
     application.include_router(router)
     application.include_router(extended_router)
     application.include_router(knowledge_router)
+    application.include_router(extensions_router)
 
     if mount_frontend:
         dist_dir = _resolve_frontend_dist_dir()

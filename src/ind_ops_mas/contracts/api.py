@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ind_ops_mas.contracts.agents import (
     MAX_AGENT_STEPS,
@@ -34,7 +34,13 @@ from ind_ops_mas.security import UserRole
 
 USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
 MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
+MCP_SERVER_NAME_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9_-]{1,63}$"
 DeviceProtocol = Literal["mqtt", "http"]
+McpTransportType = Literal["streamable_http", "http_jsonrpc", "sse"]
+McpPermissionMode = Literal["read_only", "hitl_write"]
+McpHealthStatus = Literal["unknown", "online", "error"]
+LlmProvider = Literal["deepseek", "qwen", "openai", "siliconflow", "ollama", "custom"]
+LlmConfigSource = Literal["custom", "env", "offline"]
 
 # Frozen REST endpoint map shared between backend FastAPI and frontend Web UI.
 API_ROUTES: Final[dict[str, tuple[str, str]]] = {
@@ -85,6 +91,9 @@ class HealthResponse(BaseModel):
     db_ok: bool
     mqtt_connected: bool
     mcp_servers_enabled: dict[str, bool] = Field(default_factory=dict)
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    llm_source: LlmConfigSource | None = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 
@@ -292,16 +301,50 @@ class ApprovalDecisionResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class McpServerStatusItem(BaseModel):
-    """Status descriptor for a single MCP server."""
+class McpDiscoveredToolItem(BaseModel):
+    """Single discovered tool descriptor returned by an external or built-in MCP server."""
 
     model_config = ConfigDict(extra="forbid")
 
-    server_name: McpServerName
+    name: str = Field(min_length=1, max_length=128)
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+
+
+class McpServerStatusItem(BaseModel):
+    """Status descriptor for a single built-in or external custom MCP server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server_name: McpServerName | str
     enabled: bool
     access_level: Literal["read_only", "read_write_guarded"]
     tools: list[str] = Field(default_factory=list)
     description: str
+    is_builtin: bool = True
+    display_name: str | None = None
+    transport: Literal["builtin", "streamable_http", "http_jsonrpc", "sse"] = "builtin"
+    endpoint_url: str | None = None
+    permission_mode: McpPermissionMode | None = None
+    auth_configured: bool = False
+    auth_header_name: str | None = None
+    auth_token_mask: str = ""
+    discovered_tools: list[McpDiscoveredToolItem] = Field(default_factory=list)
+    last_health_status: McpHealthStatus = "unknown"
+    last_health_message: str = ""
+    last_checked_at: datetime | None = None
+
+    @field_validator("server_name", mode="before")
+    @classmethod
+    def _coerce_builtin_server_name(cls, value: Any) -> Any:
+        if isinstance(value, McpServerName):
+            return value
+        if isinstance(value, str):
+            try:
+                return McpServerName(value)
+            except ValueError:
+                return value
+        return value
 
 
 class McpServerListResponse(BaseModel):
@@ -326,10 +369,22 @@ class McpServerToggleResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    server_name: McpServerName
+    server_name: McpServerName | str
     enabled: bool
     tools: list[str] = Field(default_factory=list)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("server_name", mode="before")
+    @classmethod
+    def _coerce_builtin_toggle_name(cls, value: Any) -> Any:
+        if isinstance(value, McpServerName):
+            return value
+        if isinstance(value, str):
+            try:
+                return McpServerName(value)
+            except ValueError:
+                return value
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -751,8 +806,140 @@ class KnowledgeSearchRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=10)
 
 
+# ---------------------------------------------------------------------------
+# Open Extensions Center: Custom External MCP Servers & Hot-Reload LLM Config (PR #15)
+# ---------------------------------------------------------------------------
+
+
+class CustomMcpServerCreateRequest(BaseModel):
+    """Request body for ``POST /api/mcp/servers``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    server_name: str = Field(pattern=MCP_SERVER_NAME_PATTERN)
+    display_name: str = Field(min_length=2, max_length=120)
+    description: str = Field(default="", max_length=1000)
+    transport: McpTransportType = "streamable_http"
+    endpoint_url: str = Field(min_length=1, max_length=2048)
+    permission_mode: McpPermissionMode = "read_only"
+    auth_header_name: str = Field(default="Authorization", min_length=1, max_length=64)
+    auth_token: str | None = Field(default=None, max_length=2048)
+    enabled: bool = True
+
+
+class CustomMcpServerUpdateRequest(BaseModel):
+    """Request body for ``PATCH /api/mcp/servers/{server_name}``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    display_name: str | None = Field(default=None, min_length=2, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+    transport: McpTransportType | None = None
+    endpoint_url: str | None = Field(default=None, min_length=1, max_length=2048)
+    permission_mode: McpPermissionMode | None = None
+    auth_header_name: str | None = Field(default=None, min_length=1, max_length=64)
+    auth_token: str | None = Field(default=None, max_length=2048)
+    clear_auth_token: bool = False
+    enabled: bool | None = None
+
+
+class CustomMcpServerDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/mcp/servers/{server_name}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    deleted_server_name: str
+
+
+class McpServerTestResponse(BaseModel):
+    """Response body for ``POST /api/mcp/servers/{server_name}/test``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    server_name: str
+    ok: bool
+    status: McpHealthStatus
+    latency_ms: float = Field(ge=0.0)
+    discovered_tools: list[McpDiscoveredToolItem] = Field(default_factory=list)
+    message: str
+    checked_at: datetime = Field(default_factory=utc_now)
+
+
+class LlmProviderPreset(BaseModel):
+    """Built-in OpenAI-compatible LLM provider template."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: LlmProvider
+    label: str
+    default_base_url: str
+    default_model: str
+    requires_api_key: bool = True
+    description: str = ""
+
+
+class LlmConfigResponse(BaseModel):
+    """Masked runtime LLM configuration returned by ``GET/PUT /api/llm/config``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    source: LlmConfigSource
+    provider: LlmProvider
+    base_url: str
+    model: str
+    timeout_seconds: float = Field(ge=5.0, le=120.0)
+    enabled: bool
+    offline_fallback: bool
+    has_api_key: bool
+    api_key_mask: str = ""
+    updated_by: str | None = None
+    updated_at: datetime | None = None
+    presets: list[LlmProviderPreset] = Field(default_factory=list)
+
+
+class LlmConfigUpdateRequest(BaseModel):
+    """Request body for ``PUT /api/llm/config``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    provider: LlmProvider
+    base_url: str = Field(min_length=1, max_length=2048)
+    model: str = Field(min_length=1, max_length=128)
+    api_key: str | None = Field(default=None, max_length=2048)
+    clear_api_key: bool = False
+    timeout_seconds: float = Field(default=30.0, ge=5.0, le=120.0)
+    enabled: bool = True
+
+
+class LlmConfigTestRequest(BaseModel):
+    """Optional request body for ``POST /api/llm/config/test`` (tests unsaved or saved config)."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    provider: LlmProvider | None = None
+    base_url: str | None = Field(default=None, min_length=1, max_length=2048)
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    api_key: str | None = Field(default=None, max_length=2048)
+    timeout_seconds: float | None = Field(default=None, ge=1.0, le=120.0)
+
+
+class LlmConfigTestResponse(BaseModel):
+    """Response body for ``POST /api/llm/config/test``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    ok: bool
+    latency_ms: float = Field(ge=0.0)
+    provider: LlmProvider
+    model: str
+    status_code: int | None = None
+    message: str
+
+
 __all__ = [
     "API_ROUTES",
+    "MCP_SERVER_NAME_PATTERN",
     "MQTT_TOPIC_PATTERN",
     "USERNAME_PATTERN",
     "AgentRunDetailResponse",
@@ -768,6 +955,9 @@ __all__ = [
     "AuthMeResponse",
     "CollaborationRequest",
     "CollaborationResponse",
+    "CustomMcpServerCreateRequest",
+    "CustomMcpServerDeleteResponse",
+    "CustomMcpServerUpdateRequest",
     "DeviceConnectionResponse",
     "DeviceCreateRequest",
     "DeviceCreatedResponse",
@@ -792,13 +982,25 @@ __all__ = [
     "KnowledgeScopeType",
     "KnowledgeSearchRequest",
     "KnowledgeTextCreateRequest",
+    "LlmConfigResponse",
+    "LlmConfigSource",
+    "LlmConfigTestRequest",
+    "LlmConfigTestResponse",
+    "LlmConfigUpdateRequest",
+    "LlmProvider",
+    "LlmProviderPreset",
     "LoginRequest",
     "LoginResponse",
     "LogoutResponse",
+    "McpDiscoveredToolItem",
+    "McpHealthStatus",
+    "McpPermissionMode",
     "McpServerListResponse",
     "McpServerStatusItem",
+    "McpServerTestResponse",
     "McpServerToggleRequest",
     "McpServerToggleResponse",
+    "McpTransportType",
     "ProductionLineCreateRequest",
     "ProductionLineDeleteResponse",
     "ProductionLineItem",

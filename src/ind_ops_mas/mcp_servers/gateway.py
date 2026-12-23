@@ -9,17 +9,23 @@ import uuid
 from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from ind_ops_mas.config import get_settings
 from ind_ops_mas.contracts.api import (
+    McpDiscoveredToolItem,
+    McpHealthStatus,
+    McpPermissionMode,
     McpServerListResponse,
     McpServerStatusItem,
     McpServerToggleResponse,
+    McpTransportType,
 )
-from ind_ops_mas.contracts.common import utc_now
+from ind_ops_mas.contracts.common import ApprovalActionType, ApprovalStatus, utc_now
 from ind_ops_mas.contracts.mcp_tools import (
     MCP_TOOL_CATALOG,
     DetectDeviceAnomalyInput,
@@ -44,25 +50,33 @@ from ind_ops_mas.contracts.mcp_tools import (
     SearchSopDocsOutput,
     WorkorderDetail,
 )
-from ind_ops_mas.db.models import AuditLog
+from ind_ops_mas.db.models import ApprovalRequest, AuditLog, CustomMcpServer
+from ind_ops_mas.mcp_servers.external_mcp import (
+    invoke_external_mcp_tool,
+    parse_discovered_tools_json,
+)
 from ind_ops_mas.mcp_servers.knowledge_mcp import KnowledgeMcpService, build_knowledge_mcp_server
 from ind_ops_mas.mcp_servers.telemetry_mcp import TelemetryMcpService, build_telemetry_mcp_server
 from ind_ops_mas.mcp_servers.workorder_mcp import WorkorderMcpService, build_workorder_mcp_server
+from ind_ops_mas.security import decrypt_secret, redact_secret, resolve_master_key
 
 _SERVER_METADATA: Final[
-    dict[McpServerName, tuple[Literal["read_only", "read_write_guarded"], str]]
+    dict[McpServerName, tuple[Literal["read_only", "read_write_guarded"], str, str]]
 ] = {
     McpServerName.TELEMETRY: (
         "read_only",
         "只读工业遥测、设备台账、异常检测与活跃告警查询服务。",
+        "遥测监控服务 (内置)",
     ),
     McpServerName.KNOWLEDGE: (
         "read_only",
         "只读工业设备维修 SOP 与故障代码知识库混合检索（RAG）服务。",
+        "SOP 知识库服务 (内置)",
     ),
     McpServerName.WORKORDER: (
         "read_write_guarded",
         "读写权限隔离工单服务（写操作强制进入 Human-in-the-Loop 人工审批队列）。",
+        "运维工单服务 (内置)",
     ),
 }
 
@@ -90,16 +104,57 @@ class McpServerDisabledError(RuntimeError):
     FastAPI endpoints map this error to HTTP 503 (``MCP_SERVER_DISABLED``).
     """
 
-    def __init__(self, server_name: McpServerName, tool_name: str | None = None) -> None:
+    def __init__(self, server_name: McpServerName | str, tool_name: str | None = None) -> None:
         self.server_name = server_name
         self.tool_name = tool_name
+        label = server_name.value if isinstance(server_name, McpServerName) else str(server_name)
         detail = (
-            f"MCP server '{server_name.value}' is currently disabled; "
+            f"MCP server '{label}' is currently disabled; "
             f"refusing tool call '{tool_name}'."
             if tool_name
-            else f"MCP server '{server_name.value}' is currently disabled."
+            else f"MCP server '{label}' is currently disabled."
         )
         super().__init__(detail)
+
+
+def custom_mcp_row_to_status_item(row: CustomMcpServer) -> McpServerStatusItem:
+    """Convert a ``CustomMcpServer`` ORM row into a safe public ``McpServerStatusItem``."""
+    discovered = parse_discovered_tools_json(row.discovered_tools_json)
+    perm_mode = cast(
+        McpPermissionMode,
+        "hitl_write" if row.permission_mode == "hitl_write" else "read_only",
+    )
+    transport = cast(
+        McpTransportType,
+        row.transport
+        if row.transport in ("streamable_http", "http_jsonrpc", "sse")
+        else "streamable_http",
+    )
+    health_status = cast(
+        McpHealthStatus,
+        row.last_health_status
+        if row.last_health_status in ("unknown", "online", "error")
+        else "unknown",
+    )
+    return McpServerStatusItem(
+        server_name=row.server_name,
+        enabled=bool(row.enabled),
+        access_level="read_write_guarded" if perm_mode == "hitl_write" else "read_only",
+        tools=[t.name for t in discovered],
+        description=row.description or "",
+        is_builtin=False,
+        display_name=row.display_name,
+        transport=transport,
+        endpoint_url=row.endpoint_url,
+        permission_mode=perm_mode,
+        auth_configured=bool(row.auth_token_encrypted),
+        auth_header_name=row.auth_header_name or "Authorization",
+        auth_token_mask=row.auth_token_mask or "",
+        discovered_tools=discovered,
+        last_health_status=health_status,
+        last_health_message=row.last_health_message or "",
+        last_checked_at=row.last_checked_at,
+    )
 
 
 class McpToolNotFoundError(KeyError):
@@ -155,8 +210,12 @@ class McpToolGateway:
         *,
         sop_dir: str | Path | None = None,
         enabled_servers: Mapping[McpServerName | str, bool] | None = None,
+        secret_key: str | None = None,
+        local_key_path: str | Path | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._secret_key = secret_key
+        self._local_key_path = local_key_path
         self._lock = threading.RLock()
         self._ctx_trace_id: ContextVar[str | None] = ContextVar(
             f"ind_ops_mcp_trace_id_{id(self)}",
@@ -205,27 +264,70 @@ class McpToolGateway:
         """Return the frozen static catalog of all 10 standard MCP tools."""
         return MCP_TOOL_CATALOG
 
+    def _resolve_master_key(self) -> bytes:
+        cfg = get_settings()
+        return resolve_master_key(
+            secret_key=self._secret_key if self._secret_key is not None else cfg.secret_key,
+            key_file=self._local_key_path if self._local_key_path is not None else cfg.local_key_path,
+        )
+
+    def _try_resolve_builtin(self, server_name: McpServerName | str) -> McpServerName | None:
+        if isinstance(server_name, McpServerName):
+            return server_name
+        try:
+            return McpServerName(str(server_name))
+        except ValueError:
+            return None
+
     def is_server_enabled(self, server_name: McpServerName | str) -> bool:
-        """Return True if the specified MCP server is currently enabled."""
-        srv = _resolve_server_name(server_name)
-        with self._lock:
-            return self._enabled[srv]
+        """Return True if the specified built-in or external MCP server is currently enabled."""
+        builtin = self._try_resolve_builtin(server_name)
+        if builtin is not None:
+            with self._lock:
+                return self._enabled[builtin]
+        name_str = str(server_name).strip()
+        with self._session_factory() as session:
+            row = session.scalar(
+                select(CustomMcpServer).where(CustomMcpServer.server_name == name_str)
+            )
+            if row is None:
+                raise KeyError(f"Unknown MCP server {server_name!r}.")
+            return bool(row.enabled)
 
     def set_server_enabled(
         self,
         server_name: McpServerName | str,
         enabled: bool,
     ) -> McpServerToggleResponse:
-        """Enable or disable a specific MCP server at runtime (hot-plug)."""
-        srv = _resolve_server_name(server_name)
-        with self._lock:
-            self._enabled[srv] = bool(enabled)
-            current_flag = self._enabled[srv]
+        """Enable or disable a built-in or custom external MCP server at runtime (hot-plug)."""
+        builtin = self._try_resolve_builtin(server_name)
+        if builtin is not None:
+            with self._lock:
+                self._enabled[builtin] = bool(enabled)
+                current_flag = self._enabled[builtin]
+            return McpServerToggleResponse(
+                server_name=builtin,
+                enabled=current_flag,
+                tools=list(_TOOLS_BY_SERVER[builtin]),
+                updated_at=utc_now(),
+            )
+        name_str = str(server_name).strip()
+        now = utc_now()
+        with self._session_factory() as session:
+            row = session.scalar(
+                select(CustomMcpServer).where(CustomMcpServer.server_name == name_str)
+            )
+            if row is None:
+                raise KeyError(f"Unknown MCP server {server_name!r}.")
+            row.enabled = bool(enabled)
+            row.updated_at = now
+            tools = [t.name for t in parse_discovered_tools_json(row.discovered_tools_json)]
+            session.commit()
         return McpServerToggleResponse(
-            server_name=srv,
-            enabled=current_flag,
-            tools=list(_TOOLS_BY_SERVER[srv]),
-            updated_at=utc_now(),
+            server_name=name_str,
+            enabled=bool(enabled),
+            tools=tools,
+            updated_at=now,
         )
 
     def toggle_server(
@@ -234,38 +336,282 @@ class McpToolGateway:
         enabled: bool | None = None,
     ) -> McpServerToggleResponse:
         """Toggle an MCP server's enabled state (or set explicitly when ``enabled`` is provided)."""
-        srv = _resolve_server_name(server_name)
-        with self._lock:
-            new_state = (not self._enabled[srv]) if enabled is None else bool(enabled)
-            self._enabled[srv] = new_state
-        return McpServerToggleResponse(
-            server_name=srv,
-            enabled=new_state,
-            tools=list(_TOOLS_BY_SERVER[srv]),
-            updated_at=utc_now(),
-        )
+        builtin = self._try_resolve_builtin(server_name)
+        if builtin is not None:
+            with self._lock:
+                new_state = (not self._enabled[builtin]) if enabled is None else bool(enabled)
+                self._enabled[builtin] = new_state
+            return McpServerToggleResponse(
+                server_name=builtin,
+                enabled=new_state,
+                tools=list(_TOOLS_BY_SERVER[builtin]),
+                updated_at=utc_now(),
+            )
+        current = self.is_server_enabled(server_name)
+        target = (not current) if enabled is None else bool(enabled)
+        return self.set_server_enabled(server_name, target)
 
-    def get_server_flags(self) -> dict[str, bool]:
+    def get_server_flags(self, *, include_external: bool = True) -> dict[str, bool]:
         """Return ``{server_name: enabled}`` mapping compatible with ``HealthResponse``."""
         with self._lock:
-            return {srv.value: flag for srv, flag in self._enabled.items()}
+            flags = {srv.value: flag for srv, flag in self._enabled.items()}
+        if include_external:
+            with self._session_factory() as session:
+                rows = list(
+                    session.scalars(
+                        select(CustomMcpServer).order_by(
+                            CustomMcpServer.created_at.asc(),
+                            CustomMcpServer.server_name.asc(),
+                        )
+                    ).all()
+                )
+                for row in rows:
+                    flags[row.server_name] = bool(row.enabled)
+        return flags
 
-    def list_servers(self) -> McpServerListResponse:
-        """Return structured status descriptors for all 3 MCP servers."""
+    def list_servers(self, *, include_external: bool = True) -> McpServerListResponse:
+        """Return structured status descriptors for all built-in and registered external MCP servers."""
         with self._lock:
             items: list[McpServerStatusItem] = []
             for srv in McpServerName:
-                access_level, description = _SERVER_METADATA[srv]
+                access_level, description, display_name = _SERVER_METADATA[srv]
+                srv_specs = [spec for spec in MCP_TOOL_CATALOG if spec.server == srv]
+                is_enabled = self._enabled[srv]
                 items.append(
                     McpServerStatusItem(
                         server_name=srv,
-                        enabled=self._enabled[srv],
+                        enabled=is_enabled,
                         access_level=access_level,
-                        tools=list(_TOOLS_BY_SERVER[srv]),
+                        tools=[spec.tool_name for spec in srv_specs],
                         description=description,
+                        is_builtin=True,
+                        display_name=display_name,
+                        transport="builtin",
+                        endpoint_url=None,
+                        permission_mode=(
+                            "hitl_write" if access_level == "read_write_guarded" else "read_only"
+                        ),
+                        auth_configured=False,
+                        auth_header_name=None,
+                        auth_token_mask="",
+                        discovered_tools=[
+                            McpDiscoveredToolItem(
+                                name=spec.tool_name,
+                                description=spec.description,
+                                input_schema={},
+                            )
+                            for spec in srv_specs
+                        ],
+                        last_health_status="online" if is_enabled else "unknown",
+                        last_health_message="内置 MCP 服务就绪" if is_enabled else "已通过热插拔停用",
+                        last_checked_at=None,
                     )
                 )
+        if include_external:
+            with self._session_factory() as session:
+                ext_rows = list(
+                    session.scalars(
+                        select(CustomMcpServer).order_by(
+                            CustomMcpServer.created_at.asc(),
+                            CustomMcpServer.server_name.asc(),
+                        )
+                    ).all()
+                )
+            items.extend(custom_mcp_row_to_status_item(row) for row in ext_rows)
         return McpServerListResponse(servers=items, total=len(items))
+
+    def list_enabled_external_servers(self) -> list[McpServerStatusItem]:
+        """Return all currently enabled custom external MCP servers."""
+        with self._session_factory() as session:
+            ext_rows = list(
+                session.scalars(
+                    select(CustomMcpServer)
+                    .where(CustomMcpServer.enabled.is_(True))
+                    .order_by(
+                        CustomMcpServer.created_at.asc(),
+                        CustomMcpServer.server_name.asc(),
+                    )
+                ).all()
+            )
+        return [custom_mcp_row_to_status_item(row) for row in ext_rows]
+
+    def call_external_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        caller_agent: str | None = None,
+        trace_id: str | None = None,
+        run_id: str | None = None,
+        approved_execution: bool = False,
+    ) -> McpToolEnvelope[Any]:
+        """Invoke a tool on a registered external MCP server with HITL and SSRF protection.
+
+        Security invariant: when ``permission_mode == 'hitl_write'`` and
+        ``approved_execution`` is False, the call NEVER reaches the external endpoint;
+        instead it creates a ``pending`` ``ApprovalRequest`` and returns a frozen
+        ``PendingApprovalResult`` with ``requires_human_approval=True``.
+        """
+        cleaned_server = str(server_name).strip()
+        cleaned_tool = str(tool_name).strip()
+        if not cleaned_tool:
+            raise ValueError("External MCP tool_name must be a non-empty string.")
+
+        resolved_caller = (
+            (caller_agent.strip() if isinstance(caller_agent, str) and caller_agent.strip() else None)
+            or self._ctx_caller_agent.get()
+            or "system"
+        )
+        resolved_trace_id = (
+            (trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None)
+            or self._ctx_trace_id.get()
+            or f"trace-{uuid.uuid4().hex[:12]}"
+        )
+        safe_args = dict(arguments or {})
+        args_json = _serialize_arguments(safe_args)
+        start = time.perf_counter()
+
+        with self._session_factory() as session:
+            row = session.scalar(
+                select(CustomMcpServer).where(CustomMcpServer.server_name == cleaned_server)
+            )
+            if row is None:
+                raise KeyError(f"Unknown external MCP server '{cleaned_server}'.")
+            enabled = bool(row.enabled)
+            endpoint_url = row.endpoint_url
+            permission_mode = row.permission_mode
+            auth_header_name = row.auth_header_name
+            auth_token_encrypted = row.auth_token_encrypted
+
+        if not enabled:
+            err = McpServerDisabledError(cleaned_server, cleaned_tool)
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=cleaned_server,
+                caller_agent=resolved_caller,
+                tool_name=cleaned_tool,
+                arguments_json=args_json,
+                ok=False,
+                error_message=str(err),
+                latency_ms=latency_ms,
+            )
+            raise err
+
+        if permission_mode == "hitl_write" and not approved_execution:
+            now = utc_now()
+            approval_id = f"appr-ext-{uuid.uuid4().hex[:10]}"
+            target_id = f"{cleaned_server}:{cleaned_tool}"[:64]
+            summary = (
+                f"外部 MCP 服务 {cleaned_server} 受控写工具调用 {cleaned_tool}（需人工审批后执行）"
+            )[:1000]
+            approval_payload = {
+                "server_name": cleaned_server,
+                "tool_name": cleaned_tool,
+                "arguments": safe_args,
+                "caller_agent": resolved_caller,
+            }
+            with self._session_factory() as session:
+                session.add(
+                    ApprovalRequest(
+                        approval_id=approval_id,
+                        run_id=run_id,
+                        action_type=ApprovalActionType.EXTERNAL_MCP_WRITE.value,
+                        target_id=target_id,
+                        caller_agent=resolved_caller,
+                        tool_name=cleaned_tool[:64],
+                        payload_json=json.dumps(approval_payload, ensure_ascii=False, default=str),
+                        summary=summary,
+                        status=ApprovalStatus.PENDING.value,
+                        reviewer=None,
+                        review_comment=None,
+                        created_at=now,
+                        decided_at=None,
+                    )
+                )
+                session.commit()
+
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=cleaned_server,
+                caller_agent=resolved_caller,
+                tool_name=cleaned_tool[:64],
+                arguments_json=args_json,
+                ok=True,
+                error_message=None,
+                latency_ms=latency_ms,
+            )
+            pending = PendingApprovalResult(
+                status="pending_approval",
+                approval_id=approval_id,
+                requires_human_approval=True,
+                action_type=ApprovalActionType.EXTERNAL_MCP_WRITE,
+                target_id=target_id,
+                summary=summary,
+                created_at=now,
+            )
+            return McpToolEnvelope(
+                ok=True,
+                tool=cleaned_tool[:64],
+                data=pending,
+                error=None,
+                latency_ms=latency_ms,
+            )
+
+        decrypted_token: str | None = None
+        try:
+            decrypted_token = (
+                decrypt_secret(auth_token_encrypted, master_key=self._resolve_master_key())
+                if auth_token_encrypted
+                else None
+            )
+            result_data = invoke_external_mcp_tool(
+                endpoint_url=endpoint_url,
+                tool_name=cleaned_tool,
+                arguments=safe_args,
+                auth_header_name=auth_header_name,
+                auth_token=decrypted_token,
+            )
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=cleaned_server,
+                caller_agent=resolved_caller,
+                tool_name=cleaned_tool[:64],
+                arguments_json=args_json,
+                ok=True,
+                error_message=None,
+                latency_ms=latency_ms,
+            )
+            return McpToolEnvelope(
+                ok=True,
+                tool=cleaned_tool[:64],
+                data=result_data,
+                error=None,
+                latency_ms=latency_ms,
+            )
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            err_msg = redact_secret(str(exc) or exc.__class__.__name__, decrypted_token)
+            self._write_audit_log(
+                trace_id=resolved_trace_id,
+                server_name=cleaned_server,
+                caller_agent=resolved_caller,
+                tool_name=cleaned_tool[:64],
+                arguments_json=args_json,
+                ok=False,
+                error_message=err_msg,
+                latency_ms=latency_ms,
+            )
+            return McpToolEnvelope(
+                ok=False,
+                tool=cleaned_tool[:64],
+                data=None,
+                error=err_msg,
+                latency_ms=latency_ms,
+            )
 
     def build_fastmcp_servers(self) -> dict[str, Any]:
         """Build optional standard ``FastMCP`` server instances when ``mcp`` is installed."""
@@ -623,4 +969,5 @@ __all__ = [
     "McpServerDisabledError",
     "McpToolGateway",
     "McpToolNotFoundError",
+    "custom_mcp_row_to_status_item",
 ]
