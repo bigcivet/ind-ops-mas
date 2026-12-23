@@ -470,6 +470,8 @@ class SearchSopDocsInput(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=3, ge=1, le=10)
     device_type: str | None = Field(default=None, max_length=64)
+    device_id: str | None = Field(default=None, pattern=DEVICE_ID_PATTERN)
+    line_id: str | None = Field(default=None, pattern=LINE_ID_PATTERN)
 
 
 class SopDocChunk(BaseModel):
@@ -481,6 +483,10 @@ class SopDocChunk(BaseModel):
     section: str = Field(min_length=1, max_length=200)
     score: float = Field(ge=0.0, le=1.0)
     excerpt: str = Field(min_length=1, max_length=2000)
+    doc_id: str | None = Field(default=None, max_length=128)
+    scope_type: Literal["device", "device_type", "line", "global"] | None = Field(default=None)
+    scope_label: str | None = Field(default=None, max_length=128)
+    is_builtin: bool | None = Field(default=None)
 
 
 class SearchSopDocsOutput(BaseModel):

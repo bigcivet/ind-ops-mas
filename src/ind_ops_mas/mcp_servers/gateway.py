@@ -167,7 +167,10 @@ class McpToolGateway:
             default=None,
         )
         self._telemetry = TelemetryMcpService(session_factory)
-        self._knowledge = KnowledgeMcpService(sop_dir=sop_dir)
+        self._knowledge = KnowledgeMcpService(
+            sop_dir=sop_dir,
+            session_factory=session_factory,
+        )
         self._workorder = WorkorderMcpService(session_factory)
 
         self._enabled: dict[McpServerName, bool] = {
@@ -188,6 +191,10 @@ class McpToolGateway:
     def knowledge(self) -> KnowledgeMcpService:
         """Direct access to the underlying ``knowledge-mcp`` service."""
         return self._knowledge
+
+    def reload_knowledge_index(self) -> int:
+        """Immediately rebuild the ``knowledge-mcp`` in-memory retrieval index."""
+        return self._knowledge.reload_index()
 
     @property
     def workorder(self) -> WorkorderMcpService:

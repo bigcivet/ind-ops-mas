@@ -189,3 +189,42 @@ with SessionLocal() as session:
 - `users`：`user_id` (PK)、`username` (UNIQUE, INDEX)、`display_name`、`role` (CHECK `admin`/`operator`/`viewer`)、`password_hash` (`hashlib.scrypt` 随机盐，绝不存明文)、`is_active`、`created_at`。
 - `user_sessions`：`token_hash` (PK, 仅存会话 Token 的 SHA-256 哈希)、`user_id` (FK -> `users.user_id` CASCADE, INDEX)、`created_at`、`expires_at` (INDEX)、`revoked`。
 - 仅当 `users` 表为空时幂等写入本地演示账号（`admin`/`operator`/`viewer`，支持环境变量覆盖初始密码）。
+
+---
+
+## 6. 动态 SOP 维修手册知识库扩展表（PR #13）
+
+> `init_db()` 幂等创建 `sop_documents` 与 `sop_chunks` 两张表，对既有 SQLite 数据库实现零数据丢失自动迁移；内置预置手册仍保留在 `data/sop_docs/*.md` 只读加载。
+
+### 6.1 `sop_documents`（动态维修手册元数据与全文表）
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `doc_id` | `VARCHAR(64)` | PK | 文档唯一标识（`sop-<10位hex>`） |
+| `title` | `VARCHAR(200)` | NOT NULL | 手册标题（2..200 字符） |
+| `filename` | `VARCHAR(255)` | NOT NULL | 安全清洗后的原始文件名（绝不含路径穿越字符） |
+| `file_format` | `VARCHAR(16)` | NOT NULL, CHECK | `pdf` / `docx` / `md` / `txt` |
+| `scope_type` | `VARCHAR(32)` | NOT NULL, CHECK, INDEX | `device` / `device_type` / `line` / `global` |
+| `device_id` | `VARCHAR(64)` | NULLABLE, INDEX | `scope_type='device'` 时必填且校验存在于 `devices` |
+| `device_type` | `VARCHAR(64)` | NULLABLE, INDEX | `scope_type='device_type'` 时必填 |
+| `line_id` | `VARCHAR(64)` | NULLABLE, INDEX | `scope_type='line'` 时必填且校验存在于 `production_lines` |
+| `description` | `TEXT` | NOT NULL, DEFAULT `''` | 手册备注说明 |
+| `content_text` | `TEXT` | NOT NULL | 解析归一化后的全文（供在线预览与重切片） |
+| `chunk_count` | `INTEGER` | NOT NULL, CHECK `>= 0` | 切片总数 |
+| `char_count` | `INTEGER` | NOT NULL, CHECK `>= 0` | 正文字符数 |
+| `is_active` | `BOOLEAN` | NOT NULL, DEFAULT `1`, INDEX | 是否参与 RAG 检索（停用后 0 秒退出索引） |
+| `uploaded_by` | `VARCHAR(64)` | NOT NULL, DEFAULT `'system'` | 上传/创建用户名 |
+| `created_at` | `UTCDateTime` | NOT NULL, INDEX | 创建时间（UTC） |
+| `updated_at` | `UTCDateTime` | NOT NULL | 最近更新时间（UTC） |
+
+### 6.2 `sop_chunks`（手册结构化切片表）
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `chunk_id` | `VARCHAR(96)` | PK | 切片 ID（如 `<doc_id>#c01`） |
+| `doc_id` | `VARCHAR(64)` | FK -> `sop_documents.doc_id` (CASCADE), NOT NULL, INDEX | 所属文档 ID（删除文档自动级联清理） |
+| `chunk_index` | `INTEGER` | NOT NULL, CHECK `>= 0` | 顺序索引，联合索引 `ix_sop_chunks_doc_idx(doc_id, chunk_index)` |
+| `section_title` | `VARCHAR(200)` | NOT NULL | 所属章节/页码标题 |
+| `content` | `TEXT` | NOT NULL | 切片正文内容 |
+| `keywords` | `TEXT` | NOT NULL, DEFAULT `''` | 逗号分隔的故障码与中英文关键词 |
+| `char_count` | `INTEGER` | NOT NULL, CHECK `>= 0` | 切片字符长度 |

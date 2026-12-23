@@ -494,6 +494,108 @@ class UserSession(Base):
     user: Mapped[User] = relationship(back_populates="sessions")
 
 
+class SopDocument(Base):
+    """Dynamic user-uploaded or pasted industrial SOP maintenance manual."""
+
+    __tablename__ = "sop_documents"
+    __table_args__ = (
+        CheckConstraint(
+            "file_format IN ('pdf', 'docx', 'md', 'txt')",
+            name="ck_sop_documents_file_format",
+        ),
+        CheckConstraint(
+            "scope_type IN ('device', 'device_type', 'line', 'global')",
+            name="ck_sop_documents_scope_type",
+        ),
+        CheckConstraint(
+            "(scope_type = 'global') "
+            "OR (scope_type = 'device' AND device_id IS NOT NULL AND length(trim(device_id)) > 0) "
+            "OR (scope_type = 'device_type' AND device_type IS NOT NULL "
+            "AND length(trim(device_type)) > 0) "
+            "OR (scope_type = 'line' AND line_id IS NOT NULL AND length(trim(line_id)) > 0)",
+            name="ck_sop_documents_scope_target",
+        ),
+        CheckConstraint("chunk_count >= 0", name="ck_sop_documents_chunk_count"),
+        CheckConstraint("char_count >= 0", name="ck_sop_documents_char_count"),
+    )
+
+    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_format: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="global",
+        server_default="global",
+        index=True,
+    )
+    device_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    device_type: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    line_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    content_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+        index=True,
+    )
+    uploaded_by: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="system",
+        server_default="system",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    chunks: Mapped[list[SopChunk]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="SopChunk.chunk_index",
+    )
+
+
+class SopChunk(Base):
+    """Indexed text chunk belonging to a dynamic ``SopDocument``."""
+
+    __tablename__ = "sop_chunks"
+    __table_args__ = (
+        Index("ix_sop_chunks_doc_idx", "doc_id", "chunk_index"),
+        CheckConstraint("chunk_index >= 0", name="ck_sop_chunks_chunk_index"),
+        CheckConstraint("char_count >= 0", name="ck_sop_chunks_char_count"),
+    )
+
+    chunk_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("sop_documents.doc_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    section_title: Mapped[str] = mapped_column(String(200), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+    document: Mapped[SopDocument] = relationship(back_populates="chunks")
+
+
 __all__ = [
     "AgentRun",
     "Alert",
@@ -502,6 +604,8 @@ __all__ = [
     "Base",
     "Device",
     "ProductionLine",
+    "SopChunk",
+    "SopDocument",
     "TelemetryRecord",
     "UTCDateTime",
     "User",

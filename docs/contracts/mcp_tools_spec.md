@@ -26,17 +26,33 @@
 | `detect_device_anomaly` | `DetectDeviceAnomalyInput` | `DetectDeviceAnomalyOutput` | 结合设备阈值分析滑动窗口异常指标与健康度 |
 | `list_active_alerts` | `ListActiveAlertsInput` | `ListActiveAlertsOutput` | 查询未关闭设备告警列表 |
 
-### 2.2 `knowledge-mcp`（只读 RAG）
+### 2.2 `knowledge-mcp`（只读 RAG + 三级作用域检索）
 
 | 工具名 | 入参模型 | 出参模型 | 说明 |
 | --- | --- | --- | --- |
-| `search_sop_docs` | `SearchSopDocsInput` | `SearchSopDocsOutput` | 检索维护手册与 SOP 知识片段 |
+| `search_sop_docs` | `SearchSopDocsInput` | `SearchSopDocsOutput` | 检索维护手册与 SOP 知识片段（支持内置手册与 SQLite 动态手册 0 秒热重载） |
 
-`SopDocChunk` 单条结果**强制包含出处引用字段**：
-- `doc_name`：SOP 文档名
+`SearchSopDocsInput` 入参字段（完全向后兼容）：
+- `query`：必填检索关键词（`1..500`）
+- `top_k`：返回条数（`1..10`，默认 `3`）
+- `device_type`：可选设备机型过滤/加权
+- `device_id`：可选设备 ID（PR #13 新增；传入后自动补齐台账中的 `device_type`/`line_id`，并解锁该设备专属手册）
+- `line_id`：可选产线 ID（PR #13 新增；用于匹配产线级手册并硬过滤其他产线手册）
+
+**三级作用域严格防串台与优先级加权规则**：
+- `device`：仅当传入匹配的 `device_id` 时参与候选（A 设备专属手册绝不会被 B 设备或无设备上下文检出），优先级权重最高；
+- `line` / `device_type`：当传入对应 `line_id` / `device_type` 时硬过滤其他产线/机型手册，优先级次之；
+- `global`（含内置预置手册 `data/sop_docs/*.md`）：始终作为全厂通用兜底候选。
+
+`SopDocChunk` 单条结果**强制包含出处引用字段**并附带作用域元数据：
+- `doc_name`：SOP 文档名 / 标题
 - `section`：章节标题
 - `score`：相关性得分（`0.0 ~ 1.0`）
 - `excerpt`：命中原文摘录
+- `doc_id`：文档唯一 ID（内置为 `builtin:<filename>`，自定义为 `sop-<10位hex>`）
+- `scope_type`：作用域类型（`device` / `device_type` / `line` / `global`）
+- `scope_label`：中文作用域标签（如 `设备专属 · cnc-01`、`产线专属 · line-a`、`全厂通用`）
+- `is_builtin`：是否为内置只读手册
 
 ### 2.3 `workorder-mcp`（读写权限隔离）
 

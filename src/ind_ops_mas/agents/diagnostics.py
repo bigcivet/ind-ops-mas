@@ -229,10 +229,16 @@ class DiagnosticsAgent:
                         payload=SearchSopDocsInput(
                             query=sop_query,
                             top_k=3,
+                            device_id=report.target_device_id,
                             device_type=(
                                 report.target_device.device_type
                                 if report.target_device is not None
                                 else None
+                            ),
+                            line_id=(
+                                report.target_device.line_id
+                                if report.target_device is not None
+                                else plan.target_line_id
                             ),
                         ),
                         trace_id=state.run_id,
