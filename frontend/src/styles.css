@@ -417,6 +417,17 @@
   [data-theme="light"] .prismatic-composer:focus-within .prismatic-bottom-aura {
     opacity: 0.62;
   }
+
+  .telemetry-tip-halo {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: telemetry-tip-breathe 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+
+  .gateway-rail-shimmer {
+    will-change: transform;
+    animation: gateway-rail-flow 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
 }
 
 /* ==========================================================================
@@ -504,6 +515,30 @@
   animation: beam-dash-flow 1.8s linear infinite;
 }
 
+@keyframes telemetry-tip-breathe {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.52;
+  }
+  70% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+}
+
+@keyframes gateway-rail-flow {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .liquid-metal-text,
   .prismatic-bottom-aura,
@@ -512,7 +547,9 @@
   .prismatic-bottom-rim::before,
   .animate-distortion-wave,
   .animate-pulse-ring,
-  .animate-beam-flow {
+  .animate-beam-flow,
+  .telemetry-tip-halo,
+  .gateway-rail-shimmer {
     animation: none !important;
   }
 }

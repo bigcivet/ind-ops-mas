@@ -1,5 +1,5 @@
-import { useId, useMemo, useState } from "react";
-import { motion } from "motion/react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   Area,
   AreaChart,
@@ -22,14 +22,17 @@ interface MetricConfig {
   key: MetricKey;
   label: string;
   unit: string;
+  compactUnit: string;
   threshold?: number;
   decimals: number;
+  trendEpsilon: number;
 }
 
 interface TelemetryChartProps {
   device: DeviceItem;
   records: TelemetryPoint[];
   loading: boolean;
+  liveEnabled?: boolean;
 }
 
 interface ChartRow {
@@ -43,9 +46,114 @@ interface ChartRow {
   is_anomaly: boolean;
 }
 
+const SLIDING_WINDOW_SIZE = 30;
+
 function formatFinite(value: number | null | undefined, decimals: number): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   return value.toFixed(decimals);
+}
+
+/**
+ * Compute a quantized, stable candidate Y-axis envelope for a metric so live
+ * 2.5s ticks never jitter axis bounds or tick labels unless a value genuinely
+ * breaches the latched envelope.
+ */
+function computeCandidateEnvelope(
+  metric: MetricKey,
+  finiteVals: number[],
+  threshold?: number,
+): { domain: [number, number]; step: number } {
+  const dataMin = Math.min(...finiteVals);
+  const dataMax = Math.max(...finiteVals);
+  const rawMin = threshold !== undefined ? Math.min(dataMin, threshold) : dataMin;
+  const rawMax = threshold !== undefined ? Math.max(dataMax, threshold) : dataMax;
+
+  if (metric === "temperature") {
+    const step = 10;
+    const lowAnchor =
+      threshold !== undefined ? Math.min(rawMin, threshold * 0.72) : rawMin;
+    const highAnchor =
+      threshold !== undefined ? Math.max(rawMax, threshold * 1.22) : rawMax;
+    const domainMin = Math.max(0, Math.floor((lowAnchor - 5) / step) * step);
+    const domainMax = Math.max(
+      domainMin + step * 3,
+      Math.ceil((highAnchor + 5) / step) * step,
+    );
+    return { domain: [domainMin, domainMax], step };
+  }
+
+  if (metric === "vibration") {
+    const step = 2;
+    const lowAnchor =
+      threshold !== undefined ? Math.min(rawMin, threshold * 0.35) : rawMin;
+    const highAnchor =
+      threshold !== undefined ? Math.max(rawMax, threshold * 1.32) : rawMax;
+    const domainMin = Math.max(0, Math.floor((lowAnchor - 1) / step) * step);
+    const domainMax = Math.max(
+      domainMin + step * 3,
+      Math.ceil((highAnchor + 1) / step) * step,
+    );
+    return { domain: [domainMin, domainMax], step };
+  }
+
+  if (metric === "current") {
+    const step = 5;
+    const lowAnchor =
+      threshold !== undefined ? Math.min(rawMin, threshold * 0.58) : rawMin;
+    const highAnchor =
+      threshold !== undefined ? Math.max(rawMax, threshold * 1.22) : rawMax;
+    const domainMin = Math.max(0, Math.floor((lowAnchor - 3) / step) * step);
+    const domainMax = Math.max(
+      domainMin + step * 3,
+      Math.ceil((highAnchor + 3) / step) * step,
+    );
+    return { domain: [domainMin, domainMax], step };
+  }
+
+  // RPM: scale-aware regular step (handles idle 0 RPM up to 3000+ RPM cleanly)
+  if (rawMax <= 0) {
+    return { domain: [0, 200], step: 50 };
+  }
+  const step = rawMax >= 2000 ? 200 : rawMax >= 600 ? 100 : 50;
+  const span = Math.max(rawMax - rawMin, step);
+  const pad = Math.max(step * 0.75, span * 0.25);
+  const domainMin = Math.max(0, Math.floor((rawMin - pad) / step) * step);
+  const domainMax = Math.max(
+    domainMin + step * 3,
+    Math.ceil((rawMax + pad) / step) * step,
+  );
+  return { domain: [domainMin, domainMax], step };
+}
+
+function buildStableYTicks(min: number, max: number, baseStep: number): number[] {
+  const span = max - min;
+  if (!Number.isFinite(span) || span <= 0) return [min];
+
+  const multipliers = [1, 2, 3, 4, 5, 10, 20, 50];
+  let chosenStep = baseStep;
+  for (const mult of multipliers) {
+    const candidate = baseStep * mult;
+    const intervals = span / candidate;
+    if (intervals <= 5.01) {
+      chosenStep = candidate;
+      break;
+    }
+  }
+
+  const ticks: number[] = [];
+  const count = Math.round(span / chosenStep);
+  if (count >= 2 && count <= 6 && Math.abs(count * chosenStep - span) < 1e-6) {
+    for (let i = 0; i <= count; i++) {
+      ticks.push(Number((min + i * chosenStep).toFixed(4)));
+    }
+    return ticks;
+  }
+
+  const intervals = 4;
+  for (let i = 0; i <= intervals; i++) {
+    ticks.push(Number((min + (span * i) / intervals).toFixed(4)));
+  }
+  return ticks;
 }
 
 interface CustomTooltipProps {
@@ -110,10 +218,23 @@ function TelemetryTooltip({ active, payload, activeConfig }: CustomTooltipProps)
   );
 }
 
-export function TelemetryChart({ device, records, loading }: TelemetryChartProps) {
+interface TipDotProps {
+  cx?: number;
+  cy?: number;
+  index?: number;
+}
+
+export function TelemetryChart({
+  device,
+  records,
+  loading,
+  liveEnabled = true,
+}: TelemetryChartProps) {
   const { theme } = useTheme();
+  const prefersReduced = useReducedMotion();
   const [metric, setMetric] = useState<MetricKey>("temperature");
   const safeUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const envelopeCacheRef = useRef<Map<string, [number, number]>>(new Map());
 
   // Unified 1-decimal precision for temperature / vibration / current; 0 for rpm
   const metrics: MetricConfig[] = useMemo(
@@ -122,28 +243,36 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "temperature",
         label: "温度",
         unit: "°C",
+        compactUnit: "°",
         threshold: device.temp_threshold,
         decimals: 1,
+        trendEpsilon: 0.05,
       },
       {
         key: "vibration",
         label: "振动",
         unit: "mm/s",
+        compactUnit: "",
         threshold: device.vibration_threshold,
         decimals: 1,
+        trendEpsilon: 0.03,
       },
       {
         key: "current",
         label: "电流",
         unit: "A",
+        compactUnit: "A",
         threshold: device.current_threshold,
         decimals: 1,
+        trendEpsilon: 0.05,
       },
       {
         key: "rpm",
         label: "转速",
         unit: "RPM",
+        compactUnit: "",
         decimals: 0,
+        trendEpsilon: 2,
       },
     ],
     [device.current_threshold, device.temp_threshold, device.vibration_threshold],
@@ -151,20 +280,30 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
 
   const activeConfig = metrics.find((m) => m.key === metric) ?? metrics[0];
 
+  // Keep fixed-length chronological sliding window (latest 30 samples)
   const chartData: ChartRow[] = useMemo(() => {
-    return [...records]
-      .sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime())
-      .map((r) => ({
-        ts: r.ts,
-        timeLabel: formatShortTime(r.ts),
-        temperature: r.temperature,
-        vibration: r.vibration,
-        current: r.current,
-        rpm: r.rpm,
-        health_score: r.health_score,
-        is_anomaly: r.is_anomaly,
-      }));
+    const sorted = [...records].sort((a, b) => {
+      const diff = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+      if (diff !== 0) return diff;
+      return (a.id ?? 0) - (b.id ?? 0);
+    });
+    const windowed =
+      sorted.length > SLIDING_WINDOW_SIZE
+        ? sorted.slice(-SLIDING_WINDOW_SIZE)
+        : sorted;
+    return windowed.map((r) => ({
+      ts: r.ts,
+      timeLabel: formatShortTime(r.ts),
+      temperature: r.temperature,
+      vibration: r.vibration,
+      current: r.current,
+      rpm: r.rpm,
+      health_score: r.health_score,
+      is_anomaly: r.is_anomaly,
+    }));
   }, [records]);
+
+  const latestRow = chartData.length > 0 ? chartData[chartData.length - 1] : null;
 
   const stats = useMemo(() => {
     if (chartData.length === 0) return null;
@@ -174,7 +313,20 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
     if (finiteVals.length === 0) return null;
 
     const latest = chartData[chartData.length - 1];
+    const prev = chartData.length >= 2 ? chartData[chartData.length - 2] : null;
     const latestVal = latest[activeConfig.key];
+    const prevVal = prev ? prev[activeConfig.key] : null;
+    const trendDiff =
+      prevVal !== null && Number.isFinite(latestVal) && Number.isFinite(prevVal)
+        ? latestVal - prevVal
+        : null;
+    const trendDirection: "up" | "down" | "flat" =
+      trendDiff === null || Math.abs(trendDiff) <= activeConfig.trendEpsilon
+        ? "flat"
+        : trendDiff > 0
+          ? "up"
+          : "down";
+
     const peak = Math.max(...finiteVals);
     const avg = finiteVals.reduce((acc, v) => acc + v, 0) / finiteVals.length;
     const delta =
@@ -185,33 +337,63 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
     const anyOver =
       activeConfig.threshold !== undefined && peak > activeConfig.threshold;
 
-    const allNums =
+    // Latched stable Y-axis envelope: only expands when new real data genuinely breaches it
+    const { domain: candidateDomain, step } = computeCandidateEnvelope(
+      activeConfig.key,
+      finiteVals,
+      activeConfig.threshold,
+    );
+    const cacheKey = `${device.device_id}:${activeConfig.key}`;
+    const latched = envelopeCacheRef.current.get(cacheKey);
+    const dataMin = Math.min(...finiteVals);
+    const dataMax = Math.max(...finiteVals);
+    const requiredMin =
       activeConfig.threshold !== undefined
-        ? [...finiteVals, activeConfig.threshold]
-        : finiteVals;
-    const minNum = Math.min(...allNums);
-    const maxNum = Math.max(...allNums);
-    const pad = Math.max((maxNum - minNum) * 0.2, maxNum * 0.06, 1);
-    const domainMin =
-      activeConfig.key === "vibration"
-        ? Math.max(0, Math.floor((minNum - pad) * 2) / 2)
-        : Math.max(0, Math.floor(minNum - pad));
-    const domainMax =
-      activeConfig.key === "vibration"
-        ? Math.ceil((maxNum + pad) * 2) / 2
-        : Math.ceil(maxNum + pad);
+        ? Math.min(dataMin, activeConfig.threshold)
+        : dataMin;
+    const requiredMax =
+      activeConfig.threshold !== undefined
+        ? Math.max(dataMax, activeConfig.threshold)
+        : dataMax;
+
+    let lockedDomain: [number, number];
+    if (!latched) {
+      lockedDomain = candidateDomain;
+    } else if (requiredMin >= latched[0] && requiredMax <= latched[1]) {
+      lockedDomain = latched;
+    } else {
+      lockedDomain = [
+        requiredMin < latched[0]
+          ? Math.min(latched[0], candidateDomain[0])
+          : latched[0],
+        requiredMax > latched[1]
+          ? Math.max(latched[1], candidateDomain[1])
+          : latched[1],
+      ];
+    }
+    envelopeCacheRef.current.set(cacheKey, lockedDomain);
+    const yTicks = buildStableYTicks(lockedDomain[0], lockedDomain[1], step);
 
     return {
       latest,
       latestVal,
+      trendDiff,
+      trendDirection,
       peak,
       avg,
       delta,
       isOver,
       anyOver,
-      domain: [domainMin, domainMax] as [number, number],
+      domain: lockedDomain,
+      yTicks,
     };
-  }, [activeConfig.key, activeConfig.threshold, chartData]);
+  }, [
+    activeConfig.key,
+    activeConfig.threshold,
+    activeConfig.trendEpsilon,
+    chartData,
+    device.device_id,
+  ]);
 
   // Refined palette: glacier blue when normal, warm muted coral when over threshold
   const strokeColor = stats?.anyOver
@@ -233,6 +415,8 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
   const gridStroke = theme === "dark" ? "rgba(255,255,255,0.045)" : "rgba(0,0,0,0.05)";
   const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
   const gradientId = `tel-grad-${safeUid}-${activeConfig.key}`;
+  const lastIndex = chartData.length - 1;
+  const tickerResetKey = `${device.device_id}:${activeConfig.key}`;
 
   // Pick 5 evenly spaced unique timestamps for X axis so labels never repeat or crowd
   const xTicks = useMemo(() => {
@@ -251,26 +435,86 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
     return ticks;
   }, [chartData]);
 
+  // Render an ultra-clean breathing live tip dot ONLY on the rightmost sample
+  const renderLiveTipDot = useCallback(
+    (dotProps: TipDotProps) => {
+      const { cx, cy, index } = dotProps;
+      if (
+        index !== lastIndex ||
+        typeof cx !== "number" ||
+        typeof cy !== "number" ||
+        !Number.isFinite(cx) ||
+        !Number.isFinite(cy)
+      ) {
+        return <g key={`empty-dot-${index ?? "x"}`} />;
+      }
+
+      const ringBg = theme === "dark" ? "#121215" : "#ffffff";
+      const animateBreath = liveEnabled && !prefersReduced;
+
+      return (
+        <g key={`live-tip-${index}`} data-live-tip-dot="true">
+          <circle
+            cx={cx}
+            cy={cy}
+            r={animateBreath ? 6 : 5.5}
+            fill={strokeColor}
+            fillOpacity={animateBreath ? 0.34 : 0.16}
+            className={animateBreath ? "telemetry-tip-halo" : undefined}
+          />
+          <circle
+            cx={cx}
+            cy={cy}
+            r={3.5}
+            fill={strokeColor}
+            stroke={ringBg}
+            strokeWidth={1.75}
+          />
+        </g>
+      );
+    },
+    [lastIndex, liveEnabled, prefersReduced, strokeColor, theme],
+  );
+
+  const trendBadgeText =
+    stats?.trendDirection === "up"
+      ? "↗"
+      : stats?.trendDirection === "down"
+        ? "↘"
+        : "—";
+
+  const trendTitle =
+    stats && stats.trendDiff !== null
+      ? `较上一采样点 ${stats.trendDiff > 0 ? "+" : ""}${stats.trendDiff.toFixed(activeConfig.decimals)} ${activeConfig.unit}`
+      : "等待更多采样点计算趋势";
+
   return (
     <div className="space-y-6">
-      {/* Apple / Vercel Smooth Segmented Control + Timestamp */}
+      {/* Live Metric Value Preview Segmented Control + Timestamp */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="遥测维度切换"
-          className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl sm:rounded-full bg-[var(--glass-pill-bg)] p-0.5"
         >
           {metrics.map((m) => {
             const active = metric === m.key;
+            const previewVal = latestRow ? latestRow[m.key] : null;
+            const hasPreview =
+              typeof previewVal === "number" && Number.isFinite(previewVal);
+            const metricOver =
+              hasPreview && m.threshold !== undefined && previewVal > m.threshold;
+
             return (
               <button
                 key={m.key}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                data-metric-tab={m.key}
                 onClick={() => setMetric(m.key)}
                 className={cn(
-                  "relative rounded-full px-3.5 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   active
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -283,7 +527,30 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                     className="liquid-pill-active absolute inset-0 rounded-full"
                   />
                 )}
-                <span className="relative z-10">{m.label}</span>
+                <span className="relative z-10 inline-flex items-center gap-1.5">
+                  <span>{m.label}</span>
+                  {hasPreview && (
+                    <span
+                      className={cn(
+                        "font-mono text-[11px] tabular-nums transition-colors",
+                        metricOver
+                          ? "text-rose-600 dark:text-rose-400"
+                          : active
+                            ? "text-[var(--text-secondary)]"
+                            : "text-[var(--text-muted)]/85",
+                      )}
+                    >
+                      {previewVal.toFixed(m.decimals)}
+                      {m.compactUnit}
+                    </span>
+                  )}
+                  {metricOver && (
+                    <span
+                      title={`${m.label}超过额定阈值`}
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500 dark:bg-rose-400"
+                    />
+                  )}
+                </span>
               </button>
             );
           })}
@@ -296,12 +563,30 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         )}
       </div>
 
-      {/* Magazine-Grade 4-Column KPI Strip (Calm Neutral Numerals + Hairline Dividers) */}
+      {/* Magazine-Grade 4-Column KPI Strip (Smooth NumberTicker + Subtle Trend Indicator) */}
       {stats ? (
         <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 border-y border-[var(--glass-hairline)] py-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
           <div className="pr-3 sm:pr-4">
             <div className="flex min-h-[22px] flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
               <span>最新读数</span>
+              <span
+                title={trendTitle}
+                data-trend-indicator={stats.trendDirection}
+                className={cn(
+                  "inline-flex items-center font-mono text-[11px] leading-none font-medium select-none",
+                  stats.trendDirection === "up"
+                    ? stats.isOver
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-amber-600/85 dark:text-amber-300/85"
+                    : stats.trendDirection === "down"
+                      ? stats.isOver
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-sky-600/85 dark:text-sky-400/85"
+                      : "text-[var(--text-muted)]/75",
+                )}
+              >
+                {trendBadgeText}
+              </span>
               {stats.isOver && stats.delta !== null && (
                 <span className="inline-flex items-center rounded-full border border-rose-500/20 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none font-medium tabular-nums text-rose-600 dark:text-rose-400/90">
                   超阈值 +{stats.delta.toFixed(activeConfig.decimals)}
@@ -311,7 +596,11 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
             </div>
             <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
               {Number.isFinite(stats.latestVal) ? (
-                <NumberTicker value={stats.latestVal} decimals={activeConfig.decimals} />
+                <NumberTicker
+                  value={stats.latestVal}
+                  decimals={activeConfig.decimals}
+                  resetKey={tickerResetKey}
+                />
               ) : (
                 "—"
               )}
@@ -326,7 +615,15 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
               窗口峰值
             </div>
             <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
-              <span>{formatFinite(stats.peak, activeConfig.decimals)}</span>
+              {Number.isFinite(stats.peak) ? (
+                <NumberTicker
+                  value={stats.peak}
+                  decimals={activeConfig.decimals}
+                  resetKey={tickerResetKey}
+                />
+              ) : (
+                "—"
+              )}
               <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                 {activeConfig.unit}
               </span>
@@ -338,7 +635,15 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
               窗口均值
             </div>
             <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
-              <span>{formatFinite(stats.avg, activeConfig.decimals)}</span>
+              {Number.isFinite(stats.avg) ? (
+                <NumberTicker
+                  value={stats.avg}
+                  decimals={activeConfig.decimals}
+                  resetKey={tickerResetKey}
+                />
+              ) : (
+                "—"
+              )}
               <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                 {activeConfig.unit}
               </span>
@@ -352,7 +657,11 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
             <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
               {activeConfig.threshold !== undefined ? (
                 <>
-                  <span>{formatFinite(activeConfig.threshold, activeConfig.decimals)}</span>
+                  <NumberTicker
+                    value={activeConfig.threshold}
+                    decimals={activeConfig.decimals}
+                    resetKey={tickerResetKey}
+                  />
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     {activeConfig.unit}
                   </span>
@@ -367,7 +676,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         loading && <Skeleton className="h-[74px] w-full" />
       )}
 
-      {/* Clean Linear/Vercel AreaChart (dot={false}, unique HH:MM:SS ticks, subtle threshold) */}
+      {/* Clean Linear/Vercel AreaChart (Stable Y-Envelope, Rightmost Live Breathing Dot) */}
       <div>
         {loading ? (
           <Skeleton className="h-[300px] w-full" />
@@ -380,7 +689,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 18, right: 12, left: -8, bottom: 2 }}
+                margin={{ top: 18, right: 16, left: -8, bottom: 2 }}
               >
                 <defs>
                   <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -400,6 +709,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                 />
                 <YAxis
                   domain={stats?.domain}
+                  ticks={stats?.yTicks}
                   tick={{ fontSize: 11, fill: axisStroke }}
                   tickLine={false}
                   axisLine={false}
@@ -438,7 +748,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                   strokeWidth={1.75}
                   fill={`url(#${gradientId})`}
                   isAnimationActive={false}
-                  dot={false}
+                  dot={renderLiveTipDot}
                   activeDot={{
                     r: 4.5,
                     fill: strokeColor,
