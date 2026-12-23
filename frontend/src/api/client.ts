@@ -26,6 +26,16 @@ import type {
   HttpTelemetryIngestRequest,
   HttpTelemetryIngestResponse,
   IngestStatusResponse,
+  KnowledgeDocDeleteResponse,
+  KnowledgeDocDetail,
+  KnowledgeDocListResponse,
+  KnowledgeDocSummary,
+  KnowledgeDocUpdateRequest,
+  KnowledgeScopeType,
+  KnowledgeSearchRequest,
+  KnowledgeSearchResult,
+  KnowledgeTextCreateRequest,
+  KnowledgeUploadRequest,
   LoginRequest,
   LoginResponse,
   LogoutResponse,
@@ -109,9 +119,13 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
   const { skipAuth = false, suppressUnauthorizedEvent = false, headers: customHeaders, ...init } =
     options ?? {};
 
-  const mergedHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
+  const isFormData =
+    typeof FormData !== "undefined" && init.body instanceof FormData;
+  const mergedHeaders: Record<string, string> = isFormData
+    ? {}
+    : {
+        "Content-Type": "application/json",
+      };
 
   if (!skipAuth) {
     const token = getAuthToken();
@@ -123,6 +137,9 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
   if (customHeaders) {
     const resolved = new Headers(customHeaders);
     resolved.forEach((value, key) => {
+      if (isFormData && key.toLowerCase() === "content-type") {
+        return;
+      }
       mergedHeaders[key] = value;
     });
   }
@@ -444,5 +461,121 @@ export const apiClient = {
         body: JSON.stringify({ enabled }),
       },
     );
+  },
+
+  // -------------------------------------------------------------------------
+  // Dynamic SOP Knowledge Base (7 Endpoints)
+  // -------------------------------------------------------------------------
+  listKnowledgeDocs(params?: {
+    scope_type?: KnowledgeScopeType;
+    device_id?: string;
+    line_id?: string;
+    device_type?: string;
+    q?: string;
+    include_builtin?: boolean;
+    signal?: AbortSignal;
+  }): Promise<KnowledgeDocListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.scope_type) qs.set("scope_type", params.scope_type);
+    if (params?.device_id) qs.set("device_id", params.device_id);
+    if (params?.line_id) qs.set("line_id", params.line_id);
+    if (params?.device_type) qs.set("device_type", params.device_type);
+    if (params?.q && params.q.trim()) qs.set("q", params.q.trim());
+    if (params?.include_builtin !== undefined) {
+      qs.set("include_builtin", params.include_builtin ? "true" : "false");
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<KnowledgeDocListResponse>(`/api/knowledge/docs${suffix}`, {
+      signal: params?.signal,
+    });
+  },
+
+  getKnowledgeDoc(
+    docId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeDocDetail> {
+    return requestJson<KnowledgeDocDetail>(
+      `/api/knowledge/docs/${encodeURIComponent(docId)}`,
+      { signal: options?.signal },
+    );
+  },
+
+  uploadKnowledgeDoc(
+    payload: KnowledgeUploadRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeDocSummary> {
+    const formData = new FormData();
+    formData.append("file", payload.file);
+    formData.append("scope_type", payload.scope_type);
+    if (payload.title && payload.title.trim()) {
+      formData.append("title", payload.title.trim());
+    }
+    if (payload.device_id && payload.device_id.trim()) {
+      formData.append("device_id", payload.device_id.trim());
+    }
+    if (payload.device_type && payload.device_type.trim()) {
+      formData.append("device_type", payload.device_type.trim());
+    }
+    if (payload.line_id && payload.line_id.trim()) {
+      formData.append("line_id", payload.line_id.trim());
+    }
+    if (payload.description !== undefined) {
+      formData.append("description", payload.description.trim());
+    }
+    return requestJson<KnowledgeDocSummary>("/api/knowledge/docs/upload", {
+      method: "POST",
+      body: formData,
+      signal: options?.signal,
+    });
+  },
+
+  createKnowledgeDocText(
+    payload: KnowledgeTextCreateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeDocSummary> {
+    return requestJson<KnowledgeDocSummary>("/api/knowledge/docs/text", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    });
+  },
+
+  updateKnowledgeDoc(
+    docId: string,
+    payload: KnowledgeDocUpdateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeDocSummary> {
+    return requestJson<KnowledgeDocSummary>(
+      `/api/knowledge/docs/${encodeURIComponent(docId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+    );
+  },
+
+  deleteKnowledgeDoc(
+    docId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeDocDeleteResponse> {
+    return requestJson<KnowledgeDocDeleteResponse>(
+      `/api/knowledge/docs/${encodeURIComponent(docId)}`,
+      {
+        method: "DELETE",
+        signal: options?.signal,
+      },
+    );
+  },
+
+  searchKnowledgeDocs(
+    payload: KnowledgeSearchRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<KnowledgeSearchResult> {
+    return requestJson<KnowledgeSearchResult>("/api/knowledge/search", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    });
   },
 };
