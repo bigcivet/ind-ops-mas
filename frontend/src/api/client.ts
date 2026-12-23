@@ -290,10 +290,13 @@ export const apiClient = {
     );
   },
 
-  rotateDeviceToken(deviceId: string): Promise<DeviceTokenRotateResponse> {
+  rotateDeviceToken(
+    deviceId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceTokenRotateResponse> {
     return requestJson<DeviceTokenRotateResponse>(
       `/api/devices/${encodeURIComponent(deviceId)}/rotate-token`,
-      { method: "POST" },
+      { method: "POST", signal: options?.signal },
     );
   },
 

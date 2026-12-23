@@ -167,12 +167,14 @@ export function AssetIngestView({
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const connAbortRef = useRef<AbortController | null>(null);
+  const connActiveDeviceIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       loadAbortRef.current?.abort();
       connAbortRef.current?.abort();
+      connActiveDeviceIdRef.current = null;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -517,13 +519,15 @@ export function AssetIngestView({
         });
         await loadAll(false);
       } else if (editingDevice) {
+        const originalTopic = (editingDevice.mqtt_topic ?? "").trim();
+        const topicChanged = cleanTopic !== originalTopic;
         const updated = await apiClient.updateDevice(editingDevice.device_id, {
           name: cleanName,
           device_type: cleanType,
           line_id: cleanLine,
           protocol: devProtocolInput,
           simulator_enabled: devSimInput,
-          mqtt_topic: cleanTopic || undefined,
+          ...(topicChanged && cleanTopic ? { mqtt_topic: cleanTopic } : {}),
           temp_threshold: tempVal ?? undefined,
           vibration_threshold: vibVal ?? undefined,
           current_threshold: currVal ?? undefined,
@@ -568,11 +572,23 @@ export function AssetIngestView({
   };
 
   // --- Connection Credentials & Live HTTP Test Dialog ---
+  const closeConnectionModal = useCallback(() => {
+    connAbortRef.current?.abort();
+    connAbortRef.current = null;
+    connActiveDeviceIdRef.current = null;
+    setConnModalOpen(false);
+    setShowToken(false);
+    setConnData(null);
+    setConnLoading(false);
+  }, []);
+
   const openConnectionModal = async (
     device: DeviceItem,
     preloaded?: DeviceConnectionResponse,
   ) => {
     connAbortRef.current?.abort();
+    connAbortRef.current = null;
+    connActiveDeviceIdRef.current = device.device_id;
     setConnDeviceName(device.name);
     setShowToken(false);
     setTestReceipt(null);
@@ -598,7 +614,10 @@ export function AssetIngestView({
       const res = await apiClient.getDeviceConnection(device.device_id, {
         signal: controller.signal,
       });
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        connActiveDeviceIdRef.current === device.device_id
+      ) {
         setConnData(res);
       }
     } catch (err) {
@@ -608,7 +627,7 @@ export function AssetIngestView({
           ? `[${err.errorCode}] ${err.message}`
           : "获取设备接入凭证失败";
       toast.error(msg);
-      setConnModalOpen(false);
+      closeConnectionModal();
     } finally {
       if (connAbortRef.current === controller) {
         connAbortRef.current = null;
@@ -621,22 +640,45 @@ export function AssetIngestView({
 
   const handleRotateToken = async () => {
     if (!connData || rotatingToken) return;
+    const targetDeviceId = connData.device_id;
+    connAbortRef.current?.abort();
+    const controller = new AbortController();
+    connAbortRef.current = controller;
+
     setRotatingToken(true);
     try {
-      await apiClient.rotateDeviceToken(connData.device_id);
-      const fresh = await apiClient.getDeviceConnection(connData.device_id);
+      await apiClient.rotateDeviceToken(targetDeviceId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const fresh = await apiClient.getDeviceConnection(targetDeviceId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      setJustCreatedConn((prev) =>
+        prev && prev.device.device_id === fresh.device_id
+          ? { ...prev, connection: fresh }
+          : prev,
+      );
+
+      if (connActiveDeviceIdRef.current !== targetDeviceId) return;
       setConnData(fresh);
       setShowToken(true);
-      toast.success(`已轮换 ${connData.device_id} 的设备接入 Token`, {
+      toast.success(`已轮换 ${targetDeviceId} 的设备接入 Token`, {
         description: "旧 Token 已立即失效，代码示例已同步刷新。",
       });
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
       if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
       } else {
         toast.error("轮换 Token 失败");
       }
     } finally {
+      if (connAbortRef.current === controller) {
+        connAbortRef.current = null;
+      }
       setRotatingToken(false);
     }
   };
@@ -699,6 +741,15 @@ export function AssetIngestView({
         ? connData.python_http_example
         : connData.mqtt_example
     : "";
+
+  const snippetHasToken = Boolean(
+    connData?.ingest_token && activeSnippet.includes(connData.ingest_token),
+  );
+
+  const displayedSnippet =
+    !showToken && connData?.ingest_token && snippetHasToken
+      ? activeSnippet.split(connData.ingest_token).join("••••••••••••••••")
+      : activeSnippet;
 
   return (
     <div data-assets-ingest-view="true" className="mx-auto max-w-5xl space-y-6">
@@ -1644,8 +1695,7 @@ export function AssetIngestView({
         open={connModalOpen}
         onOpenChange={(open) => {
           if (!open) {
-            connAbortRef.current?.abort();
-            setConnModalOpen(false);
+            closeConnectionModal();
           }
         }}
       >
@@ -1803,7 +1853,13 @@ export function AssetIngestView({
 
                   <button
                     type="button"
-                    onClick={() => void copyText("snippet", activeSnippet, "示例命令")}
+                    onClick={() =>
+                      void copyText(
+                        "snippet",
+                        activeSnippet,
+                        snippetHasToken ? "含 Token 示例命令" : "示例命令",
+                      )
+                    }
                     className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     {copiedKey === "snippet" ? (
@@ -1811,12 +1867,15 @@ export function AssetIngestView({
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
-                    <span>复制命令</span>
+                    <span>{snippetHasToken ? "复制含 Token 命令" : "复制命令"}</span>
                   </button>
                 </div>
 
-                <pre className="m-0 max-h-36 overflow-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                  {activeSnippet}
+                <pre
+                  data-snippet-preview="true"
+                  className="m-0 max-h-36 overflow-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]"
+                >
+                  {displayedSnippet}
                 </pre>
               </div>
 
@@ -1959,7 +2018,7 @@ export function AssetIngestView({
                         onClick={() => {
                           const targetLine = connData.line_id;
                           const targetDev = connData.device_id;
-                          setConnModalOpen(false);
+                          closeConnectionModal();
                           onJumpToMonitor(targetLine, targetDev);
                         }}
                       >

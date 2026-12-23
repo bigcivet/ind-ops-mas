@@ -138,11 +138,26 @@ export function App() {
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const userTriggerRef = useRef<HTMLButtonElement | null>(null);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
+  const userMenuFocusRafRef = useRef<number | null>(null);
   const userMenuId = useId();
 
+  const authRef = useRef<AuthState>(auth);
   const globalSyncInFlightRef = useRef<boolean>(false);
   const globalAbortRef = useRef<AbortController | null>(null);
   const unauthorizedNotifiedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    authRef.current = auth;
+  }, [auth]);
+
+  useEffect(() => {
+    return () => {
+      if (userMenuFocusRafRef.current !== null) {
+        cancelAnimationFrame(userMenuFocusRafRef.current);
+        userMenuFocusRafRef.current = null;
+      }
+    };
+  }, []);
 
   const abortGlobalSync = useCallback((targetController?: AbortController | null) => {
     const current = globalAbortRef.current;
@@ -218,25 +233,33 @@ export function App() {
     };
   }, []);
 
-  // Register global 401 handler (deduplicated toast + immediate return to login)
+  // Register global 401 handler (deduplicated toast outside state updater + clear stale capsule)
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      const currentAuth = authRef.current;
       abortGlobalSync();
       setUserMenuOpen(false);
-      setAuth((prev) => {
-        if (!prev.authRequired) return prev;
-        if (!unauthorizedNotifiedRef.current) {
-          unauthorizedNotifiedRef.current = true;
-          toast.warning("登录会话已过期或失效，请重新登录。");
-        }
-        return {
-          ...prev,
-          checking: false,
-          authenticated: false,
-          user: null,
-          permissions: [],
-        };
-      });
+
+      if (!currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
+        return;
+      }
+
+      if (!unauthorizedNotifiedRef.current) {
+        unauthorizedNotifiedRef.current = true;
+        toast.warning(
+          currentAuth.authRequired
+            ? "登录会话已过期或失效，请重新登录。"
+            : "当前登录会话已失效，已切换回本地模式。",
+        );
+      }
+
+      setAuth((prev) => ({
+        ...prev,
+        checking: false,
+        authenticated: false,
+        user: null,
+        permissions: [],
+      }));
     });
     return () => {
       setUnauthorizedHandler(null);
@@ -366,8 +389,13 @@ export function App() {
 
   const closeUserMenu = useCallback((restoreFocus = false) => {
     setUserMenuOpen(false);
+    if (userMenuFocusRafRef.current !== null) {
+      cancelAnimationFrame(userMenuFocusRafRef.current);
+      userMenuFocusRafRef.current = null;
+    }
     if (restoreFocus) {
-      requestAnimationFrame(() => {
+      userMenuFocusRafRef.current = requestAnimationFrame(() => {
+        userMenuFocusRafRef.current = null;
         userTriggerRef.current?.focus();
       });
     }
@@ -439,6 +467,8 @@ export function App() {
       setUserMenuOpen(false);
       setLoggingOut(false);
       setPendingApprovals(0);
+      setCollabDraft({ deviceId: "cnc-01", query: "" });
+      setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
       setActiveTab("home");
       setAuth((prev) => ({
         ...prev,
@@ -871,6 +901,7 @@ export function App() {
             )}
             {activeTab === "monitor" && (
               <DashboardView
+                userRole={effectiveRole}
                 initialLineFilter={monitorTarget.lineId}
                 initialDeviceId={monitorTarget.deviceId}
                 initialSelectSeq={monitorTarget.seq}
@@ -899,7 +930,16 @@ export function App() {
               />
             )}
             {activeTab === "users" && effectiveRole === "admin" && (
-              <UsersView currentUser={auth.user} />
+              <UsersView
+                currentUser={auth.user}
+                onCurrentUserUpdated={(updated) =>
+                  setAuth((prev) =>
+                    prev.user && prev.user.user_id === updated.user_id
+                      ? { ...prev, user: updated }
+                      : prev,
+                  )
+                }
+              />
             )}
           </motion.div>
         </AnimatePresence>

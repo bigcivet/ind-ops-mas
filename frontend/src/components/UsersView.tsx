@@ -31,6 +31,7 @@ import { Switch } from "./ui/switch";
 
 interface UsersViewProps {
   currentUser: UserItem | null;
+  onCurrentUserUpdated?: (updated: UserItem) => void;
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$/;
@@ -62,7 +63,7 @@ function getRoleMeta(role: UserRole) {
     : ROLE_META.viewer;
 }
 
-export function UsersView({ currentUser }: UsersViewProps) {
+export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps) {
   const [users, setUsers] = useState<UserItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -214,6 +215,9 @@ export function UsersView({ currentUser }: UsersViewProps) {
           is_active: editingSelf ? undefined : activeInput,
           password: passwordInput ? passwordInput : undefined,
         });
+        if (editingSelf) {
+          onCurrentUserUpdated?.(updated);
+        }
         toast.success(`已更新账号 ${updated.username}`);
         setModalMode(null);
         await loadUsers(false);

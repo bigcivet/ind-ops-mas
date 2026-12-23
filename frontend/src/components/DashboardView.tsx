@@ -16,6 +16,7 @@ import type {
   DeviceStatus,
   ProductionLineItem,
   TelemetryPoint,
+  UserRole,
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
 import { NumberTicker } from "./fx/NumberTicker";
@@ -23,6 +24,7 @@ import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 
 interface DashboardViewProps {
+  userRole: UserRole;
   initialLineFilter?: string | null;
   initialDeviceId?: string | null;
   initialSelectSeq?: number;
@@ -49,6 +51,14 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
   warning: 1,
   info: 2,
 };
+
+function getOwn<T>(
+  map: Record<string, T>,
+  key: string | null | undefined,
+): T | undefined {
+  if (!key) return undefined;
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
 
 function sortTelemetryAsc(records: TelemetryPoint[]): TelemetryPoint[] {
   return [...records].sort((a, b) => {
@@ -202,6 +212,7 @@ function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps)
 }
 
 export function DashboardView({
+  userRole,
   initialLineFilter,
   initialDeviceId,
   initialSelectSeq,
@@ -209,6 +220,7 @@ export function DashboardView({
   onJumpToMcp,
   onJumpToAssets,
 }: DashboardViewProps) {
+  const canDiagnose = userRole === "admin" || userRole === "operator";
   const { theme } = useTheme();
   const [productionLines, setProductionLines] = useState<ProductionLineItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
@@ -232,6 +244,7 @@ export function DashboardView({
 
   const selectedDeviceIdRef = useRef<string | null>(null);
   const overviewAbortRef = useRef<AbortController | null>(null);
+  const sparklinesAbortRef = useRef<AbortController | null>(null);
   const silentInFlightRef = useRef<boolean>(false);
   const silentAbortRef = useRef<AbortController | null>(null);
   const silentTickRef = useRef<number>(0);
@@ -252,34 +265,55 @@ export function DashboardView({
   const fetchSparklinesForDevices = useCallback(
     async (
       deviceList: DeviceItem[],
-      signal?: AbortSignal,
+      parentSignal?: AbortSignal,
       skipDeviceId?: string | null,
     ) => {
       const targets = deviceList.filter((d) => d.device_id !== skipDeviceId);
       if (targets.length === 0) return;
 
-      const settled = await Promise.allSettled(
-        targets.map((dev) =>
-          apiClient.getDeviceTelemetry(dev.device_id, {
-            limit: SPARKLINE_LIMIT,
-            signal,
-          }),
-        ),
-      );
-      if (signal?.aborted) return;
+      sparklinesAbortRef.current?.abort();
+      const controller = new AbortController();
+      sparklinesAbortRef.current = controller;
 
-      const patch: Record<string, TelemetryPoint[]> = {};
-      let updated = false;
-      for (const res of settled) {
-        if (res.status === "fulfilled") {
-          patch[res.value.device_id] = sortTelemetryAsc(res.value.records).slice(
-            -SPARKLINE_LIMIT,
-          );
-          updated = true;
+      const onParentAbort = () => controller.abort();
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          controller.abort();
+        } else {
+          parentSignal.addEventListener("abort", onParentAbort, { once: true });
         }
       }
-      if (updated) {
-        setSparklinesByDevice((prev) => ({ ...prev, ...patch }));
+
+      try {
+        if (controller.signal.aborted) return;
+        const settled = await Promise.allSettled(
+          targets.map((dev) =>
+            apiClient.getDeviceTelemetry(dev.device_id, {
+              limit: SPARKLINE_LIMIT,
+              signal: controller.signal,
+            }),
+          ),
+        );
+        if (controller.signal.aborted || sparklinesAbortRef.current !== controller) return;
+
+        const patch: Record<string, TelemetryPoint[]> = {};
+        let updated = false;
+        for (const res of settled) {
+          if (res.status === "fulfilled") {
+            patch[res.value.device_id] = sortTelemetryAsc(res.value.records).slice(
+              -SPARKLINE_LIMIT,
+            );
+            updated = true;
+          }
+        }
+        if (updated) {
+          setSparklinesByDevice((prev) => ({ ...prev, ...patch }));
+        }
+      } finally {
+        parentSignal?.removeEventListener("abort", onParentAbort);
+        if (sparklinesAbortRef.current === controller) {
+          sparklinesAbortRef.current = null;
+        }
       }
     },
     [],
@@ -371,6 +405,8 @@ export function DashboardView({
     return () => {
       overviewAbortRef.current?.abort();
       overviewAbortRef.current = null;
+      sparklinesAbortRef.current?.abort();
+      sparklinesAbortRef.current = null;
     };
   }, [fetchOverview]);
 
@@ -416,6 +452,8 @@ export function DashboardView({
       silentAbortRef.current?.abort();
       silentAbortRef.current = null;
       silentInFlightRef.current = false;
+      sparklinesAbortRef.current?.abort();
+      sparklinesAbortRef.current = null;
       return;
     }
 
@@ -509,6 +547,8 @@ export function DashboardView({
           silentInFlightRef.current = false;
           current.abort();
         }
+        sparklinesAbortRef.current?.abort();
+        sparklinesAbortRef.current = null;
       } else if (document.visibilityState === "visible") {
         void runSilentSync();
       }
@@ -523,6 +563,8 @@ export function DashboardView({
       silentAbortRef.current = null;
       silentInFlightRef.current = false;
       current?.abort();
+      sparklinesAbortRef.current?.abort();
+      sparklinesAbortRef.current = null;
     };
   }, [fetchSparklinesForDevices, liveEnabled]);
 
@@ -709,9 +751,9 @@ export function DashboardView({
               <div className="space-y-0.5">
                 {filteredDevices.map((dev) => {
                   const isSelected = dev.device_id === selectedDeviceId;
-                  const st = STATUS_DOT[dev.status];
+                  const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                   const score = dev.latest_health_score;
-                  const sparkPoints = sparklinesByDevice[dev.device_id] ?? [];
+                  const sparkPoints = getOwn(sparklinesByDevice, dev.device_id) ?? [];
                   const latestPoint =
                     sparkPoints.length > 0
                       ? sparkPoints[sparkPoints.length - 1]
@@ -851,10 +893,12 @@ export function DashboardView({
                     <span
                       className={cn(
                         "h-1.5 w-1.5 rounded-full",
-                        STATUS_DOT[selectedDevice.status].dot,
+                        (getOwn(STATUS_DOT, selectedDevice.status) ?? STATUS_DOT.running).dot,
                       )}
                     />
-                    <span>{STATUS_DOT[selectedDevice.status].label}</span>
+                    <span>
+                      {(getOwn(STATUS_DOT, selectedDevice.status) ?? STATUS_DOT.running).label}
+                    </span>
                     <span>·</span>
                     <span>{selectedDevice.device_id}</span>
                     <span>·</span>
@@ -883,12 +927,16 @@ export function DashboardView({
                 <RippleButton
                   variant="apple"
                   size="sm"
-                  onClick={() =>
+                  disabled={!canDiagnose}
+                  data-monitor-diagnose-btn="true"
+                  title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
+                  onClick={() => {
+                    if (!canDiagnose) return;
                     onJumpToCollaborate(
                       selectedDevice.device_id,
                       `${selectedDevice.device_id}（${selectedDevice.name}）实时状态与遥测异常排查，请检索 SOP 规程并给出处置或工单建议`,
-                    )
-                  }
+                    );
+                  }}
                 >
                   <span>诊断此设备</span>
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -964,13 +1012,17 @@ export function DashboardView({
                         <RippleButton
                           variant="ghost"
                           size="xs"
+                          disabled={!canDiagnose}
+                          data-alert-diagnose-btn={alert.alert_id}
+                          title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
                           className="shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          onClick={() =>
+                          onClick={() => {
+                            if (!canDiagnose) return;
                             onJumpToCollaborate(
                               alert.device_id,
                               `${alert.device_id} 触发 ${alert.category} 告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
-                            )
-                          }
+                            );
+                          }}
                         >
                           <span>排查</span>
                           <ArrowRight className="h-3 w-3" />

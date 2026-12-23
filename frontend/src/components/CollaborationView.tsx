@@ -527,7 +527,7 @@ export function CollaborationView({
 
   const openPresetsMenu = useCallback(
     (initialIdx = 0) => {
-      if (running) return;
+      if (running || !canRun) return;
       setActivePresetIdx(Math.max(0, Math.min(initialIdx, PRESET_PROMPTS.length - 1)));
       const triggerEl = presetTriggerRef.current;
       if (triggerEl) {
@@ -549,8 +549,14 @@ export function CollaborationView({
       }
       setPresetsOpen(true);
     },
-    [running],
+    [canRun, running],
   );
+
+  useEffect(() => {
+    if (!canRun && presetsOpen) {
+      setPresetsOpen(false);
+    }
+  }, [canRun, presetsOpen]);
 
   const handleSelectPreset = useCallback(
     (preset: (typeof PRESET_PROMPTS)[number]) => {
@@ -623,7 +629,7 @@ export function CollaborationView({
   }, [activePresetIdx, closePresetsMenu, handleSelectPreset, presetsOpen]);
 
   const handlePresetTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (running || presetsOpen) return;
+    if (running || !canRun || presetsOpen) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       openPresetsMenu(e.key === "ArrowDown" ? 0 : PRESET_PROMPTS.length - 1);
@@ -699,7 +705,7 @@ export function CollaborationView({
                 <motion.button
                   ref={presetTriggerRef}
                   type="button"
-                  disabled={running}
+                  disabled={running || !canRun}
                   whileTap={{ scale: 0.92 }}
                   aria-label={presetsOpen ? "收起快捷故障场景" : "展开快捷故障场景"}
                   aria-haspopup="menu"
@@ -739,7 +745,7 @@ export function CollaborationView({
                   value={deviceId}
                   options={deviceOptions}
                   onChange={setDeviceId}
-                  disabled={running}
+                  disabled={running || !canRun}
                   mono
                 />
 
@@ -748,7 +754,7 @@ export function CollaborationView({
                   value={mode}
                   options={modeOptions}
                   onChange={(v) => setMode(v as RunMode)}
-                  disabled={running}
+                  disabled={running || !canRun}
                 />
 
                 <GhostSelect
@@ -756,7 +762,7 @@ export function CollaborationView({
                   value={String(maxSteps)}
                   options={stepOptions}
                   onChange={(v) => setMaxSteps(Number(v))}
-                  disabled={running}
+                  disabled={running || !canRun}
                   mono
                   className="hidden sm:inline-flex"
                 />
@@ -904,7 +910,7 @@ export function CollaborationView({
                 role="button"
                 tabIndex={0}
                 onClick={() => {
-                  if (topAlert) {
+                  if (topAlert && canRun) {
                     const q = `${topAlert.device_id} 触发 ${topAlert.category} 告警（${topAlert.message}），请协同诊断根因、检索 SOP 并起草维修工单`;
                     setDeviceId(topAlert.device_id);
                     setQuery(q);
@@ -937,7 +943,7 @@ export function CollaborationView({
                   {topAlert ? topAlert.message : "全部设备处于安全阈值内"}
                 </p>
                 <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
-                  <span>{topAlert ? "一键诊断" : "查看监控"}</span>
+                  <span>{topAlert ? (canRun ? "一键诊断" : "查看监控") : "查看监控"}</span>
                   <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
                 </span>
               </div>
