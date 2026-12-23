@@ -15,6 +15,7 @@ import {
   BookOpen,
   ChevronDown,
   Cpu,
+  KeyRound,
   LogOut,
   Moon,
   ShieldCheck,
@@ -36,6 +37,7 @@ import { AssetIngestView } from "./components/AssetIngestView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
 import { KnowledgeView } from "./components/KnowledgeView";
+import { LlmConfigModal } from "./components/LlmConfigModal";
 import { LoginView } from "./components/LoginView";
 import { McpServersView } from "./components/McpServersView";
 import { UsersView } from "./components/UsersView";
@@ -149,6 +151,7 @@ export function App() {
   // User Portal Menu state (0px layout shift)
   const [userMenuOpen, setUserMenuOpen] = useState<boolean>(false);
   const [userMenuCoords, setUserMenuCoords] = useState<FloatingCoords | null>(null);
+  const [llmModalOpen, setLlmModalOpen] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const userTriggerRef = useRef<HTMLButtonElement | null>(null);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
@@ -253,6 +256,7 @@ export function App() {
       const currentAuth = authRef.current;
       abortGlobalSync();
       setUserMenuOpen(false);
+      setLlmModalOpen(false);
 
       if (!currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
         return;
@@ -479,6 +483,7 @@ export function App() {
       clearAuthToken();
       abortGlobalSync();
       setUserMenuOpen(false);
+      setLlmModalOpen(false);
       setLoggingOut(false);
       setPendingApprovals(0);
       setCollabDraft({ deviceId: "cnc-01", query: "" });
@@ -604,6 +609,22 @@ export function App() {
               ? `MCP ${enabledMcpCount}/${totalMcpCount}`
               : "在线";
 
+  const activeModelDisplay =
+    healthError
+      ? "未连接"
+      : health === null
+        ? "检测中"
+        : health.offline_fallback
+          ? "离线规则"
+          : health.llm_model?.trim() || "在线 LLM";
+
+  const activeSourceLabel =
+    health?.llm_source === "custom"
+      ? "自定义热配置"
+      : health?.llm_source === "env"
+        ? ".env 默认"
+        : "离线规则兜底";
+
   const roleUi = getRoleDisplay(effectiveRole);
 
   return (
@@ -683,8 +704,20 @@ export function App() {
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  aria-label="查看系统与 MCP 实时运行状态"
-                  onClick={() => setStatusOpen((v) => !v)}
+                  data-status-pill="true"
+                  aria-label={
+                    effectiveRole === "admin"
+                      ? "查看系统运行状态或打开大模型热配置"
+                      : "查看系统与 MCP 实时运行状态"
+                  }
+                  onClick={() => {
+                    if (effectiveRole === "admin") {
+                      setStatusOpen(false);
+                      setLlmModalOpen(true);
+                    } else {
+                      setStatusOpen((v) => !v);
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
                   <span className="relative flex h-1.5 w-1.5">
@@ -705,7 +738,7 @@ export function App() {
                   <span className="tabular-nums">{statusPillLabel}</span>
                 </button>
               </TooltipTrigger>
-              <TooltipContent side="bottom" align="end" className="w-56 p-3">
+              <TooltipContent side="bottom" align="end" className="w-64 p-3">
                 <div className="space-y-2 text-[11px]">
                   <div className="flex items-center justify-between">
                     <span className="text-[var(--text-muted)]">SQLite 数据层</span>
@@ -729,11 +762,17 @@ export function App() {
                         : `${enabledMcpCount}/${totalMcpCount} 在线`}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[var(--text-muted)]">协同推理引擎</span>
-                    <span className="font-medium text-[var(--text-primary)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[var(--text-muted)]">当前生效模型</span>
+                    <span className="truncate font-mono font-medium text-[var(--text-primary)]">
+                      {activeModelDisplay}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[var(--text-muted)]">推理引擎模式</span>
+                    <span className="font-medium text-[var(--text-secondary)]">
                       {llmRuntimeState === "online"
-                        ? "在线 LLM"
+                        ? activeSourceLabel
                         : llmRuntimeState === "offline_fallback"
                           ? "离线规则兜底"
                           : llmRuntimeState === "degraded"
@@ -743,6 +782,11 @@ export function App() {
                               : "检测中"}
                     </span>
                   </div>
+                  {effectiveRole === "admin" && (
+                    <div className="border-t border-[var(--glass-hairline)] pt-2 text-[10.5px] text-sky-600 dark:text-sky-400">
+                      点击状态徽标可打开大模型 API Key 热配置
+                    </div>
+                  )}
                 </div>
               </TooltipContent>
             </Tooltip>
@@ -883,7 +927,27 @@ export function App() {
                   </p>
                 </div>
 
-                <div className="mt-3 border-t border-[var(--glass-hairline)] pt-2.5">
+                <div className="mt-3 space-y-1 border-t border-[var(--glass-hairline)] pt-2.5">
+                  {effectiveRole === "admin" && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-open-llm-config-menu="true"
+                      onClick={() => {
+                        closeUserMenu(false);
+                        setLlmModalOpen(true);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <KeyRound className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                        <span className="truncate">大模型与 API Key 配置</span>
+                      </span>
+                      <span className="shrink-0 rounded-md border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] max-w-[78px] truncate">
+                        {activeModelDisplay}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -974,6 +1038,9 @@ export function App() {
               <McpServersView
                 userRole={effectiveRole}
                 onStatusChanged={() => void refreshGlobalStatus({ force: true })}
+                onOpenLlmConfig={
+                  effectiveRole === "admin" ? () => setLlmModalOpen(true) : undefined
+                }
               />
             )}
             {activeTab === "users" && effectiveRole === "admin" && (
@@ -991,6 +1058,14 @@ export function App() {
           </motion.div>
         </AnimatePresence>
       </main>
+
+      {effectiveRole === "admin" && (
+        <LlmConfigModal
+          open={llmModalOpen}
+          onOpenChange={setLlmModalOpen}
+          onConfigUpdated={() => void refreshGlobalStatus({ force: true })}
+        />
+      )}
 
       {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Responsive 6/7 Cols, Zero Overflow) */}
       <nav

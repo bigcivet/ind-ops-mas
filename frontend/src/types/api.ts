@@ -20,9 +20,21 @@ export type ApprovalStatus = "pending" | "approved" | "rejected";
 export type ApprovalActionType =
   | "draft_workorder"
   | "request_status_change"
-  | "request_shutdown_advice";
+  | "request_shutdown_advice"
+  | "external_mcp_write";
 
 export type McpServerName = "telemetry-mcp" | "knowledge-mcp" | "workorder-mcp";
+export type McpTransportType = "streamable_http" | "http_jsonrpc" | "sse";
+export type McpPermissionMode = "read_only" | "hitl_write";
+export type McpHealthStatus = "unknown" | "online" | "error";
+export type LlmProvider =
+  | "deepseek"
+  | "qwen"
+  | "openai"
+  | "siliconflow"
+  | "ollama"
+  | "custom";
+export type LlmConfigSource = "custom" | "env" | "offline";
 export type AgentRole = "coordinator" | "diagnostics" | "operations";
 export type RunMode = "multi_agent" | "single_agent" | "offline_rule";
 
@@ -41,6 +53,9 @@ export interface HealthResponse {
   db_ok: boolean;
   mqtt_connected: boolean;
   mcp_servers_enabled: Record<string, boolean>;
+  llm_provider?: string | null;
+  llm_model?: string | null;
+  llm_source?: LlmConfigSource | null;
   timestamp: string;
 }
 
@@ -104,7 +119,7 @@ export interface AlertListResponse {
 
 export interface ToolInvocationRecord {
   trace_id: string;
-  server_name: McpServerName;
+  server_name: McpServerName | string;
   tool_name: string;
   caller_agent: AgentRole;
   arguments: Record<string, unknown>;
@@ -228,12 +243,30 @@ export interface ApprovalDecisionResponse {
   executed_effect?: string | null;
 }
 
+export interface McpDiscoveredToolItem {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
 export interface McpServerStatusItem {
-  server_name: McpServerName;
+  server_name: McpServerName | string;
   enabled: boolean;
   access_level: "read_only" | "read_write_guarded";
   tools: string[];
   description: string;
+  is_builtin: boolean;
+  display_name?: string | null;
+  transport: "builtin" | McpTransportType;
+  endpoint_url?: string | null;
+  permission_mode?: McpPermissionMode | null;
+  auth_configured: boolean;
+  auth_header_name?: string | null;
+  auth_token_mask: string;
+  discovered_tools: McpDiscoveredToolItem[];
+  last_health_status: McpHealthStatus;
+  last_health_message: string;
+  last_checked_at?: string | null;
 }
 
 export interface McpServerListResponse {
@@ -242,10 +275,100 @@ export interface McpServerListResponse {
 }
 
 export interface McpServerToggleResponse {
-  server_name: McpServerName;
+  server_name: McpServerName | string;
   enabled: boolean;
   tools: string[];
   updated_at: string;
+}
+
+export interface CustomMcpServerCreateRequest {
+  server_name: string;
+  display_name: string;
+  description?: string;
+  transport: McpTransportType;
+  endpoint_url: string;
+  permission_mode: McpPermissionMode;
+  auth_header_name?: string;
+  auth_token?: string | null;
+  enabled?: boolean;
+}
+
+export interface CustomMcpServerUpdateRequest {
+  display_name?: string | null;
+  description?: string | null;
+  transport?: McpTransportType | null;
+  endpoint_url?: string | null;
+  permission_mode?: McpPermissionMode | null;
+  auth_header_name?: string | null;
+  auth_token?: string | null;
+  clear_auth_token?: boolean;
+  enabled?: boolean | null;
+}
+
+export interface CustomMcpServerDeleteResponse {
+  ok: true;
+  deleted_server_name: string;
+}
+
+export interface McpServerTestResponse {
+  server_name: string;
+  ok: boolean;
+  status: McpHealthStatus;
+  latency_ms: number;
+  discovered_tools: McpDiscoveredToolItem[];
+  message: string;
+  checked_at: string;
+}
+
+export interface LlmProviderPreset {
+  provider: LlmProvider;
+  label: string;
+  default_base_url: string;
+  default_model: string;
+  requires_api_key: boolean;
+  description: string;
+}
+
+export interface LlmConfigResponse {
+  source: LlmConfigSource;
+  provider: LlmProvider;
+  base_url: string;
+  model: string;
+  timeout_seconds: number;
+  enabled: boolean;
+  offline_fallback: boolean;
+  has_api_key: boolean;
+  api_key_mask: string;
+  updated_by?: string | null;
+  updated_at?: string | null;
+  presets: LlmProviderPreset[];
+}
+
+export interface LlmConfigUpdateRequest {
+  provider: LlmProvider;
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+  timeout_seconds?: number;
+  enabled?: boolean;
+}
+
+export interface LlmConfigTestRequest {
+  provider?: LlmProvider | null;
+  base_url?: string | null;
+  model?: string | null;
+  api_key?: string | null;
+  timeout_seconds?: number | null;
+}
+
+export interface LlmConfigTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  provider: LlmProvider;
+  model: string;
+  status_code?: number | null;
+  message: string;
 }
 
 // ---------------------------------------------------------------------------
