@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
@@ -18,6 +28,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient } from "../api/client";
+import {
+  computeFloatingCoords,
+  isTriggerOutsideViewport,
+  type FloatingCoords,
+} from "../lib/floating";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AgentRole,
@@ -209,7 +224,12 @@ export function CollaborationView({
   const [mode, setMode] = useState<RunMode>("multi_agent");
   const [maxSteps, setMaxSteps] = useState<number>(6);
   const [presetsOpen, setPresetsOpen] = useState<boolean>(false);
+  const [presetCoords, setPresetCoords] = useState<FloatingCoords | null>(null);
+  const [activePresetIdx, setActivePresetIdx] = useState<number>(0);
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
+  const presetTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const presetMenuRef = useRef<HTMLDivElement | null>(null);
+  const presetMenuId = useId();
 
   const [running, setRunning] = useState<boolean>(false);
   const [errorState, setErrorState] = useState<{ code?: string; message: string } | null>(
@@ -384,6 +404,144 @@ export function CollaborationView({
     setExpandedTools((prev) => ({ ...prev, [toolKey]: !prev[toolKey] }));
   };
 
+  const updatePresetPosition = useCallback(() => {
+    const triggerEl = presetTriggerRef.current;
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    if (isTriggerOutsideViewport(rect)) {
+      setPresetsOpen(false);
+      return;
+    }
+    const measuredWidth = presetMenuRef.current?.offsetWidth || 320;
+    const measuredHeight = presetMenuRef.current?.offsetHeight || 244;
+    setPresetCoords(
+      computeFloatingCoords({
+        triggerRect: rect,
+        menuWidth: measuredWidth,
+        menuHeight: measuredHeight,
+        align: "left",
+        gap: 8,
+        viewportPadding: 8,
+        maxMenuHeight: 320,
+        minMenuWidth: 280,
+      }),
+    );
+  }, []);
+
+  const closePresetsMenu = useCallback((restoreFocus = false) => {
+    setPresetsOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        presetTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  const openPresetsMenu = useCallback(
+    (initialIdx = 0) => {
+      if (running) return;
+      setActivePresetIdx(Math.max(0, Math.min(initialIdx, PRESET_PROMPTS.length - 1)));
+      const triggerEl = presetTriggerRef.current;
+      if (triggerEl) {
+        const rect = triggerEl.getBoundingClientRect();
+        if (!isTriggerOutsideViewport(rect)) {
+          setPresetCoords(
+            computeFloatingCoords({
+              triggerRect: rect,
+              menuWidth: 320,
+              menuHeight: 244,
+              align: "left",
+              gap: 8,
+              viewportPadding: 8,
+              maxMenuHeight: 320,
+              minMenuWidth: 280,
+            }),
+          );
+        }
+      }
+      setPresetsOpen(true);
+    },
+    [running],
+  );
+
+  const handleSelectPreset = useCallback(
+    (preset: (typeof PRESET_PROMPTS)[number]) => {
+      setDeviceId(preset.deviceId);
+      setQuery(preset.query);
+      closePresetsMenu(false);
+    },
+    [closePresetsMenu],
+  );
+
+  useLayoutEffect(() => {
+    if (!presetsOpen) return;
+    updatePresetPosition();
+    const rafId = requestAnimationFrame(updatePresetPosition);
+    window.addEventListener("resize", updatePresetPosition);
+    window.addEventListener("scroll", updatePresetPosition, true);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", updatePresetPosition);
+      window.removeEventListener("scroll", updatePresetPosition, true);
+    };
+  }, [presetsOpen, updatePresetPosition]);
+
+  useEffect(() => {
+    if (!presetsOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        presetTriggerRef.current?.contains(target) ||
+        presetMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closePresetsMenu(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closePresetsMenu(true);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActivePresetIdx((prev) => (prev + 1) % PRESET_PROMPTS.length);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActivePresetIdx(
+          (prev) => (prev - 1 + PRESET_PROMPTS.length) % PRESET_PROMPTS.length,
+        );
+      } else if (e.key === "Enter" || e.key === " ") {
+        const activeEl = document.activeElement;
+        if (
+          activeEl === presetTriggerRef.current ||
+          (activeEl && presetMenuRef.current?.contains(activeEl))
+        ) {
+          e.preventDefault();
+          const chosen = PRESET_PROMPTS[activePresetIdx];
+          if (chosen) handleSelectPreset(chosen);
+        }
+      } else if (e.key === "Tab") {
+        closePresetsMenu(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [activePresetIdx, closePresetsMenu, handleSelectPreset, presetsOpen]);
+
+  const handlePresetTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (running || presetsOpen) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      openPresetsMenu(e.key === "ArrowDown" ? 0 : PRESET_PROMPTS.length - 1);
+    }
+  };
+
   const isHomeIdle = !activeRun && !running;
 
   return (
@@ -427,7 +585,10 @@ export function CollaborationView({
           PRISMATIC COMMAND BOX WITH FRAMELESS GHOST SELECTORS
          ================================================================ */}
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-        <div className="prismatic-composer relative rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]">
+        <div
+          data-composer-shell="true"
+          className="prismatic-composer relative rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]"
+        >
           {/* Clipped Soft Prismatic Bottom Dispersion Glow */}
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
             <div aria-hidden="true" className="prismatic-bottom-aura" />
@@ -443,47 +604,29 @@ export function CollaborationView({
               className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
 
-            {/* Gooey Preset Drawer inside Composer */}
-            <AnimatePresence initial={false}>
-              {presetsOpen && (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: "auto" }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.2, ease: EASE }}
-                  className="overflow-hidden"
-                >
-                  <div className="flex flex-wrap gap-1.5 pt-2 pb-3">
-                    {PRESET_PROMPTS.map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => {
-                          setDeviceId(preset.deviceId);
-                          setQuery(preset.query);
-                          setPresetsOpen(false);
-                        }}
-                        className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
             {/* Clean Bottom Composer Bar (Claude / Linear Ghost Selectors) */}
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-2">
               <div className="flex items-center gap-2">
                 <motion.button
+                  ref={presetTriggerRef}
                   type="button"
+                  disabled={running}
                   whileTap={{ scale: 0.92 }}
                   aria-label={presetsOpen ? "收起快捷故障场景" : "展开快捷故障场景"}
+                  aria-haspopup="menu"
                   aria-expanded={presetsOpen}
+                  aria-controls={presetsOpen ? presetMenuId : undefined}
                   data-preset-toggle="true"
-                  onClick={() => setPresetsOpen((v) => !v)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  onClick={() => {
+                    if (presetsOpen) closePresetsMenu(false);
+                    else openPresetsMenu();
+                  }}
+                  onKeyDown={handlePresetTriggerKeyDown}
+                  className={cn(
+                    "flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:pointer-events-none disabled:opacity-45",
+                    presetsOpen &&
+                      "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+                  )}
                 >
                   <motion.span
                     animate={{ rotate: presetsOpen ? 45 : 0 }}
@@ -507,6 +650,7 @@ export function CollaborationView({
                   value={deviceId}
                   options={deviceOptions}
                   onChange={setDeviceId}
+                  disabled={running}
                   mono
                 />
 
@@ -515,6 +659,7 @@ export function CollaborationView({
                   value={mode}
                   options={modeOptions}
                   onChange={(v) => setMode(v as RunMode)}
+                  disabled={running}
                 />
 
                 <GhostSelect
@@ -522,8 +667,9 @@ export function CollaborationView({
                   value={String(maxSteps)}
                   options={stepOptions}
                   onChange={(v) => setMaxSteps(Number(v))}
+                  disabled={running}
                   mono
-                  className="hidden sm:inline-block"
+                  className="hidden sm:inline-flex"
                 />
 
                 <RippleButton
@@ -566,6 +712,78 @@ export function CollaborationView({
           </div>
         )}
       </form>
+
+      {/* Floating Portal Menu for "+" Quick Fault Presets (Zero Composer Layout Shift) */}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {presetsOpen && presetCoords && (
+              <motion.div
+                ref={presetMenuRef}
+                id={presetMenuId}
+                role="menu"
+                aria-label="快捷故障场景"
+                data-preset-menu="true"
+                data-side={presetCoords.side}
+                initial={{
+                  opacity: 0,
+                  y: presetCoords.side === "bottom" ? -4 : 4,
+                  scale: 0.98,
+                }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{
+                  opacity: 0,
+                  y: presetCoords.side === "bottom" ? -4 : 4,
+                  scale: 0.98,
+                }}
+                transition={{ duration: 0.14, ease: EASE }}
+                style={{
+                  position: "fixed",
+                  left: presetCoords.left,
+                  top: presetCoords.top,
+                  bottom: presetCoords.bottom,
+                  minWidth: presetCoords.minWidth,
+                  maxHeight: presetCoords.maxHeight,
+                  transformOrigin:
+                    presetCoords.side === "bottom" ? "top left" : "bottom left",
+                }}
+                className="liquid-popover fixed z-50 w-[min(340px,calc(100vw-16px))] overflow-y-auto rounded-2xl p-1.5"
+              >
+                <div className="px-2.5 pt-1 pb-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[var(--text-muted)]">
+                  快捷故障场景
+                </div>
+                <div className="space-y-0.5">
+                  {PRESET_PROMPTS.map((preset, idx) => {
+                    const highlighted = idx === activePresetIdx;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        data-highlighted={highlighted ? "true" : undefined}
+                        onMouseEnter={() => setActivePresetIdx(idx)}
+                        onClick={() => handleSelectPreset(preset)}
+                        className={cn(
+                          "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer focus:outline-none",
+                          highlighted
+                            ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]",
+                        )}
+                      >
+                        <span className="truncate font-medium">{preset.label}</span>
+                        <span className="shrink-0 rounded-md border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          {preset.deviceId}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
 
       {/* ================================================================
           NAKED EDITORIAL HORIZONTAL STATS & ACTIONS ROW

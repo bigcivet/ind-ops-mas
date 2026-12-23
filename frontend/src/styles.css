@@ -159,61 +159,149 @@
 }
 
 /* ==========================================================================
-   Minimal Velvety Apple Glass Surfaces
+   Minimal Velvety Apple Glass Surfaces (inside @layer components so Tailwind
+   utilities such as fixed / absolute / z-50 / border-* always take priority)
    ========================================================================== */
 
-.liquid-glass {
-  position: relative;
-  background: var(--glass-bg);
-  backdrop-filter: blur(22px) saturate(150%);
-  -webkit-backdrop-filter: blur(22px) saturate(150%);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
-}
+@layer components {
+  .liquid-glass {
+    position: relative;
+    background: var(--glass-bg);
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
+  }
 
-.liquid-glass-elevated {
-  position: relative;
-  background: var(--glass-bg-elevated);
-  backdrop-filter: blur(26px) saturate(160%);
-  -webkit-backdrop-filter: blur(26px) saturate(160%);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
-}
+  .liquid-glass-elevated {
+    position: relative;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
+  }
 
-.liquid-glass-island {
-  position: relative;
-  background: var(--glass-bg-island);
-  backdrop-filter: blur(28px) saturate(175%);
-  -webkit-backdrop-filter: blur(28px) saturate(175%);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-island-shadow);
-}
+  .liquid-popover {
+    background: linear-gradient(180deg, #1d1d22 0%, #151519 100%);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 20px 44px -14px rgba(0, 0, 0, 0.78),
+      0 4px 14px -2px rgba(0, 0, 0, 0.42),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  }
 
-.liquid-glass-rim::before {
-  content: "";
-  position: absolute;
-  inset: 0 12% auto 12%;
-  height: 1px;
-  background: var(--glass-rim-top);
-  pointer-events: none;
-  z-index: 2;
-}
+  [data-theme="light"] .liquid-popover {
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.15),
+      0 2px 8px -2px rgba(0, 0, 0, 0.06);
+  }
 
-.liquid-pill-active {
-  background: var(--glass-pill-active);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 2px 8px -2px rgba(0, 0, 0, 0.25);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-}
+  .liquid-glass-island {
+    position: relative;
+    background: var(--glass-bg-island);
+    backdrop-filter: blur(28px) saturate(175%);
+    -webkit-backdrop-filter: blur(28px) saturate(175%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-island-shadow);
+  }
 
-[data-theme="light"] .liquid-pill-active {
-  box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.08),
-    0 0 0 1px rgba(0, 0, 0, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  .liquid-glass-rim::before {
+    content: "";
+    position: absolute;
+    inset: 0 12% auto 12%;
+    height: 1px;
+    background: var(--glass-rim-top);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .liquid-pill-active {
+    background: var(--glass-pill-active);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+      0 2px 8px -2px rgba(0, 0, 0, 0.25);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  [data-theme="light"] .liquid-pill-active {
+    box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.08),
+      0 0 0 1px rgba(0, 0, 0, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.9);
+  }
+
+  .liquid-metal-text {
+    background-image: linear-gradient(
+      112deg,
+      #71717a 0%,
+      #f4f4f5 24%,
+      #93c5fd 38%,
+      #f5d0fe 48%,
+      #ffffff 58%,
+      #a1a1aa 76%,
+      #f4f4f5 100%
+    );
+    background-size: 240% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: liquid-metal-sheen 9s ease-in-out infinite;
+  }
+
+  [data-theme="light"] .liquid-metal-text {
+    background-image: linear-gradient(
+      112deg,
+      #18181b 0%,
+      #52525b 24%,
+      #2563eb 40%,
+      #9333ea 52%,
+      #18181b 66%,
+      #71717a 84%,
+      #18181b 100%
+    );
+  }
+
+  /* Soft Prismatic Bottom Glow inspired by Libraries.dev Voice/Agent Composer (00:18-00:20) */
+  .prismatic-composer {
+    position: relative;
+    background: var(--surface-card);
+    border: 1px solid var(--glass-border-strong);
+    box-shadow: 0 28px 64px -26px rgba(0, 0, 0, 0.72),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  }
+
+  [data-theme="light"] .prismatic-composer {
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.12),
+      0 2px 8px -2px rgba(0, 0, 0, 0.04);
+  }
+
+  .prismatic-bottom-aura {
+    position: absolute;
+    inset: auto 4% -16px 4%;
+    height: 52px;
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      rgba(244, 114, 182, 0.34) 0%,
+      rgba(56, 189, 248, 0.44) 28%,
+      rgba(52, 211, 153, 0.36) 52%,
+      rgba(167, 139, 250, 0.42) 76%,
+      rgba(251, 191, 36, 0.34) 100%
+    );
+    filter: blur(26px);
+    pointer-events: none;
+    animation: prismatic-shift 8s ease-in-out infinite;
+  }
+
+  [data-theme="light"] .prismatic-bottom-aura {
+    opacity: 0.38;
+    filter: blur(28px);
+  }
 }
 
 /* ==========================================================================
-   Reference Video Craft: Liquid Metal, Prismatic Bottom Glow & Distortion Wave
+   Reference Video Craft: Keyframes
    ========================================================================== */
 
 @keyframes liquid-metal-sheen {
@@ -228,53 +316,6 @@
   }
 }
 
-.liquid-metal-text {
-  background-image: linear-gradient(
-    112deg,
-    #71717a 0%,
-    #f4f4f5 24%,
-    #93c5fd 38%,
-    #f5d0fe 48%,
-    #ffffff 58%,
-    #a1a1aa 76%,
-    #f4f4f5 100%
-  );
-  background-size: 240% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: liquid-metal-sheen 9s ease-in-out infinite;
-}
-
-[data-theme="light"] .liquid-metal-text {
-  background-image: linear-gradient(
-    112deg,
-    #18181b 0%,
-    #52525b 24%,
-    #2563eb 40%,
-    #9333ea 52%,
-    #18181b 66%,
-    #71717a 84%,
-    #18181b 100%
-  );
-}
-
-/* Soft Prismatic Bottom Glow inspired by Libraries.dev Voice/Agent Composer (00:18-00:20) */
-.prismatic-composer {
-  position: relative;
-  background: var(--surface-card);
-  border: 1px solid var(--glass-border-strong);
-  box-shadow: 0 28px 64px -26px rgba(0, 0, 0, 0.72),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
-}
-
-[data-theme="light"] .prismatic-composer {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.09);
-  box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.12),
-    0 2px 8px -2px rgba(0, 0, 0, 0.04);
-}
-
 @keyframes prismatic-shift {
   0%,
   100% {
@@ -285,29 +326,6 @@
     transform: translateX(4%) scaleX(1.06);
     opacity: 0.95;
   }
-}
-
-.prismatic-bottom-aura {
-  position: absolute;
-  inset: auto 4% -16px 4%;
-  height: 52px;
-  border-radius: 9999px;
-  background: linear-gradient(
-    90deg,
-    rgba(244, 114, 182, 0.34) 0%,
-    rgba(56, 189, 248, 0.44) 28%,
-    rgba(52, 211, 153, 0.36) 52%,
-    rgba(167, 139, 250, 0.42) 76%,
-    rgba(251, 191, 36, 0.34) 100%
-  );
-  filter: blur(26px);
-  pointer-events: none;
-  animation: prismatic-shift 8s ease-in-out infinite;
-}
-
-[data-theme="light"] .prismatic-bottom-aura {
-  opacity: 0.38;
-  filter: blur(28px);
 }
 
 /* Brief chromatic refraction shimmer wave on approval decision (00:00-00:02) */
