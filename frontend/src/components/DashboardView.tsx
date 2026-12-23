@@ -17,7 +17,6 @@ import type {
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
 import { RippleButton } from "./fx/RippleButton";
-import { Badge } from "./ui/badge";
 import { Skeleton } from "./ui/skeleton";
 
 interface DashboardViewProps {
@@ -26,12 +25,12 @@ interface DashboardViewProps {
 }
 
 const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
-  running: { label: "运行中", dot: "bg-emerald-500" },
-  idle: { label: "待机", dot: "bg-zinc-400" },
-  warning: { label: "预警", dot: "bg-amber-500" },
-  fault: { label: "故障", dot: "bg-rose-500" },
-  maintenance: { label: "维护中", dot: "bg-sky-500" },
-  offline: { label: "离线", dot: "bg-zinc-500" },
+  running: { label: "运行中", dot: "bg-emerald-500/90" },
+  idle: { label: "待机", dot: "bg-zinc-400/75" },
+  warning: { label: "预警", dot: "bg-amber-400/90" },
+  fault: { label: "故障", dot: "bg-rose-400/95" },
+  maintenance: { label: "维护中", dot: "bg-sky-400/90" },
+  offline: { label: "离线", dot: "bg-zinc-500/75" },
 };
 
 const SEVERITY_ORDER: Record<AlertSeverity, number> = {
@@ -177,12 +176,12 @@ export function DashboardView({
         </div>
       )}
 
-      {/* Apple Master-Detail Minimalist 2-Column Layout */}
+      {/* Linear / Apple Settings Master-Detail Layout */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        {/* LEFT MASTER SIDEBAR (4 Cols): macOS Settings / Apple Health Clean Device List */}
+        {/* LEFT MASTER SIDEBAR (4 Cols): Soft Surface, Neutral Tabular Scores, Crisp 6px Dot */}
         <aside className="lg:col-span-4 space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
-            <div className="inline-flex items-center gap-1 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
+            <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
               {(["all", ...lines] as const).map((line) => {
                 const active = lineFilter === line;
                 return (
@@ -215,11 +214,11 @@ export function DashboardView({
             </button>
           </div>
 
-          <div className="liquid-glass rounded-2xl p-1.5">
+          <div className="rounded-2xl border border-[var(--glass-hairline)] bg-white/75 dark:bg-white/[0.02] p-1.5 backdrop-blur-md">
             {loadingDevices && devices.length === 0 ? (
-              <div className="space-y-1.5 p-2">
+              <div className="space-y-1.5 p-1.5">
                 {[0, 1, 2, 3, 4, 5].map((i) => (
-                  <Skeleton key={i} className="h-12 rounded-xl" />
+                  <Skeleton key={i} className="h-[54px] rounded-xl" />
                 ))}
               </div>
             ) : filteredDevices.length === 0 ? (
@@ -247,41 +246,43 @@ export function DashboardView({
                       className={cn(
                         "flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                         isSelected
-                          ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--glass-subtle-bg)] hover:text-[var(--text-primary)]",
+                          ? "bg-black/[0.045] dark:bg-white/[0.06]"
+                          : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]",
                       )}
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
                         <span
                           title={st.label}
-                          className={cn("h-2 w-2 shrink-0 rounded-full", st.dot)}
+                          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", st.dot)}
                         />
                         <div className="min-w-0">
-                          <div className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                          <div
+                            className={cn(
+                              "truncate text-[13px] transition-colors",
+                              isSelected
+                                ? "font-medium text-[var(--text-primary)]"
+                                : "font-normal text-[var(--text-primary)]/90",
+                            )}
+                          >
                             {dev.name}
                           </div>
-                          <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                          <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
                             {dev.device_id}
                           </div>
                         </div>
                       </div>
 
-                      <div className="shrink-0 text-right font-mono text-xs font-medium tabular-nums">
-                        <span
-                          className={cn(
-                            score === null
-                              ? "text-[var(--text-muted)]"
-                              : score >= 80
-                                ? "text-emerald-600 dark:text-emerald-400"
-                                : score >= 60
-                                  ? "text-amber-600 dark:text-amber-400"
-                                  : "text-rose-600 dark:text-rose-400",
-                          )}
-                        >
-                          {score !== null && Number.isFinite(score)
-                            ? score.toFixed(1)
-                            : "—"}
-                        </span>
+                      <div
+                        className={cn(
+                          "shrink-0 font-mono text-xs tabular-nums transition-colors",
+                          isSelected
+                            ? "font-medium text-zinc-900 dark:text-zinc-50"
+                            : "font-normal text-zinc-600 dark:text-zinc-400",
+                        )}
+                      >
+                        {score !== null && Number.isFinite(score)
+                          ? score.toFixed(1)
+                          : "—"}
                       </div>
                     </div>
                   );
@@ -292,16 +293,16 @@ export function DashboardView({
         </aside>
 
         {/* RIGHT IMMERSIVE SINGLE-DEVICE STAGE (8 Cols) */}
-        <section className="lg:col-span-8 space-y-5">
+        <section className="lg:col-span-8">
           {selectedDevice ? (
             <div className="liquid-glass-elevated rounded-2xl p-5 sm:p-7 space-y-6">
               {/* Device Editorial Header + High-Contrast Diagnose CTA */}
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--text-muted)]">
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
                     <span
                       className={cn(
-                        "h-2 w-2 rounded-full",
+                        "h-1.5 w-1.5 rounded-full",
                         STATUS_DOT[selectedDevice.status].dot,
                       )}
                     />
@@ -331,17 +332,17 @@ export function DashboardView({
                 </RippleButton>
               </div>
 
-              {/* Clean Full-Width Recharts Curve */}
+              {/* Magazine-Grade KPI Strip + Clean Recharts Curve */}
               <TelemetryChart
                 device={selectedDevice}
                 records={telemetry}
                 loading={loadingTelemetry}
               />
 
-              {/* Current Device Alerts Only (Zero Overwhelm) */}
+              {/* Flattened Current Device Alerts (No Box-in-Box Nesting) */}
               <div className="border-t border-[var(--glass-hairline)] pt-5 space-y-3">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-[var(--text-primary)]">
+                  <span className="font-medium text-[var(--text-secondary)]">
                     当前设备告警 ({selectedDeviceAlerts.length})
                   </span>
                   {otherDeviceAlerts.length > 0 && (
@@ -350,7 +351,7 @@ export function DashboardView({
                       onClick={() => setOtherAlertsOpen((v) => !v)}
                       className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      <span>其他设备告警 ({otherDeviceAlerts.length})</span>
+                      <span>其他设备 ({otherDeviceAlerts.length})</span>
                       <ChevronDown
                         className={cn(
                           "h-3 w-3 transition-transform",
@@ -362,42 +363,41 @@ export function DashboardView({
                 </div>
 
                 {selectedDeviceAlerts.length === 0 ? (
-                  <p className="text-xs text-[var(--text-muted)]">
-                    {selectedDevice.name} 当前无未闭环告警。
+                  <p className="m-0 text-xs text-[var(--text-muted)]">
+                    {selectedDevice.name} 当前无未闭环告警，各项指标处于监控区间。
                   </p>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-[var(--glass-hairline)]">
                     {selectedDeviceAlerts.map((alert) => (
                       <div
                         key={alert.alert_id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-1 last:pb-0 text-xs"
                       >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <Badge
-                              variant={
-                                alert.severity === "critical"
-                                  ? "danger"
-                                  : alert.severity === "warning"
-                                    ? "warn"
-                                    : "info"
-                              }
-                            >
-                              {alert.severity === "critical"
-                                ? "严重"
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <span
+                            className={cn(
+                              "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
+                              alert.severity === "critical"
+                                ? "bg-rose-400"
                                 : alert.severity === "warning"
-                                  ? "预警"
-                                  : "提示"}
-                            </Badge>
-                            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                  ? "bg-amber-400"
+                                  : "bg-sky-400",
+                            )}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="m-0 leading-relaxed text-[var(--text-primary)]">
+                              {alert.message}
+                            </p>
+                            <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                               {alert.category} · {formatShortTime(alert.created_at)}
-                            </span>
+                            </div>
                           </div>
-                          <p className="m-0 text-[var(--text-primary)]">{alert.message}</p>
                         </div>
+
                         <RippleButton
-                          variant="glass"
+                          variant="ghost"
                           size="xs"
+                          className="shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                           onClick={() =>
                             onJumpToCollaborate(
                               alert.device_id,
@@ -414,21 +414,21 @@ export function DashboardView({
                 )}
 
                 {otherAlertsOpen && otherDeviceAlerts.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-[var(--glass-hairline)]">
+                  <div className="space-y-1 pt-3 border-t border-[var(--glass-hairline)]">
                     {otherDeviceAlerts.map((alert) => (
                       <button
                         key={alert.alert_id}
                         type="button"
                         onClick={() => setSelectedDeviceId(alert.device_id)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
                       >
                         <span className="truncate">
-                          <strong className="font-mono text-[var(--text-primary)]">
+                          <strong className="font-mono font-medium text-[var(--text-primary)]">
                             {alert.device_id}
                           </strong>{" "}
                           · {alert.message}
                         </span>
-                        <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
+                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
                           查看 →
                         </span>
                       </button>

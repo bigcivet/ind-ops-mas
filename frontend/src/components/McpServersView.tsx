@@ -135,15 +135,15 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
         </div>
       )}
 
-      {/* 3 Minimal Velvety Hardware Modules */}
+      {/* 3 Equal-Height Balanced Hardware Modules */}
       {loading && servers.length === 0 ? (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           {[0, 1, 2].map((i) => (
-            <Skeleton key={i} className="h-[248px] rounded-2xl" />
+            <Skeleton key={i} className="h-[268px] rounded-2xl" />
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 items-stretch">
           {servers.map((srv) => {
             const meta = SERVER_META[srv.server_name];
             const ServerIcon = meta.icon;
@@ -154,61 +154,63 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
               <div
                 key={srv.server_name}
                 className={cn(
-                  "liquid-glass-elevated flex flex-col justify-between rounded-2xl p-6 transition-opacity duration-200",
+                  "liquid-glass-elevated flex h-full flex-col rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-opacity duration-200",
                   !srv.enabled && "opacity-60",
                 )}
               >
-                <div>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)]">
-                        <ServerIcon className="h-4 w-4" />
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)]">
+                      <ServerIcon className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-sm font-semibold text-[var(--text-primary)]">
+                        {srv.server_name}
                       </div>
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-sm font-semibold text-[var(--text-primary)]">
-                          {srv.server_name}
-                        </div>
-                        <div className="text-xs text-[var(--text-muted)]">
-                          {meta.title}
-                        </div>
+                      <div className="text-xs text-[var(--text-muted)]">
+                        {meta.title}
                       </div>
                     </div>
-
-                    <Switch
-                      checked={srv.enabled}
-                      disabled={isBusy}
-                      aria-label={`切换 ${srv.server_name} 热插拔状态`}
-                      onCheckedChange={(checked) => void handleToggle(srv, checked)}
-                    />
                   </div>
 
-                  {/* Clean 1-line status + permission */}
-                  <div className="mt-4 flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                    <span
-                      className={cn(
-                        "h-1.5 w-1.5 rounded-full",
-                        srv.enabled ? "bg-emerald-500" : "bg-zinc-500",
-                      )}
-                    />
-                    <span>{srv.enabled ? "在线" : "已停用"}</span>
-                    <span className="text-[var(--text-muted)]">·</span>
-                    <span className="text-[var(--text-muted)]">
-                      {isReadOnly ? "只读权限" : "写操作人工审批"}
-                    </span>
-                  </div>
-
-                  <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
-                    {srv.description}
-                  </p>
+                  <Switch
+                    checked={srv.enabled}
+                    disabled={isBusy}
+                    aria-label={`切换 ${srv.server_name} 热插拔状态`}
+                    onCheckedChange={(checked) => void handleToggle(srv, checked)}
+                  />
                 </div>
 
-                {/* Clean Tool Chips */}
-                <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4">
-                  <div className="flex min-h-[56px] flex-wrap content-start gap-1.5">
+                {/* Clean Status + Access Level Line */}
+                <div className="mt-4 flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 rounded-full",
+                      srv.enabled ? "bg-emerald-500/90" : "bg-zinc-500",
+                    )}
+                  />
+                  <span>{srv.enabled ? "在线" : "已停用"}</span>
+                  <span className="text-[var(--text-muted)]">·</span>
+                  <span className="text-[var(--text-muted)]">
+                    {isReadOnly ? "只读权限" : "写操作人工审批"}
+                  </span>
+                </div>
+
+                <p className="mt-3 mb-5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {srv.description}
+                </p>
+
+                {/* Aligned Bottom Tools Matrix with Clear Count Header */}
+                <div className="mt-auto border-t border-[var(--glass-hairline)] pt-4">
+                  <div className="mb-2.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                    <span>暴露工具</span>
+                    <span className="font-mono tabular-nums">{srv.tools.length} 项工具</span>
+                  </div>
+                  <div className="flex min-h-[68px] flex-wrap content-start gap-1.5">
                     {srv.tools.map((tool) => (
                       <span
                         key={tool}
-                        className="rounded-lg bg-[var(--glass-code-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]"
+                        className="rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]"
                       >
                         {tool}
                       </span>

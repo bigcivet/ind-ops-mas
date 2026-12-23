@@ -11,10 +11,9 @@ import {
   YAxis,
 } from "recharts";
 import { useTheme } from "../context/ThemeContext";
-import { cn, formatShortTime, formatTimeHM } from "../lib/utils";
+import { cn, formatShortTime } from "../lib/utils";
 import type { DeviceItem, TelemetryPoint } from "../types/api";
 import { NumberTicker } from "./fx/NumberTicker";
-import { Badge } from "./ui/badge";
 import { Skeleton } from "./ui/skeleton";
 
 type MetricKey = "temperature" | "vibration" | "current" | "rpm";
@@ -23,8 +22,6 @@ interface MetricConfig {
   key: MetricKey;
   label: string;
   unit: string;
-  colorDark: string;
-  colorLight: string;
   threshold?: number;
   decimals: number;
 }
@@ -38,7 +35,6 @@ interface TelemetryChartProps {
 interface ChartRow {
   ts: string;
   timeLabel: string;
-  fullTime: string;
   temperature: number;
   vibration: number;
   current: number;
@@ -55,87 +51,61 @@ function formatFinite(value: number | null | undefined, decimals: number): strin
 interface CustomTooltipProps {
   active?: boolean;
   payload?: Array<{ payload: ChartRow }>;
-  device: DeviceItem;
-  activeKey: MetricKey;
+  activeConfig: MetricConfig;
 }
 
-function TelemetryTooltip({ active, payload, device, activeKey }: CustomTooltipProps) {
+function TelemetryTooltip({ active, payload, activeConfig }: CustomTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const point = payload[0].payload;
-
-  const rows: Array<{
-    key: MetricKey;
-    label: string;
-    value: string;
-    over: boolean;
-  }> = [
-    {
-      key: "temperature",
-      label: "温度",
-      value: `${formatFinite(point.temperature, 1)} °C`,
-      over: Number.isFinite(point.temperature) && point.temperature > device.temp_threshold,
-    },
-    {
-      key: "vibration",
-      label: "振动",
-      value: `${formatFinite(point.vibration, 2)} mm/s`,
-      over:
-        Number.isFinite(point.vibration) && point.vibration > device.vibration_threshold,
-    },
-    {
-      key: "current",
-      label: "电流",
-      value: `${formatFinite(point.current, 1)} A`,
-      over: Number.isFinite(point.current) && point.current > device.current_threshold,
-    },
-    {
-      key: "rpm",
-      label: "转速",
-      value: `${formatFinite(point.rpm, 0)} RPM`,
-      over: false,
-    },
-  ];
+  const val = point[activeConfig.key];
+  const hasVal = Number.isFinite(val);
+  const delta =
+    hasVal && activeConfig.threshold !== undefined ? val - activeConfig.threshold : null;
+  const isOver = delta !== null && delta > 0;
 
   return (
-    <div className="liquid-glass-elevated min-w-[196px] rounded-xl p-3">
-      <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-1.5">
-        <span className="font-mono text-[11px] font-medium tabular-nums text-[var(--text-secondary)]">
-          {point.fullTime}
+    <div className="liquid-glass-elevated min-w-[176px] rounded-xl px-3.5 py-2.5 shadow-xl">
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--glass-hairline)] pb-1.5">
+        <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+          {point.timeLabel}
         </span>
-        {point.is_anomaly ? (
-          <Badge variant="danger" className="px-1.5 py-0 text-[10px]">
+        {isOver ? (
+          <span className="rounded-full bg-rose-500/12 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-400">
             越限
-          </Badge>
+          </span>
         ) : (
-          <Badge variant="ok" className="px-1.5 py-0 text-[10px]">
+          <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
             正常
-          </Badge>
+          </span>
         )}
       </div>
 
-      <div className="space-y-1">
-        {rows.map((row) => (
-          <div
-            key={row.key}
+      <div className="mt-2 flex items-baseline justify-between gap-4">
+        <span className="text-xs text-[var(--text-secondary)]">{activeConfig.label}</span>
+        <span className="font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
+          {formatFinite(val, activeConfig.decimals)}
+          <span className="ml-1 text-[11px] font-normal text-[var(--text-muted)]">
+            {activeConfig.unit}
+          </span>
+        </span>
+      </div>
+
+      {delta !== null && (
+        <div className="mt-1 flex items-center justify-between gap-4 text-[11px]">
+          <span className="text-[var(--text-muted)]">距阈值</span>
+          <span
             className={cn(
-              "flex items-center justify-between gap-4 rounded-md px-1.5 py-0.5 text-xs",
-              row.key === activeKey && "bg-[var(--glass-pill-bg)] font-medium",
+              "font-mono tabular-nums",
+              isOver
+                ? "text-rose-600 dark:text-rose-400"
+                : "text-[var(--text-secondary)]",
             )}
           >
-            <span className="text-[var(--text-secondary)]">{row.label}</span>
-            <span
-              className={cn(
-                "font-mono tabular-nums",
-                row.over
-                  ? "font-semibold text-rose-500"
-                  : "text-[var(--text-primary)]",
-              )}
-            >
-              {row.value}
-            </span>
-          </div>
-        ))}
-      </div>
+            {delta > 0 ? "+" : ""}
+            {delta.toFixed(activeConfig.decimals)} {activeConfig.unit}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -145,14 +115,13 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
   const [metric, setMetric] = useState<MetricKey>("temperature");
   const safeUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
 
+  // Unified 1-decimal precision for temperature / vibration / current; 0 for rpm
   const metrics: MetricConfig[] = useMemo(
     () => [
       {
         key: "temperature",
         label: "温度",
         unit: "°C",
-        colorDark: "#ff453a",
-        colorLight: "#d70015",
         threshold: device.temp_threshold,
         decimals: 1,
       },
@@ -160,17 +129,13 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "vibration",
         label: "振动",
         unit: "mm/s",
-        colorDark: "#ff9f0a",
-        colorLight: "#c93400",
         threshold: device.vibration_threshold,
-        decimals: 2,
+        decimals: 1,
       },
       {
         key: "current",
         label: "电流",
         unit: "A",
-        colorDark: "#0a84ff",
-        colorLight: "#0071e3",
         threshold: device.current_threshold,
         decimals: 1,
       },
@@ -178,8 +143,6 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "rpm",
         label: "转速",
         unit: "RPM",
-        colorDark: "#30d158",
-        colorLight: "#1b8a42",
         decimals: 0,
       },
     ],
@@ -187,15 +150,13 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
   );
 
   const activeConfig = metrics.find((m) => m.key === metric) ?? metrics[0];
-  const strokeColor = theme === "dark" ? activeConfig.colorDark : activeConfig.colorLight;
 
   const chartData: ChartRow[] = useMemo(() => {
     return [...records]
       .sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime())
       .map((r) => ({
         ts: r.ts,
-        timeLabel: formatTimeHM(r.ts),
-        fullTime: formatShortTime(r.ts),
+        timeLabel: formatShortTime(r.ts),
         temperature: r.temperature,
         vibration: r.vibration,
         current: r.current,
@@ -216,10 +177,13 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
     const latestVal = latest[activeConfig.key];
     const peak = Math.max(...finiteVals);
     const avg = finiteVals.reduce((acc, v) => acc + v, 0) / finiteVals.length;
-    const isOver =
-      activeConfig.threshold !== undefined &&
-      Number.isFinite(latestVal) &&
-      latestVal > activeConfig.threshold;
+    const delta =
+      activeConfig.threshold !== undefined && Number.isFinite(latestVal)
+        ? latestVal - activeConfig.threshold
+        : null;
+    const isOver = delta !== null && delta > 0;
+    const anyOver =
+      activeConfig.threshold !== undefined && peak > activeConfig.threshold;
 
     const allNums =
       activeConfig.threshold !== undefined
@@ -227,7 +191,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         : finiteVals;
     const minNum = Math.min(...allNums);
     const maxNum = Math.max(...allNums);
-    const pad = Math.max((maxNum - minNum) * 0.18, maxNum * 0.06, 1);
+    const pad = Math.max((maxNum - minNum) * 0.2, maxNum * 0.06, 1);
     const domainMin =
       activeConfig.key === "vibration"
         ? Math.max(0, Math.floor((minNum - pad) * 2) / 2)
@@ -242,23 +206,59 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
       latestVal,
       peak,
       avg,
+      delta,
       isOver,
+      anyOver,
       domain: [domainMin, domainMax] as [number, number],
     };
   }, [activeConfig.key, activeConfig.threshold, chartData]);
 
-  const gridStroke = theme === "dark" ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)";
-  const axisStroke = theme === "dark" ? "#8a8a95" : "#59595e";
+  // Refined palette: glacier blue when normal, warm muted coral when over threshold
+  const strokeColor = stats?.anyOver
+    ? theme === "dark"
+      ? "#f87171"
+      : "#e11d48"
+    : theme === "dark"
+      ? "#38bdf8"
+      : "#0284c7";
+
+  const areaTopOpacity = stats?.anyOver
+    ? theme === "dark"
+      ? 0.14
+      : 0.1
+    : theme === "dark"
+      ? 0.15
+      : 0.11;
+
+  const gridStroke = theme === "dark" ? "rgba(255,255,255,0.045)" : "rgba(0,0,0,0.05)";
+  const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
   const gradientId = `tel-grad-${safeUid}-${activeConfig.key}`;
 
+  // Pick 5 evenly spaced unique timestamps for X axis so labels never repeat or crowd
+  const xTicks = useMemo(() => {
+    if (chartData.length <= 5) return chartData.map((d) => d.timeLabel);
+    const desired = 5;
+    const ticks: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < desired; i++) {
+      const idx = Math.round((i * (chartData.length - 1)) / (desired - 1));
+      const label = chartData[idx]?.timeLabel;
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        ticks.push(label);
+      }
+    }
+    return ticks;
+  }, [chartData]);
+
   return (
-    <div className="space-y-5">
-      {/* Metric Segmented Control + Naked 4-Number Editorial Readouts */}
+    <div className="space-y-6">
+      {/* Apple / Vercel Smooth Segmented Control + Timestamp */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="遥测维度切换"
-          className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] p-0.5"
+          className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
         >
           {metrics.map((m) => {
             const active = metric === m.key;
@@ -270,7 +270,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                 aria-selected={active}
                 onClick={() => setMetric(m.key)}
                 className={cn(
-                  "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative rounded-full px-3.5 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   active
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -291,114 +291,112 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
 
         {stats && (
           <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-            最新采样 {stats.latest.fullTime}
+            更新于 {stats.latest.timeLabel}
           </span>
         )}
       </div>
 
-      {/* Naked 4 High-Contrast Tabular Numbers (Zero Small Boxes!) */}
+      {/* Magazine-Grade 4-Column KPI Strip (Calm Neutral Numerals + Hairline Dividers) */}
       {stats ? (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 border-y border-[var(--glass-hairline)] py-4">
-          <div>
-            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+        <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 border-y border-[var(--glass-hairline)] py-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
+          <div className="pr-3 sm:pr-4">
+            <div className="flex min-h-[22px] flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
               <span>最新读数</span>
-              {stats.isOver && (
-                <span className="text-[10px] font-semibold text-rose-500">越限</span>
+              {stats.isOver && stats.delta !== null && (
+                <span className="inline-flex items-center rounded-full border border-rose-500/20 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none font-medium tabular-nums text-rose-600 dark:text-rose-400/90">
+                  超阈值 +{stats.delta.toFixed(activeConfig.decimals)}
+                  {activeConfig.unit}
+                </span>
               )}
             </div>
-            <div
-              className={cn(
-                "mt-1 font-mono text-2xl font-semibold tabular-nums tracking-tight",
-                stats.isOver ? "text-rose-500" : "text-[var(--text-primary)]",
-              )}
-            >
+            <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
               {Number.isFinite(stats.latestVal) ? (
-                <NumberTicker
-                  value={stats.latestVal}
-                  decimals={activeConfig.decimals}
-                  suffix={` ${activeConfig.unit}`}
-                />
+                <NumberTicker value={stats.latestVal} decimals={activeConfig.decimals} />
               ) : (
                 "—"
               )}
-            </div>
-          </div>
-
-          <div>
-            <div className="text-[11px] text-[var(--text-muted)]">窗口峰值</div>
-            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
-              {formatFinite(stats.peak, activeConfig.decimals)}
               <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                 {activeConfig.unit}
               </span>
             </div>
           </div>
 
-          <div>
-            <div className="text-[11px] text-[var(--text-muted)]">窗口均值</div>
-            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
-              {formatFinite(stats.avg, activeConfig.decimals)}
+          <div className="pl-3 sm:px-4">
+            <div className="flex min-h-[22px] items-center text-[11px] text-[var(--text-muted)]">
+              窗口峰值
+            </div>
+            <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
+              <span>{formatFinite(stats.peak, activeConfig.decimals)}</span>
               <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                 {activeConfig.unit}
               </span>
             </div>
           </div>
 
-          <div>
-            <div className="text-[11px] text-[var(--text-muted)]">额定阈值</div>
-            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+          <div className="pr-3 sm:px-4">
+            <div className="flex min-h-[22px] items-center text-[11px] text-[var(--text-muted)]">
+              窗口均值
+            </div>
+            <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
+              <span>{formatFinite(stats.avg, activeConfig.decimals)}</span>
+              <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
+                {activeConfig.unit}
+              </span>
+            </div>
+          </div>
+
+          <div className="pl-3 sm:pl-4">
+            <div className="flex min-h-[22px] items-center text-[11px] text-[var(--text-muted)]">
+              额定阈值
+            </div>
+            <div className="mt-1.5 flex items-baseline font-mono text-[22px] font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
               {activeConfig.threshold !== undefined ? (
                 <>
-                  {formatFinite(
-                    activeConfig.threshold,
-                    activeConfig.key === "vibration" ? 1 : 0,
-                  )}
+                  <span>{formatFinite(activeConfig.threshold, activeConfig.decimals)}</span>
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     {activeConfig.unit}
                   </span>
                 </>
               ) : (
-                <span className="text-sm text-[var(--text-muted)]">参考曲线</span>
+                <span className="text-sm font-normal text-[var(--text-muted)]">参考曲线</span>
               )}
             </div>
           </div>
         </div>
       ) : (
-        loading && <Skeleton className="h-16 w-full" />
+        loading && <Skeleton className="h-[74px] w-full" />
       )}
 
-      {/* Full-Width Immediate-Draw Recharts AreaChart (isAnimationActive={false} guarantees 100% complete curve!) */}
+      {/* Clean Linear/Vercel AreaChart (dot={false}, unique HH:MM:SS ticks, subtle threshold) */}
       <div>
         {loading ? (
-          <Skeleton className="h-[310px] w-full" />
+          <Skeleton className="h-[300px] w-full" />
         ) : chartData.length === 0 ? (
-          <div className="flex h-[310px] items-center justify-center rounded-2xl border border-dashed border-[var(--glass-border)] text-xs text-[var(--text-muted)]">
+          <div className="flex h-[300px] items-center justify-center rounded-xl border border-dashed border-[var(--glass-border)] text-xs text-[var(--text-muted)]">
             该设备暂无遥测采样记录。
           </div>
         ) : (
-          <div className="h-[316px] w-full">
+          <div className="h-[306px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 14, right: 12, left: -8, bottom: 2 }}
+                margin={{ top: 18, right: 12, left: -8, bottom: 2 }}
               >
                 <defs>
                   <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                    <stop
-                      offset="0%"
-                      stopColor={strokeColor}
-                      stopOpacity={theme === "dark" ? 0.18 : 0.12}
-                    />
+                    <stop offset="0%" stopColor={strokeColor} stopOpacity={areaTopOpacity} />
                     <stop offset="100%" stopColor={strokeColor} stopOpacity={0.0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
+                <CartesianGrid stroke={gridStroke} vertical={false} />
                 <XAxis
                   dataKey="timeLabel"
+                  ticks={xTicks}
                   tick={{ fontSize: 11, fill: axisStroke }}
                   tickLine={false}
-                  axisLine={{ stroke: gridStroke }}
-                  minTickGap={26}
+                  axisLine={false}
+                  minTickGap={56}
+                  dy={6}
                 />
                 <YAxis
                   domain={stats?.domain}
@@ -407,31 +405,28 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                   axisLine={false}
                   width={48}
                   tickFormatter={(v: number) =>
-                    formatFinite(v, activeConfig.key === "rpm" ? 0 : 1)
+                    formatFinite(v, activeConfig.decimals)
                   }
                 />
                 <Tooltip
                   cursor={{
-                    stroke: theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.18)",
+                    stroke: theme === "dark" ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.14)",
                     strokeWidth: 1,
-                    strokeDasharray: "4 4",
+                    strokeDasharray: "3 3",
                   }}
-                  content={
-                    <TelemetryTooltip device={device} activeKey={activeConfig.key} />
-                  }
+                  content={<TelemetryTooltip activeConfig={activeConfig} />}
                 />
                 {activeConfig.threshold !== undefined && (
                   <ReferenceLine
                     y={activeConfig.threshold}
-                    stroke="#ff453a"
-                    strokeOpacity={0.78}
-                    strokeWidth={1.25}
-                    strokeDasharray="5 4"
+                    stroke={theme === "dark" ? "rgba(248,113,113,0.48)" : "rgba(225,29,72,0.45)"}
+                    strokeWidth={1}
+                    strokeDasharray="4 4"
                     label={{
-                      value: `告警阈值 ${formatFinite(activeConfig.threshold, activeConfig.key === "vibration" ? 1 : 0)} ${activeConfig.unit}`,
+                      value: `阈值 ${formatFinite(activeConfig.threshold, activeConfig.decimals)} ${activeConfig.unit}`,
                       position: "insideTopRight",
-                      fill: theme === "dark" ? "#ff8a80" : "#c81e32",
-                      fontSize: 11,
+                      fill: theme === "dark" ? "rgba(252,165,165,0.85)" : "#be123c",
+                      fontSize: 10.5,
                       fontWeight: 500,
                     }}
                   />
@@ -440,51 +435,12 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                   type="monotone"
                   dataKey={activeConfig.key}
                   stroke={strokeColor}
-                  strokeWidth={2}
+                  strokeWidth={1.75}
                   fill={`url(#${gradientId})`}
                   isAnimationActive={false}
-                  dot={(dotProps) => {
-                    const { cx, cy, payload, index } = dotProps as {
-                      cx?: number;
-                      cy?: number;
-                      payload?: ChartRow;
-                      index?: number;
-                    };
-                    if (cx === undefined || cy === undefined || !payload) {
-                      return <g key={`empty-${index ?? 0}`} />;
-                    }
-                    const val = payload[activeConfig.key];
-                    const over =
-                      activeConfig.threshold !== undefined &&
-                      Number.isFinite(val) &&
-                      val > activeConfig.threshold;
-                    if (!over && !payload.is_anomaly) {
-                      return (
-                        <circle
-                          key={`dot-${index ?? 0}`}
-                          cx={cx}
-                          cy={cy}
-                          r={2.2}
-                          fill={theme === "dark" ? "#121215" : "#ffffff"}
-                          stroke={strokeColor}
-                          strokeWidth={1.5}
-                        />
-                      );
-                    }
-                    return (
-                      <circle
-                        key={`dot-anom-${index ?? 0}`}
-                        cx={cx}
-                        cy={cy}
-                        r={3.5}
-                        fill="#ff453a"
-                        stroke={theme === "dark" ? "#121215" : "#ffffff"}
-                        strokeWidth={1.5}
-                      />
-                    );
-                  }}
+                  dot={false}
                   activeDot={{
-                    r: 5,
+                    r: 4.5,
                     fill: strokeColor,
                     stroke: theme === "dark" ? "#121215" : "#ffffff",
                     strokeWidth: 2,

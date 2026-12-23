@@ -51,6 +51,7 @@ export function DotMatrixThinkingOrb({
   themeRef.current = theme;
 
   useEffect(() => {
+    if (size <= 0) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -143,7 +144,7 @@ export function DotMatrixThinkingOrb({
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [prefersReduced, size]);
+  }, [prefersReduced, size, theme]);
 
   return (
     <canvas

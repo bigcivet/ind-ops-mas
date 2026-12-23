@@ -33,6 +33,7 @@ import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
+import { GhostSelect, type GhostSelectOption } from "./ui/ghost-select";
 import { Skeleton } from "./ui/skeleton";
 
 interface CollaborationViewProps {
@@ -93,6 +94,11 @@ const PRESET_PROMPTS = [
 const MAX_QUERY_LEN = 2000;
 const EASE = [0.22, 1, 0.36, 1] as const;
 
+function formatMs(ms: number | null | undefined, decimals = 1): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  return `${ms.toFixed(decimals)} ms`;
+}
+
 function renderFormattedLine(line: string) {
   const parts = line.split(/(\*\*[^*]+\*\*)/g);
   return parts.map((part, idx) => {
@@ -107,31 +113,74 @@ function renderFormattedLine(line: string) {
   });
 }
 
+/**
+ * Notion / Linear document-style renderer for structured backend diagnosis text.
+ * Preserves 100% of the real backend text with calm editorial rhythm (line-height 1.7).
+ */
 function FormattedFinalAnswer({ text }: { text: string }) {
   const lines = text.split(/\r?\n/);
   return (
-    <div className="space-y-1.5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+    <div className="space-y-2 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
       {lines.map((raw, idx) => {
         const trimmed = raw.trim();
         if (!trimmed) return <div key={idx} className="h-1" />;
-        if (trimmed.startsWith("【") && trimmed.includes("】")) {
+
+        // Document-level header banner e.g. [工业运维协同结论 | 对象: cnc-01]
+        if (
+          (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+          (trimmed.startsWith("【工业运维协同结论") && trimmed.endsWith("】"))
+        ) {
+          const inner = trimmed.slice(1, -1).trim();
           return (
             <div
               key={idx}
-              className="pt-2.5 first:pt-0 text-xs font-semibold text-[var(--text-primary)]"
+              className="flex items-center gap-2 pb-2 border-b border-[var(--glass-hairline)] font-mono text-[11px] font-medium tracking-wide text-[var(--text-muted)]"
             >
-              {trimmed}
+              <span>{inner}</span>
             </div>
           );
         }
-        if (trimmed.startsWith("- ")) {
+
+        // Section headings e.g. 【设备遥测与告警概况】
+        if (trimmed.startsWith("【") && trimmed.includes("】")) {
+          const endIdx = trimmed.indexOf("】");
+          const heading = trimmed.slice(1, endIdx);
+          const rest = trimmed.slice(endIdx + 1).trim();
           return (
-            <div key={idx} className="flex items-start gap-2 pl-0.5">
-              <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
-              <div className="min-w-0 flex-1">{renderFormattedLine(trimmed.slice(2))}</div>
+            <div key={idx} className="pt-3 first:pt-0">
+              <h4 className="m-0 text-xs font-semibold tracking-wide text-[var(--text-primary)]">
+                {heading}
+              </h4>
+              {rest && <p className="mt-1 mb-0">{renderFormattedLine(rest)}</p>}
             </div>
           );
         }
+
+        // Bullet items e.g. "- 目标设备: ..."
+        if (trimmed.startsWith("- ")) {
+          const body = trimmed.slice(2);
+          const colonIdx = body.search(/[:：]/);
+          if (colonIdx > 0 && colonIdx <= 12) {
+            const keyPart = body.slice(0, colonIdx);
+            const valPart = body.slice(colonIdx + 1).trim();
+            return (
+              <div key={idx} className="flex items-start gap-2.5 pl-1">
+                <span className="mt-[10px] h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
+                <div className="min-w-0 flex-1">
+                  <span className="font-medium text-[var(--text-primary)]">{keyPart}：</span>
+                  <span>{renderFormattedLine(valPart)}</span>
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div key={idx} className="flex items-start gap-2.5 pl-1">
+              <span className="mt-[10px] h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
+              <div className="min-w-0 flex-1">{renderFormattedLine(body)}</div>
+            </div>
+          );
+        }
+
         return (
           <p key={idx} className="m-0">
             {renderFormattedLine(trimmed)}
@@ -196,6 +245,40 @@ export function CollaborationView({
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
 
+  const deviceOptions: GhostSelectOption[] = useMemo(() => {
+    const base: GhostSelectOption[] = [{ value: "", label: "自动识别", sublabel: "全厂巡检" }];
+    if (devices.length === 0) {
+      return [...base, { value: "cnc-01", label: "cnc-01" }];
+    }
+    return [
+      ...base,
+      ...devices.map((d) => ({
+        value: d.device_id,
+        label: d.device_id,
+        sublabel: d.name,
+      })),
+    ];
+  }, [devices]);
+
+  const modeOptions: GhostSelectOption[] = useMemo(
+    () => [
+      { value: "multi_agent", label: "多智能体", sublabel: "调度 → 诊断 → 运维" },
+      { value: "single_agent", label: "单智能体", sublabel: "基线对照模式" },
+      { value: "offline_rule", label: "离线规则", sublabel: "确定性零密钥兜底" },
+    ],
+    [],
+  );
+
+  const stepOptions: GhostSelectOption[] = useMemo(
+    () =>
+      [6, 5, 4, 3, 2, 1].map((n) => ({
+        value: String(n),
+        label: `≤${n} 步`,
+        sublabel: n === 6 ? "默认护栏上限" : `限制最多 ${n} 步`,
+      })),
+    [],
+  );
+
   const topAlert = useMemo(() => {
     const active = alerts
       .filter((a) => a.status !== "resolved")
@@ -248,15 +331,14 @@ export function CollaborationView({
       applyActiveRun(res);
       const runsRes = await apiClient.listAgentRuns(12);
       setRuns(runsRes.runs);
+      const latencyText = formatMs(res.total_latency_ms, 0);
       if (res.pending_approvals.length > 0) {
         onApprovalsChanged();
         toast.success(
-          `诊断完成（${res.step_count} 步 · ${res.total_latency_ms.toFixed(0)} ms），已拦截 ${res.pending_approvals.length} 项写操作待审批`,
+          `诊断完成（${res.step_count} 步 · ${latencyText}），已拦截 ${res.pending_approvals.length} 项写操作待审批`,
         );
       } else {
-        toast.success(
-          `诊断完成（${res.step_count} 步 · ${res.total_latency_ms.toFixed(0)} ms）`,
-        );
+        toast.success(`诊断完成（${res.step_count} 步 · ${latencyText}）`);
       }
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -342,12 +424,14 @@ export function CollaborationView({
       </div>
 
       {/* ================================================================
-          PRISMATIC COMMAND BOX (Libraries.dev 00:09-00:11 & 00:18-00:20)
+          PRISMATIC COMMAND BOX WITH FRAMELESS GHOST SELECTORS
          ================================================================ */}
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-        <div className="prismatic-composer relative overflow-hidden rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]">
-          {/* Soft Prismatic Bottom Dispersion Glow */}
-          <div aria-hidden="true" className="prismatic-bottom-aura" />
+        <div className="prismatic-composer relative rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]">
+          {/* Clipped Soft Prismatic Bottom Dispersion Glow */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
+            <div aria-hidden="true" className="prismatic-bottom-aura" />
+          </div>
 
           <div className="relative z-10">
             <textarea
@@ -389,10 +473,9 @@ export function CollaborationView({
               )}
             </AnimatePresence>
 
-            {/* Clean Bottom Composer Bar */}
+            {/* Clean Bottom Composer Bar (Claude / Linear Ghost Selectors) */}
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-2">
               <div className="flex items-center gap-2">
-                {/* Circular Gooey '+' Preset Trigger */}
                 <motion.button
                   type="button"
                   whileTap={{ scale: 0.92 }}
@@ -418,64 +501,37 @@ export function CollaborationView({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <select
-                  aria-label="目标设备"
+              <div className="flex flex-wrap items-center gap-1">
+                <GhostSelect
+                  ariaLabel="选择目标设备"
                   value={deviceId}
-                  onChange={(e) => setDeviceId(e.target.value)}
-                  className="h-8 max-w-[140px] sm:max-w-[180px] truncate rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none cursor-pointer"
-                >
-                  <option value="" className="bg-zinc-900 text-white">
-                    自动识别
-                  </option>
-                  {devices.map((d) => (
-                    <option
-                      key={d.device_id}
-                      value={d.device_id}
-                      className="bg-zinc-900 text-white"
-                    >
-                      {d.device_id}
-                    </option>
-                  ))}
-                  {devices.length === 0 && (
-                    <option value="cnc-01" className="bg-zinc-900 text-white">
-                      cnc-01
-                    </option>
-                  )}
-                </select>
+                  options={deviceOptions}
+                  onChange={setDeviceId}
+                  mono
+                />
 
-                <select
-                  aria-label="协同模式"
+                <GhostSelect
+                  ariaLabel="选择协同模式"
                   value={mode}
-                  onChange={(e) => setMode(e.target.value as RunMode)}
-                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none cursor-pointer"
-                >
-                  {(Object.keys(MODE_LABELS) as RunMode[]).map((m) => (
-                    <option key={m} value={m} className="bg-zinc-900 text-white">
-                      {MODE_LABELS[m]}
-                    </option>
-                  ))}
-                </select>
+                  options={modeOptions}
+                  onChange={(v) => setMode(v as RunMode)}
+                />
 
-                <select
-                  aria-label="最大步数护栏"
-                  value={maxSteps}
-                  onChange={(e) => setMaxSteps(Number(e.target.value))}
-                  className="hidden sm:inline-block h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)] hover:text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none cursor-pointer"
-                >
-                  {[6, 5, 4, 3, 2, 1].map((n) => (
-                    <option key={n} value={n} className="bg-zinc-900 text-white">
-                      ≤{n}步
-                    </option>
-                  ))}
-                </select>
+                <GhostSelect
+                  ariaLabel="选择最大步数护栏"
+                  value={String(maxSteps)}
+                  options={stepOptions}
+                  onChange={(v) => setMaxSteps(Number(v))}
+                  mono
+                  className="hidden sm:inline-block"
+                />
 
                 <RippleButton
                   type="submit"
                   variant="apple"
                   size="sm"
                   disabled={running}
-                  className="ml-0.5 px-4 font-semibold"
+                  className="ml-1 px-4 font-semibold"
                 >
                   {running ? (
                     <>
@@ -512,7 +568,7 @@ export function CollaborationView({
       </form>
 
       {/* ================================================================
-          NAKED EDITORIAL HORIZONTAL STATS & ACTIONS ROW (Zero Box Clutter!)
+          NAKED EDITORIAL HORIZONTAL STATS & ACTIONS ROW
          ================================================================ */}
       {!activeRun && (
         <div className="space-y-5 pt-2">
@@ -550,7 +606,7 @@ export function CollaborationView({
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      topAlert ? "bg-rose-500" : "bg-emerald-500",
+                      topAlert ? "bg-rose-400" : "bg-emerald-500",
                     )}
                   />
                   <span>优先告警</span>
@@ -584,7 +640,7 @@ export function CollaborationView({
                   <ShieldAlert className="h-3 w-3" />
                   <span>待人工审批</span>
                 </div>
-                <div className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[var(--text-primary)]">
+                <div className="mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
                   <NumberTicker value={pendingApprovalCount} />
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     项
@@ -618,7 +674,7 @@ export function CollaborationView({
                   <Activity className="h-3 w-3" />
                   <span>产线健康指数</span>
                 </div>
-                <div className="mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight text-[var(--text-primary)]">
+                <div className="mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
                   <NumberTicker value={plantAvgHealth} decimals={1} />
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     / 100
@@ -684,7 +740,7 @@ export function CollaborationView({
                             </span>
                           </div>
                           <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                            {r.step_count}步 · {r.total_latency_ms.toFixed(0)}ms ·{" "}
+                            {r.step_count}步 · {formatMs(r.total_latency_ms, 0)} ·{" "}
                             {formatShortTime(r.created_at)}
                           </span>
                         </button>
@@ -699,7 +755,7 @@ export function CollaborationView({
       )}
 
       {/* ================================================================
-          FOCUSED RESULT STAGE (Conclusion First + Compact Tool Chips)
+          FOCUSED RESULT STAGE (Notion/Linear Document + Compact Tool Chips)
          ================================================================ */}
       {activeRun && (
         <motion.div
@@ -708,7 +764,6 @@ export function CollaborationView({
           transition={{ duration: 0.22, ease: EASE }}
           className="space-y-4"
         >
-          {/* Main Conclusion Card */}
           <div className="liquid-glass-elevated rounded-2xl p-5 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[var(--glass-hairline)]">
               <div className="flex flex-wrap items-center gap-2">
@@ -720,7 +775,7 @@ export function CollaborationView({
                 <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                   <Clock className="h-3 w-3" />
                   {activeRun.step_count}/{activeRun.max_steps} 步 ·{" "}
-                  {activeRun.total_latency_ms.toFixed(0)} ms
+                  {formatMs(activeRun.total_latency_ms, 0)}
                 </span>
               </div>
 
@@ -735,7 +790,6 @@ export function CollaborationView({
               </button>
             </div>
 
-            {/* HITL Intercept Action Strip */}
             {activeRun.pending_approvals.length > 0 && (
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-4 py-3">
                 <div className="flex items-start gap-2.5 text-xs">
@@ -758,12 +812,11 @@ export function CollaborationView({
               </div>
             )}
 
-            {/* Structured Final Answer */}
             <div className="mt-4">
               <div
                 className={cn(
                   !expandAnswer && activeRun.final_answer.length > 520
-                    ? "max-h-[240px] overflow-y-auto pr-1"
+                    ? "max-h-[260px] overflow-y-auto pr-1"
                     : "",
                 )}
               >
@@ -773,7 +826,7 @@ export function CollaborationView({
                 <button
                   type="button"
                   onClick={() => setExpandAnswer((v) => !v)}
-                  className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="mt-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <ChevronDown
                     className={cn(
@@ -786,7 +839,6 @@ export function CollaborationView({
               )}
             </div>
 
-            {/* Compact SOP Citations */}
             {activeRun.citations.length > 0 && (
               <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4">
                 <div className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
@@ -812,7 +864,6 @@ export function CollaborationView({
             )}
           </div>
 
-          {/* Compact Multi-Agent Trace & Collapsible Single-Line Tool Chips */}
           <div className="liquid-glass rounded-2xl p-5">
             <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-[var(--text-primary)]">
@@ -841,7 +892,7 @@ export function CollaborationView({
                       </span>
                     </div>
                     <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                      {step.latency_ms.toFixed(1)} ms
+                      {formatMs(step.latency_ms, 1)}
                     </span>
                   </div>
 
@@ -868,9 +919,9 @@ export function CollaborationView({
                             >
                               <div className="flex min-w-0 items-center gap-1.5">
                                 {tc.ok ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500/90" />
                                 ) : (
-                                  <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                                  <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500/90" />
                                 )}
                                 <span className="font-mono text-[11px] text-[var(--text-muted)]">
                                   {tc.server_name}
@@ -881,7 +932,7 @@ export function CollaborationView({
                                 </span>
                               </div>
                               <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                                <span>{tc.latency_ms.toFixed(1)} ms</span>
+                                <span>{formatMs(tc.latency_ms, 1)}</span>
                                 {isOpen ? (
                                   <ChevronDown className="h-3.5 w-3.5" />
                                 ) : (

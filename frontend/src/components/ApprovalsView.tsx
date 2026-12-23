@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertTriangle,
@@ -69,19 +69,92 @@ const STATUS_META: Record<
   rejected: { label: "已拒绝", variant: "danger" },
 };
 
+type PriorityBadgeInfo = {
+  label: string;
+  className: string;
+};
+
+const PRIORITY_MAP: Record<string, PriorityBadgeInfo> = {
+  urgent: {
+    label: "紧急",
+    className:
+      "border-rose-500/20 bg-rose-500/10 text-rose-600 dark:text-rose-400/95",
+  },
+  high: {
+    label: "高优",
+    className:
+      "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300/95",
+  },
+  medium: {
+    label: "中优",
+    className:
+      "border-sky-500/20 bg-sky-500/10 text-sky-700 dark:text-sky-300/95",
+  },
+  low: {
+    label: "常规",
+    className:
+      "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]",
+  },
+};
+
+/**
+ * Pure presentation formatter for approval summaries: extracts English priority tokens
+ * into crisp Chinese micro-badges and inserts natural spacing between CJK & Latin/IDs,
+ * without mutating backend payloads.
+ */
+function formatApprovalPresentation(item: ApprovalItem): {
+  title: string;
+  priority: PriorityBadgeInfo | null;
+} {
+  const payloadPriority =
+    typeof item.payload?.priority === "string"
+      ? item.payload.priority.toLowerCase()
+      : null;
+
+  let priority: PriorityBadgeInfo | null =
+    payloadPriority && PRIORITY_MAP[payloadPriority]
+      ? PRIORITY_MAP[payloadPriority]
+      : null;
+
+  let text = item.summary.trim();
+
+  // Extract inline English priority phrases such as "起草urgent优先级维修工单"
+  const inlineMatch = text.match(/\b(urgent|high|medium|low)\s*优先级/i);
+  if (inlineMatch) {
+    const key = inlineMatch[1].toLowerCase();
+    if (!priority && PRIORITY_MAP[key]) {
+      priority = PRIORITY_MAP[key];
+    }
+    text = text.replace(/\b(urgent|high|medium|low)\s*优先级/i, "");
+  }
+
+  // Extract parenthesized "(待人工审批)" or "(高优先级)"/"(中优先级)" to avoid redundant badge clutter
+  text = text.replace(/[（(]\s*待人工审批\s*[）)]/g, "").trim();
+
+  // Insert natural spacing between CJK and Latin/digit boundaries
+  text = text
+    .replace(/([\u4e00-\u9fa5])([A-Za-z0-9])/g, "$1 $2")
+    .replace(/([A-Za-z0-9])([\u4e00-\u9fa5])/g, "$1 $2")
+    .replace(/\s*[:：]\s*/g, "：")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return { title: text || item.summary, priority };
+}
+
 interface PendingModalState {
   item: ApprovalItem;
   decision: "approved" | "rejected";
 }
 
 export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
-  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [allApprovals, setAllApprovals] = useState<ApprovalItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
   const [defaultReviewer, setDefaultReviewer] = useState<string>("ops-engineer-01");
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [shimmerId, setShimmerId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const shimmerTimerRef = useRef<number | null>(null);
@@ -98,37 +171,49 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
     };
   }, []);
 
-  const loadApprovals = useCallback(
-    async (manual = false) => {
-      setLoading(true);
-      setErrorMsg(null);
-      try {
-        const res = await apiClient.listApprovals(
-          statusFilter === "all" ? undefined : statusFilter,
-        );
-        setApprovals(res.approvals);
-        if (manual) {
-          toast.success(`已刷新审批队列（${res.approvals.length} 条）`);
-        }
-      } catch (err) {
-        const msg =
-          err instanceof ApiClientError
-            ? `[${err.errorCode}] ${err.message}`
-            : err instanceof Error
-              ? err.message
-              : "加载审批队列失败";
-        setErrorMsg(msg);
-        toast.error(msg);
-      } finally {
-        setLoading(false);
+  const loadApprovals = useCallback(async (manual = false) => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiClient.listApprovals();
+      setAllApprovals(res.approvals);
+      if (manual) {
+        toast.success(`已刷新审批队列（共 ${res.approvals.length} 条）`);
       }
-    },
-    [statusFilter],
-  );
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? `[${err.errorCode}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : "加载审批队列失败";
+      setErrorMsg(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadApprovals(false);
   }, [loadApprovals]);
+
+  const counts = useMemo(() => {
+    let pending = 0;
+    let approved = 0;
+    let rejected = 0;
+    for (const a of allApprovals) {
+      if (a.status === "pending") pending++;
+      else if (a.status === "approved") approved++;
+      else if (a.status === "rejected") rejected++;
+    }
+    return { pending, approved, rejected, all: allApprovals.length };
+  }, [allApprovals]);
+
+  const approvals = useMemo(() => {
+    if (statusFilter === "all") return allApprovals;
+    return allApprovals.filter((a) => a.status === statusFilter);
+  }, [allApprovals, statusFilter]);
 
   const openDecisionDialog = (
     item: ApprovalItem,
@@ -188,24 +273,24 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
     }
   };
 
-  const handleCopyPayload = async (item: ApprovalItem) => {
+  const copyText = async (key: string, value: string, label: string) => {
     try {
-      await navigator.clipboard.writeText(JSON.stringify(item.payload, null, 2));
-      setCopiedId(item.approval_id);
-      toast.success("已复制结构化载荷 JSON");
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      toast.success(`已复制 ${label}`);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
-        setCopiedId((prev) => (prev === item.approval_id ? null : prev));
+        setCopiedKey((prev) => (prev === key ? null : prev));
         copyTimerRef.current = null;
-      }, 1800);
+      }, 1600);
     } catch {
       toast.error("复制失败，请手动选中复制");
     }
   };
 
   return (
-    <div className="mx-auto max-w-2xl space-y-6">
-      {/* Editorial Minimal Header + Segmented Status Filter */}
+    <div className="mx-auto max-w-3xl space-y-6">
+      {/* Editorial Minimal Header + Counted Status Segmented Control */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
@@ -216,14 +301,14 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
           </h2>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
             {(
               [
-                { id: "pending", label: "待审批" },
-                { id: "approved", label: "已批准" },
-                { id: "rejected", label: "已拒绝" },
-                { id: "all", label: "全部" },
+                { id: "pending", label: "待审批", count: counts.pending },
+                { id: "approved", label: "已批准", count: counts.approved },
+                { id: "rejected", label: "已拒绝", count: counts.rejected },
+                { id: "all", label: "全部", count: counts.all },
               ] as const
             ).map((opt) => {
               const active = statusFilter === opt.id;
@@ -234,7 +319,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                   data-approval-filter={opt.id}
                   onClick={() => setStatusFilter(opt.id)}
                   className={cn(
-                    "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                     active
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -248,6 +333,14 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                     />
                   )}
                   <span className="relative z-10">{opt.label}</span>
+                  <span
+                    className={cn(
+                      "relative z-10 font-mono text-[10.5px] tabular-nums",
+                      active ? "text-[var(--text-secondary)]" : "opacity-65",
+                    )}
+                  >
+                    {opt.count}
+                  </span>
                 </button>
               );
             })}
@@ -274,14 +367,14 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
         </div>
       )}
 
-      {/* Apple Wallet Receipt Cards */}
-      {loading && approvals.length === 0 ? (
+      {/* Stripe / Apple Pay Grade Receipt Cards */}
+      {loading && allApprovals.length === 0 ? (
         <div className="space-y-4">
-          <Skeleton className="h-[240px] rounded-[24px]" />
-          <Skeleton className="h-[240px] rounded-[24px]" />
+          <Skeleton className="h-[228px] rounded-[22px]" />
+          <Skeleton className="h-[228px] rounded-[22px]" />
         </div>
       ) : approvals.length === 0 ? (
-        <div className="rounded-[24px] border border-dashed border-[var(--glass-border)] py-16 text-center">
+        <div className="rounded-[22px] border border-dashed border-[var(--glass-border)] py-16 text-center">
           <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-500/80" />
           <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">
             当前筛选条件下暂无审批单
@@ -296,13 +389,16 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
             const isPending = item.status === "pending";
             const actionInfo = ACTION_META[item.action_type];
             const stInfo = STATUS_META[item.status];
+            const { title, priority } = formatApprovalPresentation(item);
             const isPayloadOpen = Boolean(expandedPayloads[item.approval_id]);
             const showWave = shimmerId === item.approval_id;
+            const targetCopyKey = `target-${item.approval_id}`;
+            const payloadCopyKey = `payload-${item.approval_id}`;
 
             return (
               <div
                 key={item.approval_id}
-                className="liquid-glass-elevated relative overflow-hidden rounded-[24px] p-5 sm:p-6"
+                className="liquid-glass-elevated relative overflow-hidden rounded-[22px] p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
               >
                 {/* Reference Video 00:00-00:02 Iridescent Distortion Shimmer Wave */}
                 {showWave && (
@@ -317,11 +413,21 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                   />
                 )}
 
-                {/* Receipt Top Header */}
+                {/* Card Top Meta Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Badge variant={stInfo.variant}>{stInfo.label}</Badge>
-                    <span className="text-xs font-medium text-[var(--text-muted)]">
+                    {priority && (
+                      <span
+                        className={cn(
+                          "inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-tight",
+                          priority.className,
+                        )}
+                      >
+                        {priority.label}
+                      </span>
+                    )}
+                    <span className="text-xs text-[var(--text-muted)]">
                       {actionInfo.short}
                     </span>
                   </div>
@@ -330,41 +436,102 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                   </span>
                 </div>
 
-                <h3 className="mt-3 text-[15px] font-medium leading-snug text-[var(--text-primary)]">
-                  {item.summary}
-                </h3>
+                {/* Clean Formatted Summary + Copyable Target ID Chip */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="m-0 text-[15px] font-medium leading-snug text-[var(--text-primary)]">
+                    {title}
+                  </h3>
+                  <button
+                    type="button"
+                    aria-label={`复制目标编号 ${item.target_id}`}
+                    onClick={() =>
+                      void copyText(targetCopyKey, item.target_id, item.target_id)
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>{item.target_id}</span>
+                    {copiedKey === targetCopyKey ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-2.5 w-2.5 opacity-60" />
+                    )}
+                  </button>
+                </div>
 
-                {/* 4 Clean Apple Receipt Key-Value Rows */}
-                <dl className="mt-4 divide-y divide-[var(--glass-hairline)] border-y border-[var(--glass-hairline)] text-xs">
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--text-muted)]">目标对象</dt>
-                    <dd className="font-mono font-medium text-[var(--text-primary)]">
+                {/* Compact 4-Cell Metadata Strip (Eliminates 650px Horizontal Eye Ping-Pong) */}
+                <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-[var(--glass-hairline)] bg-black/[0.02] dark:bg-white/[0.02] px-4 py-3 sm:grid-cols-4">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-muted)]">目标对象</div>
+                    <div className="mt-0.5 truncate font-mono text-[12.5px] font-medium text-[var(--text-primary)]">
                       {item.target_id}
-                    </dd>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--text-muted)]">发起智能体</dt>
-                    <dd className="font-mono text-[var(--text-primary)]">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-muted)]">发起智能体</div>
+                    <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-primary)]">
                       {item.caller_agent}
-                    </dd>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--text-muted)]">受控工具</dt>
-                    <dd className="font-mono text-[var(--text-primary)]">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-muted)]">受控工具</div>
+                    <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-primary)]">
                       {item.tool_name}
-                    </dd>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between py-2.5">
-                    <dt className="text-[var(--text-muted)]">关联运行</dt>
-                    <dd className="font-mono text-[var(--text-secondary)]">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-[var(--text-muted)]">关联运行</div>
+                    <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-secondary)]">
                       {item.run_id ?? "独立演示工单"}
-                    </dd>
+                    </div>
                   </div>
-                </dl>
+                </div>
 
-                {/* Collapsible JSON Payload */}
-                <div className="mt-3">
-                  <div className="flex items-center justify-between">
+                {/* Collapsible JSON Payload Preview */}
+                <AnimatePresence initial={false}>
+                  {isPayloadOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                      className="overflow-hidden"
+                    >
+                      <div className="relative mt-3">
+                        <button
+                          type="button"
+                          aria-label="复制结构化载荷 JSON"
+                          onClick={() =>
+                            void copyText(
+                              payloadCopyKey,
+                              JSON.stringify(item.payload, null, 2),
+                              "载荷 JSON",
+                            )
+                          }
+                          className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md border border-[var(--glass-border)] bg-[var(--surface-card)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          {copiedKey === payloadCopyKey ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-500" />
+                              已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              复制
+                            </>
+                          )}
+                        </button>
+                        <pre className="m-0 overflow-x-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3.5 pr-20 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          {JSON.stringify(item.payload, null, 2)}
+                        </pre>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* Refined Stripe / Linear Footer Bar */}
+                <div className="mt-4 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap items-center gap-3 text-xs">
                     <button
                       type="button"
                       aria-expanded={isPayloadOpen}
@@ -374,7 +541,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                           [item.approval_id]: !prev[item.approval_id],
                         }))
                       }
-                      className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       {isPayloadOpen ? (
                         <ChevronDown className="h-3.5 w-3.5" />
@@ -383,85 +550,56 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                       )}
                       <span>查看载荷 JSON</span>
                     </button>
-
-                    {isPayloadOpen && (
-                      <button
-                        type="button"
-                        aria-label="复制结构化载荷 JSON"
-                        onClick={() => void handleCopyPayload(item)}
-                        className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        {copiedId === item.approval_id ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-500" />
-                            已复制
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            复制
-                          </>
-                        )}
-                      </button>
+                    {isPending && (
+                      <>
+                        <span className="text-[var(--glass-border-strong)]">·</span>
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          人工二次确认后写库
+                        </span>
+                      </>
                     )}
                   </div>
 
-                  <AnimatePresence initial={false}>
-                    {isPayloadOpen && (
-                      <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: "auto" }}
-                        exit={{ opacity: 0, height: 0 }}
-                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                        className="overflow-hidden"
+                  {isPending ? (
+                    <div className="flex w-full sm:w-auto items-center gap-2">
+                      <RippleButton
+                        variant="reject"
+                        size="md"
+                        className="flex-1 sm:flex-initial px-4 h-9"
+                        onClick={() => openDecisionDialog(item, "rejected")}
                       >
-                        <pre className="mt-2 overflow-x-auto rounded-xl bg-[var(--glass-code-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                          {JSON.stringify(item.payload, null, 2)}
-                        </pre>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                        拒绝
+                      </RippleButton>
+                      <RippleButton
+                        variant="apple"
+                        size="md"
+                        className="flex-1 sm:flex-initial px-5 h-9 font-medium"
+                        onClick={() => openDecisionDialog(item, "approved")}
+                      >
+                        批准并执行
+                      </RippleButton>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
+                      <span>
+                        审批人{" "}
+                        <strong className="font-mono font-medium text-[var(--text-primary)]">
+                          {item.reviewer ?? "—"}
+                        </strong>
+                      </span>
+                      <span className="font-mono tabular-nums">
+                        {item.decided_at ? formatDateTime(item.decided_at) : "—"}
+                      </span>
+                    </div>
+                  )}
                 </div>
-
-                {/* Receipt Footer Action Buttons or Audit Summary */}
-                {isPending ? (
-                  <div className="mt-5 grid grid-cols-2 gap-2.5">
-                    <RippleButton
-                      variant="reject"
-                      size="md"
-                      onClick={() => openDecisionDialog(item, "rejected")}
-                    >
-                      拒绝
-                    </RippleButton>
-                    <RippleButton
-                      variant="apple"
-                      size="md"
-                      className="font-semibold"
-                      onClick={() => openDecisionDialog(item, "approved")}
-                    >
-                      批准并执行
-                    </RippleButton>
-                  </div>
-                ) : (
-                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-                    <span>
-                      审批人{" "}
-                      <strong className="font-mono text-[var(--text-primary)]">
-                        {item.reviewer ?? "—"}
-                      </strong>
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      {item.decided_at ? formatDateTime(item.decided_at) : "—"}
-                    </span>
-                  </div>
-                )}
               </div>
             );
           })}
         </div>
       )}
 
-      {/* Reference Video 00:00-00:02 Apple Centered Dark/Light Receipt Confirmation Dialog */}
+      {/* Apple Centered Receipt Confirmation Dialog */}
       <Dialog
         open={modalState !== null}
         onOpenChange={(open) => {
@@ -476,18 +614,17 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               className="space-y-5"
             >
-              {/* Centered Receipt Icon + Title */}
               <div className="flex flex-col items-center text-center">
                 <div
                   className={cn(
                     "flex h-12 w-12 items-center justify-center rounded-full",
                     modalState.decision === "approved"
-                      ? "bg-emerald-500 text-white"
+                      ? "bg-emerald-600/90 text-white"
                       : "bg-rose-500/15 text-rose-500",
                   )}
                 >
                   {modalState.decision === "approved" ? (
-                    <Check className="h-6 w-6" strokeWidth={2.5} />
+                    <Check className="h-6 w-6" strokeWidth={2.4} />
                   ) : (
                     <AlertTriangle className="h-5 w-5" />
                   )}
@@ -502,14 +639,12 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                 </DialogDescription>
               </div>
 
-              {/* Impact Notice */}
               <div className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
                 {modalState.decision === "approved"
                   ? ACTION_META[modalState.item.action_type].impactApprove
                   : ACTION_META[modalState.item.action_type].impactReject}
               </div>
 
-              {/* Clean Inputs */}
               <div className="space-y-3">
                 <label className="block space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
@@ -546,7 +681,6 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                 </label>
               </div>
 
-              {/* Wide Apple Primary Confirm Button */}
               <div className="space-y-2 pt-1">
                 <RippleButton
                   variant={modalState.decision === "approved" ? "apple" : "danger"}
