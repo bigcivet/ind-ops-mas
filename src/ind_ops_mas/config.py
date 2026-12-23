@@ -59,6 +59,27 @@ class Settings(BaseSettings):
     mqtt_password: str = Field(default="")
     mqtt_topic_prefix: str = Field(default="factory", min_length=1, max_length=32)
 
+    # Live background telemetry stream (disabled by default for deterministic pytest isolation)
+    live_telemetry: bool = Field(
+        default=False,
+        description=(
+            "Enable continuous background live telemetry ingestion during FastAPI lifespan "
+            "(set IND_OPS_LIVE_TELEMETRY=1 for live local demos)."
+        ),
+    )
+    live_telemetry_interval_seconds: float = Field(
+        default=2.5,
+        ge=0.2,
+        le=60.0,
+        description="Sampling interval in seconds for the live telemetry stream loop.",
+    )
+    live_telemetry_max_records_per_device: int = Field(
+        default=240,
+        ge=20,
+        le=5000,
+        description="Rolling window cap on telemetry_records rows retained per device.",
+    )
+
     # MCP server feature toggles (hot-plug)
     mcp_telemetry_enabled: bool = Field(default=True)
     mcp_knowledge_enabled: bool = Field(default=True)

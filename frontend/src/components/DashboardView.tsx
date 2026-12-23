@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,7 +6,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ApiClientError, apiClient } from "../api/client";
+import { ApiClientError, apiClient, isAbortError } from "../api/client";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AlertItem,
@@ -23,6 +23,9 @@ interface DashboardViewProps {
   onJumpToCollaborate: (deviceId: string, presetQuery: string) => void;
   onJumpToMcp: () => void;
 }
+
+const LIVE_POLL_INTERVAL_MS = 2500;
+const TELEMETRY_WINDOW_LIMIT = 30;
 
 const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
   running: { label: "运行中", dot: "bg-emerald-500/90" },
@@ -51,20 +54,46 @@ export function DashboardView({
   const [otherAlertsOpen, setOtherAlertsOpen] = useState<boolean>(false);
   const [loadingDevices, setLoadingDevices] = useState<boolean>(true);
   const [loadingTelemetry, setLoadingTelemetry] = useState<boolean>(false);
+  const [manualRefreshing, setManualRefreshing] = useState<boolean>(false);
+  const [liveEnabled, setLiveEnabled] = useState<boolean>(true);
   const [errorBanner, setErrorBanner] = useState<{ code: string; message: string } | null>(
     null,
   );
 
-  const fetchOverview = useCallback(async (manual = false) => {
-    setLoadingDevices(true);
+  const selectedDeviceIdRef = useRef<string | null>(null);
+  const silentInFlightRef = useRef<boolean>(false);
+  const silentAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    selectedDeviceIdRef.current = selectedDeviceId;
+  }, [selectedDeviceId]);
+
+  const fetchOverview = useCallback(async (manual = false, signal?: AbortSignal) => {
+    if (manual) {
+      setManualRefreshing(true);
+    } else {
+      setLoadingDevices(true);
+    }
     setErrorBanner(null);
     try {
-      const [devRes, alertRes] = await Promise.all([
-        apiClient.listDevices(),
-        apiClient.listAlerts(),
+      const targetDeviceId = selectedDeviceIdRef.current;
+      const [devRes, alertRes, telRes] = await Promise.all([
+        apiClient.listDevices({ signal }),
+        apiClient.listAlerts({ signal }),
+        manual && targetDeviceId
+          ? apiClient.getDeviceTelemetry(targetDeviceId, {
+              limit: TELEMETRY_WINDOW_LIMIT,
+              signal,
+            })
+          : Promise.resolve(null),
       ]);
+      if (signal?.aborted) return;
+
       setDevices(devRes.devices);
       setAlerts(alertRes.alerts);
+      if (telRes && targetDeviceId === selectedDeviceIdRef.current) {
+        setTelemetry(telRes.records);
+      }
       setSelectedDeviceId((prev) => {
         if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
         const prioritized =
@@ -73,20 +102,31 @@ export function DashboardView({
         return prioritized ? prioritized.device_id : null;
       });
       if (manual) {
-        toast.success(`已同步 ${devRes.devices.length} 台设备台账`);
+        toast.success(`已同步 ${devRes.devices.length} 台设备台账与实时遥测`);
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
       const message = err instanceof Error ? err.message : "加载监控数据失败";
       setErrorBanner({ code, message });
       if (manual) toast.error(`[${code}] ${message}`);
     } finally {
-      setLoadingDevices(false);
+      if (!signal?.aborted) {
+        if (manual) {
+          setManualRefreshing(false);
+        } else {
+          setLoadingDevices(false);
+        }
+      }
     }
   }, []);
 
   useEffect(() => {
-    void fetchOverview(false);
+    const controller = new AbortController();
+    void fetchOverview(false, controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [fetchOverview]);
 
   useEffect(() => {
@@ -94,28 +134,126 @@ export function DashboardView({
       setTelemetry([]);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadingTelemetry(true);
     apiClient
-      .getDeviceTelemetry(selectedDeviceId, { limit: 30 })
-      .then((res) => {
-        if (!cancelled) setTelemetry(res.records);
+      .getDeviceTelemetry(selectedDeviceId, {
+        limit: TELEMETRY_WINDOW_LIMIT,
+        signal: controller.signal,
       })
-      .catch((err) => {
-        if (!cancelled) {
-          setTelemetry([]);
-          const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
-          const message = err instanceof Error ? err.message : "加载设备遥测数据失败";
-          setErrorBanner({ code, message });
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setTelemetry(res.records);
         }
       })
+      .catch((err) => {
+        if (controller.signal.aborted || isAbortError(err)) return;
+        setTelemetry([]);
+        const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
+        const message = err instanceof Error ? err.message : "加载设备遥测数据失败";
+        setErrorBanner({ code, message });
+      })
       .finally(() => {
-        if (!cancelled) setLoadingTelemetry(false);
+        if (!controller.signal.aborted) setLoadingTelemetry(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedDeviceId]);
+
+  // Silent background polling (2.5s cadence, concurrency-guarded, pauses when tab hidden)
+  useEffect(() => {
+    if (!liveEnabled) {
+      silentAbortRef.current?.abort();
+      silentAbortRef.current = null;
+      silentInFlightRef.current = false;
+      return;
+    }
+
+    let disposed = false;
+
+    const runSilentSync = async () => {
+      if (
+        disposed ||
+        silentInFlightRef.current ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+
+      silentInFlightRef.current = true;
+      const controller = new AbortController();
+      silentAbortRef.current = controller;
+      const targetDeviceId = selectedDeviceIdRef.current;
+
+      try {
+        const [devRes, alertRes, telRes] = await Promise.all([
+          apiClient.listDevices({ signal: controller.signal }),
+          apiClient.listAlerts({ signal: controller.signal }),
+          targetDeviceId
+            ? apiClient.getDeviceTelemetry(targetDeviceId, {
+                limit: TELEMETRY_WINDOW_LIMIT,
+                signal: controller.signal,
+              })
+            : Promise.resolve(null),
+        ]);
+
+        if (disposed || controller.signal.aborted) return;
+
+        setDevices(devRes.devices);
+        setAlerts(alertRes.alerts);
+        if (telRes && targetDeviceId === selectedDeviceIdRef.current) {
+          setTelemetry(telRes.records);
+        }
+        setSelectedDeviceId((prev) => {
+          if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
+          const prioritized =
+            devRes.devices.find((d) => d.status === "fault" || d.status === "warning") ??
+            devRes.devices[0];
+          return prioritized ? prioritized.device_id : null;
+        });
+        setErrorBanner(null);
+      } catch (err) {
+        if (disposed || controller.signal.aborted || isAbortError(err)) return;
+        const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
+        const message = err instanceof Error ? err.message : "实时遥测同步失败";
+        setErrorBanner({ code, message });
+      } finally {
+        if (silentAbortRef.current === controller) {
+          silentAbortRef.current = null;
+          silentInFlightRef.current = false;
+        }
+      }
+    };
+
+    const timerId = window.setInterval(() => {
+      void runSilentSync();
+    }, LIVE_POLL_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        const current = silentAbortRef.current;
+        if (current) {
+          silentAbortRef.current = null;
+          silentInFlightRef.current = false;
+          current.abort();
+        }
+      } else if (document.visibilityState === "visible") {
+        void runSilentSync();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      const current = silentAbortRef.current;
+      silentAbortRef.current = null;
+      silentInFlightRef.current = false;
+      current?.abort();
+    };
+  }, [liveEnabled]);
 
   const lines = useMemo(
     () => Array.from(new Set(devices.map((d) => d.line_id))).sort(),
@@ -203,15 +341,50 @@ export function DashboardView({
               })}
             </div>
 
-            <button
-              type="button"
-              aria-label="刷新设备列表"
-              onClick={() => void fetchOverview(true)}
-              disabled={loadingDevices}
-              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", loadingDevices && "animate-spin")} />
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={liveEnabled}
+                aria-label={liveEnabled ? "暂停实时遥测刷新" : "恢复实时遥测刷新"}
+                title={
+                  liveEnabled
+                    ? "每 2.5 秒静默刷新，点击定格当前画面"
+                    : "已暂停实时流，点击恢复自动刷新"
+                }
+                data-live-toggle="true"
+                onClick={() => setLiveEnabled((v) => !v)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  liveEnabled
+                    ? "border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)] hover:border-[var(--glass-border-strong)]"
+                    : "border-transparent bg-transparent text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)]",
+                )}
+              >
+                <span className="relative flex h-1.5 w-1.5">
+                  {liveEnabled && (
+                    <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                  )}
+                  <span
+                    className={cn(
+                      "relative inline-flex h-1.5 w-1.5 rounded-full transition-colors",
+                      liveEnabled ? "bg-emerald-500" : "bg-zinc-400/75",
+                    )}
+                  />
+                </span>
+                <span>{liveEnabled ? "实时" : "已暂停"}</span>
+              </button>
+
+              <button
+                type="button"
+                aria-label="刷新设备列表"
+                onClick={() => void fetchOverview(true)}
+                disabled={manualRefreshing}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", manualRefreshing && "animate-spin")} />
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-[var(--glass-hairline)] bg-white/75 dark:bg-white/[0.02] p-1.5 backdrop-blur-md">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
@@ -9,7 +9,7 @@ import {
   Sun,
 } from "lucide-react";
 import { Toaster } from "sonner";
-import { apiClient } from "./api/client";
+import { apiClient, isAbortError } from "./api/client";
 import { ApprovalsView } from "./components/ApprovalsView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
@@ -48,27 +48,92 @@ export function App() {
     query: string;
   }>({ deviceId: "cnc-01", query: "" });
 
-  const refreshGlobalStatus = useCallback(async () => {
-    const [healthRes, approvalsRes] = await Promise.allSettled([
-      apiClient.getHealth(),
-      apiClient.listApprovals("pending"),
-    ]);
+  const globalSyncInFlightRef = useRef<boolean>(false);
+  const globalAbortRef = useRef<AbortController | null>(null);
 
-    if (healthRes.status === "fulfilled") {
-      setHealth(healthRes.value);
-      setHealthError(false);
-    } else {
-      setHealthError(true);
-    }
-
-    if (approvalsRes.status === "fulfilled") {
-      setPendingApprovals(approvalsRes.value.total);
-    }
+  const abortGlobalSync = useCallback((targetController?: AbortController | null) => {
+    const current = globalAbortRef.current;
+    if (!current) return;
+    if (targetController && current !== targetController) return;
+    globalAbortRef.current = null;
+    globalSyncInFlightRef.current = false;
+    current.abort();
   }, []);
 
+  const refreshGlobalStatus = useCallback(
+    async (options?: { force?: boolean }) => {
+      const force = Boolean(options?.force);
+      if (force) {
+        abortGlobalSync();
+      } else if (globalSyncInFlightRef.current) {
+        return;
+      }
+
+      const controller = new AbortController();
+      globalAbortRef.current = controller;
+      globalSyncInFlightRef.current = true;
+      try {
+        const [healthRes, approvalsRes] = await Promise.allSettled([
+          apiClient.getHealth({ signal: controller.signal }),
+          apiClient.listApprovals("pending", { signal: controller.signal }),
+        ]);
+
+        if (controller.signal.aborted || globalAbortRef.current !== controller) return;
+
+        if (healthRes.status === "fulfilled") {
+          setHealth(healthRes.value);
+          setHealthError(false);
+        } else if (!isAbortError(healthRes.reason)) {
+          setHealthError(true);
+        }
+
+        if (approvalsRes.status === "fulfilled") {
+          setPendingApprovals(approvalsRes.value.total);
+        }
+      } finally {
+        if (globalAbortRef.current === controller) {
+          globalAbortRef.current = null;
+          globalSyncInFlightRef.current = false;
+        }
+      }
+    },
+    [abortGlobalSync],
+  );
+
   useEffect(() => {
-    void refreshGlobalStatus();
-  }, [refreshGlobalStatus]);
+    let disposed = false;
+
+    const triggerSync = () => {
+      if (
+        disposed ||
+        globalSyncInFlightRef.current ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      void refreshGlobalStatus({ force: false });
+    };
+
+    // Initial mount fetch (force=true prevents StrictMode double-mount drops)
+    void refreshGlobalStatus({ force: true });
+
+    const timerId = window.setInterval(triggerSync, 4500);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        abortGlobalSync();
+      } else if (document.visibilityState === "visible") {
+        triggerSync();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      abortGlobalSync();
+    };
+  }, [abortGlobalSync, refreshGlobalStatus]);
 
   const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {
     setCollabDraft({ deviceId, query: presetQuery });
@@ -316,7 +381,7 @@ export function App() {
                 initialDeviceId={collabDraft.deviceId}
                 initialQuery={collabDraft.query}
                 pendingApprovalCount={pendingApprovals}
-                onApprovalsChanged={() => void refreshGlobalStatus()}
+                onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
                 onJumpToApprovals={() => setActiveTab("approvals")}
                 onJumpToMonitor={() => setActiveTab("monitor")}
                 onJumpToMcp={() => setActiveTab("mcp")}
@@ -329,10 +394,10 @@ export function App() {
               />
             )}
             {activeTab === "approvals" && (
-              <ApprovalsView onApprovalsChanged={() => void refreshGlobalStatus()} />
+              <ApprovalsView onApprovalsChanged={() => void refreshGlobalStatus({ force: true })} />
             )}
             {activeTab === "mcp" && (
-              <McpServersView onStatusChanged={() => void refreshGlobalStatus()} />
+              <McpServersView onStatusChanged={() => void refreshGlobalStatus({ force: true })} />
             )}
           </motion.div>
         </AnimatePresence>

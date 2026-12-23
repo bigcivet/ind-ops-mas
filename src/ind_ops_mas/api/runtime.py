@@ -1293,6 +1293,7 @@ class ApiRuntime:
         mcp_manager: McpManagerProtocol,
         orchestrator: Any,
         mqtt_connected: bool = False,
+        live_stream: Any | None = None,
     ) -> None:
         self.engine = engine
         self.session_factory = session_factory
@@ -1300,6 +1301,7 @@ class ApiRuntime:
         self.mcp_manager = mcp_manager
         self.orchestrator = orchestrator
         self.mqtt_connected = mqtt_connected
+        self.live_stream = live_stream
 
     def check_db_ok(self) -> bool:
         try:
