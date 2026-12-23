@@ -166,12 +166,6 @@ export function KnowledgeView({
 
   // Core catalog & reference data
   const [docs, setDocs] = useState<KnowledgeDocSummary[]>([]);
-  const [summaryStats, setSummaryStats] = useState({
-    total: 0,
-    customCount: 0,
-    builtinCount: 0,
-    activeChunks: 0,
-  });
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [lines, setLines] = useState<ProductionLineItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -185,7 +179,8 @@ export function KnowledgeView({
     initialDeviceId ?? null,
   );
 
-  // Per-doc concurrency lock for toggle/edit/delete
+  // Per-doc concurrency lock for toggle/edit/delete (sync ref + reactive state)
+  const busyDocIdsRef = useRef<Set<string>>(new Set());
   const [busyDocIds, setBusyDocIds] = useState<Record<string, boolean>>({});
 
   // Upload / Create Dialog
@@ -231,6 +226,7 @@ export function KnowledgeView({
   const [sandboxOpen, setSandboxOpen] = useState<boolean>(false);
   const [sandboxQuery, setSandboxQuery] = useState<string>("");
   const [sandboxDeviceId, setSandboxDeviceId] = useState<string>("");
+  const [sandboxResultDeviceId, setSandboxResultDeviceId] = useState<string>("");
   const [sandboxTopK, setSandboxTopK] = useState<number>(5);
   const [sandboxLoading, setSandboxLoading] = useState<boolean>(false);
   const [sandboxResult, setSandboxResult] = useState<KnowledgeSearchResult | null>(null);
@@ -293,12 +289,6 @@ export function KnowledgeView({
       if (controller.signal.aborted) return;
 
       setDocs(docsRes.items);
-      setSummaryStats({
-        total: docsRes.total,
-        customCount: docsRes.custom_count,
-        builtinCount: docsRes.builtin_count,
-        activeChunks: docsRes.active_chunks,
-      });
       if (devicesRes) setDevices(devicesRes.devices);
       if (linesRes) setLines(linesRes.lines);
       if (manual) {
@@ -388,7 +378,24 @@ export function KnowledgeView({
     });
   }, [deviceFilterId, docs, scopeFilter, searchQuery]);
 
+  const summaryStats = useMemo(() => {
+    let builtinCount = 0;
+    let activeChunks = 0;
+    for (const doc of docs) {
+      if (doc.is_builtin) builtinCount += 1;
+      if (doc.is_active) activeChunks += Math.max(0, doc.chunk_count || 0);
+    }
+    return {
+      total: docs.length,
+      customCount: Math.max(0, docs.length - builtinCount),
+      builtinCount,
+      activeChunks: Math.max(0, activeChunks),
+    };
+  }, [docs]);
+
   const setDocBusy = (docId: string, busy: boolean) => {
+    if (busy) busyDocIdsRef.current.add(docId);
+    else busyDocIdsRef.current.delete(docId);
     setBusyDocIds((prev) => {
       if (busy) return { ...prev, [docId]: true };
       const next = { ...prev };
@@ -418,7 +425,7 @@ export function KnowledgeView({
 
     setFormScopeType(targetScope);
     setFormDeviceId(targetDev);
-    setFormLineId(lines[0]?.line_id ?? "line-a");
+    setFormLineId(lines[0]?.line_id ?? "");
     setFormDeviceType(deviceTypeOptions[0] ?? "cnc_machine");
     setCreateOpen(true);
   };
@@ -437,6 +444,10 @@ export function KnowledgeView({
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (submittingCreate) {
+      e.target.value = "";
+      return;
+    }
     const file = e.target.files?.[0] ?? null;
     acceptCandidateFile(file);
     e.target.value = "";
@@ -446,6 +457,7 @@ export function KnowledgeView({
     e.preventDefault();
     e.stopPropagation();
     setDraggingFile(false);
+    if (submittingCreate) return;
     const file = e.dataTransfer.files?.[0] ?? null;
     acceptCandidateFile(file);
   };
@@ -622,7 +634,7 @@ export function KnowledgeView({
 
   // --- Toggle Active Switch (Per-Doc Concurrency Lock) ---
   const handleToggleActive = async (doc: KnowledgeDocSummary, nextActive: boolean) => {
-    if (!canWrite || doc.is_builtin || getOwn(busyDocIds, doc.doc_id)) return;
+    if (!canWrite || doc.is_builtin || busyDocIdsRef.current.has(doc.doc_id)) return;
     setDocBusy(doc.doc_id, true);
     try {
       const updated = await apiClient.updateKnowledgeDoc(doc.doc_id, {
@@ -631,12 +643,6 @@ export function KnowledgeView({
       setDocs((prev) =>
         prev.map((item) => (item.doc_id === updated.doc_id ? updated : item)),
       );
-      setSummaryStats((prev) => ({
-        ...prev,
-        activeChunks:
-          prev.activeChunks +
-          (nextActive ? updated.chunk_count : -updated.chunk_count),
-      }));
       toast.success(
         nextActive
           ? `已启用「${updated.title}」并热重载检索索引`
@@ -661,13 +667,13 @@ export function KnowledgeView({
     setEditDesc(doc.description);
     setEditScopeType(doc.scope_type);
     setEditDeviceId(doc.device_id ?? devices[0]?.device_id ?? "");
-    setEditLineId(doc.line_id ?? lines[0]?.line_id ?? "line-a");
+    setEditLineId(doc.line_id ?? lines[0]?.line_id ?? "");
     setEditDeviceType(doc.device_type ?? deviceTypeOptions[0] ?? "cnc_machine");
     setEditActive(doc.is_active);
   };
 
   const handleSaveEdit = async () => {
-    if (!editTarget || savingEdit || getOwn(busyDocIds, editTarget.doc_id)) return;
+    if (!editTarget || savingEdit || busyDocIdsRef.current.has(editTarget.doc_id)) return;
     const trimmedTitle = editTitle.trim();
     if (trimmedTitle.length < 2 || trimmedTitle.length > 200) {
       toast.warning("手册标题长度需在 2 至 200 个字符之间。");
@@ -715,7 +721,7 @@ export function KnowledgeView({
 
   // --- Delete Confirm ---
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deletingDoc || getOwn(busyDocIds, deleteTarget.doc_id)) return;
+    if (!deleteTarget || deletingDoc || busyDocIdsRef.current.has(deleteTarget.doc_id)) return;
     setDeletingDoc(true);
     setDocBusy(deleteTarget.doc_id, true);
     try {
@@ -736,6 +742,13 @@ export function KnowledgeView({
   };
 
   // --- Retrieval Sandbox ---
+  const closeSandboxModal = useCallback(() => {
+    sandboxAbortRef.current?.abort();
+    sandboxAbortRef.current = null;
+    setSandboxOpen(false);
+    setSandboxLoading(false);
+  }, []);
+
   const openSandboxModal = () => {
     if (!sandboxDeviceId && deviceFilterId) {
       setSandboxDeviceId(deviceFilterId);
@@ -752,6 +765,7 @@ export function KnowledgeView({
       return;
     }
 
+    const submittedDeviceId = sandboxDeviceId;
     sandboxAbortRef.current?.abort();
     const controller = new AbortController();
     sandboxAbortRef.current = controller;
@@ -762,13 +776,14 @@ export function KnowledgeView({
       const res = await apiClient.searchKnowledgeDocs(
         {
           query: q,
-          device_id: sandboxDeviceId || null,
+          device_id: submittedDeviceId || null,
           top_k: sandboxTopK,
         },
         { signal: controller.signal },
       );
       if (controller.signal.aborted) return;
       setSandboxResult(res);
+      setSandboxResultDeviceId(submittedDeviceId);
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return;
       if (err instanceof ApiClientError) {
@@ -1410,10 +1425,13 @@ export function KnowledgeView({
           <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl bg-[var(--glass-pill-bg)] p-1">
             <button
               type="button"
+              disabled={submittingCreate}
               data-kb-create-tab="upload"
-              onClick={() => setCreateTab("upload")}
+              onClick={() => {
+                if (!submittingCreate) setCreateTab("upload");
+              }}
               className={cn(
-                "flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                "flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50",
                 createTab === "upload"
                   ? "liquid-pill-active text-[var(--text-primary)]"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1424,10 +1442,13 @@ export function KnowledgeView({
             </button>
             <button
               type="button"
+              disabled={submittingCreate}
               data-kb-create-tab="text"
-              onClick={() => setCreateTab("text")}
+              onClick={() => {
+                if (!submittingCreate) setCreateTab("text");
+              }}
               className={cn(
-                "flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-medium transition-colors cursor-pointer",
+                "flex items-center justify-center gap-1.5 rounded-xl py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50",
                 createTab === "text"
                   ? "liquid-pill-active text-[var(--text-primary)]"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1445,16 +1466,21 @@ export function KnowledgeView({
                   ref={fileInputRef}
                   type="file"
                   accept=".pdf,.docx,.md,.txt"
+                  disabled={submittingCreate}
                   onChange={handleFileInputChange}
                   data-kb-file-input="true"
                   className="hidden"
                 />
                 <div
                   role="button"
-                  tabIndex={0}
+                  tabIndex={submittingCreate ? -1 : 0}
+                  aria-disabled={submittingCreate}
                   data-kb-dropzone="true"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    if (!submittingCreate) fileInputRef.current?.click();
+                  }}
                   onKeyDown={(e) => {
+                    if (submittingCreate) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       fileInputRef.current?.click();
@@ -1462,7 +1488,7 @@ export function KnowledgeView({
                   }}
                   onDragOver={(e) => {
                     e.preventDefault();
-                    setDraggingFile(true);
+                    if (!submittingCreate) setDraggingFile(true);
                   }}
                   onDragLeave={(e) => {
                     e.preventDefault();
@@ -1471,6 +1497,7 @@ export function KnowledgeView({
                   onDrop={handleDropFile}
                   className={cn(
                     "flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed px-4 py-6 text-center transition-colors cursor-pointer",
+                    submittingCreate && "pointer-events-none opacity-60",
                     draggingFile
                       ? "border-sky-400 bg-sky-500/8"
                       : "border-[var(--glass-border-strong)] bg-[var(--glass-subtle-bg)] hover:bg-[var(--surface-hover)]",
@@ -1488,12 +1515,14 @@ export function KnowledgeView({
                       </div>
                       <button
                         type="button"
+                        disabled={submittingCreate}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (submittingCreate) return;
                           setSelectedFile(null);
                           setFileError(null);
                         }}
-                        className="rounded-full border border-[var(--glass-border)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        className="rounded-full border border-[var(--glass-border)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-45"
                       >
                         重选
                       </button>
@@ -1579,6 +1608,7 @@ export function KnowledgeView({
                   </span>
                   <textarea
                     rows={7}
+                    maxLength={500000}
                     value={textContent}
                     onChange={(e) => setTextContent(e.target.value)}
                     placeholder={
@@ -1662,104 +1692,114 @@ export function KnowledgeView({
       >
         <DialogContent
           data-kb-preview-dialog="true"
-          className="flex max-h-[88vh] w-[min(92vw,680px)] max-w-[680px] flex-col overflow-hidden"
+          className="max-h-[88vh] w-[min(92vw,680px)] max-w-[680px] overflow-hidden"
         >
-          <DialogHeader className="shrink-0">
-            <DialogTitle className="flex flex-wrap items-center gap-2">
-              <span className="truncate">{previewMeta?.title ?? "手册切片详情"}</span>
-              {previewMeta && (
-                <span
-                  className={cn(
-                    "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
-                    getOwn(
-                      SCOPE_STYLE,
-                      previewMeta.is_builtin ? "builtin" : previewMeta.scope_type,
-                    ) ?? SCOPE_STYLE.builtin,
-                  )}
-                >
-                  {previewMeta.scope_label}
-                </span>
-              )}
-            </DialogTitle>
-            {previewMeta && (
-              <DialogDescription className="font-mono text-[11px] tabular-nums">
-                {previewMeta.filename} · {previewMeta.chunk_count} 个索引切片 ·{" "}
-                {previewMeta.char_count.toLocaleString("zh-CN")} 字 · 上传者{" "}
-                {previewMeta.uploaded_by}
-              </DialogDescription>
-            )}
-          </DialogHeader>
-
-          <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1">
-            {previewMeta?.description && (
-              <div className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
-                {previewMeta.description}
-              </div>
-            )}
-
-            {previewLoading ? (
-              <div className="space-y-2.5">
-                {[0, 1, 2].map((i) => (
-                  <Skeleton key={i} className="h-28 rounded-2xl" />
-                ))}
-              </div>
-            ) : previewError ? (
-              <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
-                {previewError}
-              </div>
-            ) : previewDoc && previewDoc.chunks.length > 0 ? (
-              <div className="space-y-3">
-                {previewDoc.chunks.map((chunk) => (
-                  <article
-                    key={chunk.chunk_id}
-                    data-kb-chunk-card={chunk.chunk_id}
-                    className="rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--text-muted)]">
-                          #{String(chunk.chunk_index + 1).padStart(2, "0")}
-                        </span>
-                        <h4 className="m-0 truncate text-xs font-semibold text-[var(--text-primary)]">
-                          {chunk.section_title}
-                        </h4>
-                      </div>
-                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                        {chunk.char_count} 字
-                      </span>
-                    </div>
-
-                    <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-secondary)]">
-                      {chunk.content}
-                    </p>
-
-                    {chunk.keywords.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-1">
-                        {chunk.keywords.slice(0, 8).map((kw) => (
-                          <span
-                            key={kw}
-                            className="rounded-md bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
-                          >
-                            {kw}
-                          </span>
-                        ))}
-                      </div>
+          <div className="flex max-h-[calc(88vh-3rem)] flex-col overflow-hidden">
+            <DialogHeader className="shrink-0">
+              <DialogTitle className="flex flex-wrap items-center gap-2">
+                <span className="truncate">{previewMeta?.title ?? "手册切片详情"}</span>
+                {previewMeta && (
+                  <span
+                    className={cn(
+                      "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                      getOwn(
+                        SCOPE_STYLE,
+                        previewMeta.is_builtin ? "builtin" : previewMeta.scope_type,
+                      ) ?? SCOPE_STYLE.builtin,
                     )}
-                  </article>
-                ))}
-              </div>
-            ) : (
-              <div className="py-10 text-center text-xs text-[var(--text-muted)]">
-                暂无可展示的切片内容。
-              </div>
-            )}
-          </div>
+                  >
+                    {previewMeta.scope_label}
+                  </span>
+                )}
+              </DialogTitle>
+              {previewMeta && (
+                <DialogDescription className="font-mono text-[11px] tabular-nums">
+                  {previewMeta.filename} · {previewMeta.chunk_count} 个索引切片 ·{" "}
+                  {previewMeta.char_count.toLocaleString("zh-CN")} 字 · 上传者{" "}
+                  {previewMeta.uploaded_by}
+                </DialogDescription>
+              )}
+            </DialogHeader>
 
-          <DialogFooter className="shrink-0">
-            <RippleButton variant="glass" size="sm" onClick={closePreviewModal}>
-              关闭
-            </RippleButton>
-          </DialogFooter>
+            <div
+              data-kb-preview-scroll="true"
+              className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1"
+            >
+              {previewMeta?.description && (
+                <div className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+                  {previewMeta.description}
+                </div>
+              )}
+
+              {previewLoading ? (
+                <div className="space-y-2.5">
+                  {[0, 1, 2].map((i) => (
+                    <Skeleton key={i} className="h-28 rounded-2xl" />
+                  ))}
+                </div>
+              ) : previewError ? (
+                <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+                  {previewError}
+                </div>
+              ) : previewDoc && previewDoc.chunks.length > 0 ? (
+                <div className="space-y-3">
+                  {previewDoc.chunks.map((chunk) => (
+                    <article
+                      key={chunk.chunk_id}
+                      data-kb-chunk-card={chunk.chunk_id}
+                      className="rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-[var(--text-muted)]">
+                            #{String(chunk.chunk_index + 1).padStart(2, "0")}
+                          </span>
+                          <h4 className="m-0 truncate text-xs font-semibold text-[var(--text-primary)]">
+                            {chunk.section_title}
+                          </h4>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                          {chunk.char_count} 字
+                        </span>
+                      </div>
+
+                      <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {chunk.content}
+                      </p>
+
+                      {chunk.keywords.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {chunk.keywords.slice(0, 8).map((kw) => (
+                            <span
+                              key={kw}
+                              className="rounded-md bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
+                            >
+                              {kw}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <div className="py-10 text-center text-xs text-[var(--text-muted)]">
+                  暂无可展示的切片内容。
+                </div>
+              )}
+            </div>
+
+            <DialogFooter className="shrink-0">
+              <RippleButton
+                variant="glass"
+                size="sm"
+                data-kb-preview-close="true"
+                onClick={closePreviewModal}
+              >
+                关闭
+              </RippleButton>
+            </DialogFooter>
+          </div>
         </DialogContent>
       </Dialog>
 
@@ -1930,227 +1970,230 @@ export function KnowledgeView({
       <Dialog
         open={sandboxOpen}
         onOpenChange={(open) => {
-          if (!open) {
-            sandboxAbortRef.current?.abort();
-            setSandboxOpen(false);
-          }
+          if (!open) closeSandboxModal();
         }}
       >
         <DialogContent
           data-kb-sandbox-dialog="true"
-          className="flex max-h-[88vh] w-[min(92vw,680px)] max-w-[680px] flex-col overflow-hidden"
+          className="max-h-[88vh] w-[min(92vw,680px)] max-w-[680px] overflow-hidden"
         >
-          <DialogHeader className="shrink-0">
-            <DialogTitle>实时作用域检索沙盒</DialogTitle>
-            <DialogDescription>
-              直连 knowledge-mcp 三级作用域检索，实时验证「设备专属优先命中、跨设备零串台」。
-            </DialogDescription>
-          </DialogHeader>
+          <div className="flex max-h-[calc(88vh-3rem)] flex-col overflow-hidden">
+            <DialogHeader className="shrink-0">
+              <DialogTitle>实时作用域检索沙盒</DialogTitle>
+              <DialogDescription>
+                直连 knowledge-mcp 三级作用域检索，实时验证「设备专属优先命中、跨设备零串台」。
+              </DialogDescription>
+            </DialogHeader>
 
-          <form
-            onSubmit={(e) => void handleRunSandboxSearch(e)}
-            className="mt-4 shrink-0 space-y-3"
-          >
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                type="text"
-                maxLength={500}
-                value={sandboxQuery}
-                onChange={(e) => setSandboxQuery(e.target.value)}
-                placeholder="输入故障码或现象，例如：主轴过温 ERR-DEMO-8848"
-                data-kb-sandbox-query="true"
-                className="h-9 flex-1 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
-              />
-              <RippleButton
-                type="submit"
-                variant="apple"
-                size="sm"
-                disabled={sandboxLoading}
-                data-kb-sandbox-submit="true"
-                className="shrink-0"
-              >
-                {sandboxLoading ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    <span>检索中…</span>
-                  </>
-                ) : (
-                  <>
-                    <Search className="h-3.5 w-3.5" />
-                    <span>测试检索</span>
-                  </>
-                )}
-              </RippleButton>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <label className="block space-y-1 sm:col-span-2">
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  检索上下文设备（自动带入所属产线与机型）
-                </span>
-                <select
-                  value={sandboxDeviceId}
-                  onChange={(e) => setSandboxDeviceId(e.target.value)}
-                  data-kb-sandbox-device="true"
-                  className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+            <form
+              onSubmit={(e) => void handleRunSandboxSearch(e)}
+              className="mt-4 shrink-0 space-y-3"
+            >
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={sandboxQuery}
+                  onChange={(e) => setSandboxQuery(e.target.value)}
+                  placeholder="输入故障码或现象，例如：主轴过温 ERR-DEMO-8848"
+                  data-kb-sandbox-query="true"
+                  className="h-9 flex-1 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                />
+                <RippleButton
+                  type="submit"
+                  variant="apple"
+                  size="sm"
+                  disabled={sandboxLoading}
+                  data-kb-sandbox-submit="true"
+                  className="shrink-0"
                 >
-                  <option value="">全厂通用视角（仅检索全局与预置手册）</option>
-                  {devices.map((d) => (
-                    <option key={d.device_id} value={d.device_id}>
-                      {d.device_id} — {d.name} ({d.line_id} / {d.device_type})
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  {sandboxLoading ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>检索中…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Search className="h-3.5 w-3.5" />
+                      <span>测试检索</span>
+                    </>
+                  )}
+                </RippleButton>
+              </div>
 
-              <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  返回上限 (Top-K)
-                </span>
-                <select
-                  value={String(sandboxTopK)}
-                  onChange={(e) => setSandboxTopK(Number(e.target.value))}
-                  data-kb-sandbox-topk="true"
-                  className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
-                >
-                  <option value="3">Top 3</option>
-                  <option value="5">Top 5</option>
-                  <option value="8">Top 8</option>
-                </select>
-              </label>
-            </div>
-          </form>
-
-          {/* Sandbox Results */}
-          <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1">
-            {sandboxError && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
-                <span>
-                  {sandboxError.code ? `[${sandboxError.code}] ` : ""}
-                  {sandboxError.message}
-                </span>
-                {sandboxError.code === "MCP_SERVER_DISABLED" && onJumpToMcp && (
-                  <RippleButton
-                    variant="apple"
-                    size="xs"
-                    onClick={() => {
-                      setSandboxOpen(false);
-                      onJumpToMcp();
-                    }}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    检索上下文设备（自动带入所属产线与机型）
+                  </span>
+                  <select
+                    value={sandboxDeviceId}
+                    onChange={(e) => setSandboxDeviceId(e.target.value)}
+                    data-kb-sandbox-device="true"
+                    className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
                   >
-                    前往 MCP 启用
-                  </RippleButton>
-                )}
-              </div>
-            )}
+                    <option value="">全厂通用视角（仅检索全局与预置手册）</option>
+                    {devices.map((d) => (
+                      <option key={d.device_id} value={d.device_id}>
+                        {d.device_id} — {d.name} ({d.line_id} / {d.device_type})
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-            {sandboxLoading ? (
-              <div className="space-y-2.5">
-                {[0, 1, 2].map((i) => (
-                  <Skeleton key={i} className="h-24 rounded-2xl" />
-                ))}
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    返回上限 (Top-K)
+                  </span>
+                  <select
+                    value={String(sandboxTopK)}
+                    onChange={(e) => setSandboxTopK(Number(e.target.value))}
+                    data-kb-sandbox-topk="true"
+                    className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                  >
+                    <option value="3">Top 3</option>
+                    <option value="5">Top 5</option>
+                    <option value="8">Top 8</option>
+                  </select>
+                </label>
               </div>
-            ) : sandboxResult ? (
-              <>
-                <div
-                  data-kb-sandbox-summary="true"
-                  className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-2 text-[11px] text-[var(--text-muted)]"
-                >
+            </form>
+
+            {/* Sandbox Results */}
+            <div
+              data-kb-sandbox-scroll="true"
+              className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1"
+            >
+              {sandboxError && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
                   <span>
-                    检索词：<strong className="text-[var(--text-primary)]">{sandboxResult.query}</strong>
-                    {" · "}上下文：
-                    <code className="font-mono text-[var(--text-primary)]">
-                      {sandboxDeviceId || "global"}
-                    </code>
+                    {sandboxError.code ? `[${sandboxError.code}] ` : ""}
+                    {sandboxError.message}
                   </span>
-                  <span className="font-mono tabular-nums">
-                    命中 {sandboxResult.total} 条
-                  </span>
+                  {sandboxError.code === "MCP_SERVER_DISABLED" && onJumpToMcp && (
+                    <RippleButton
+                      variant="apple"
+                      size="xs"
+                      onClick={() => {
+                        closeSandboxModal();
+                        onJumpToMcp();
+                      }}
+                    >
+                      前往 MCP 启用
+                    </RippleButton>
+                  )}
                 </div>
+              )}
 
-                {sandboxResult.results.length === 0 ? (
+              {sandboxLoading ? (
+                <div className="space-y-2.5">
+                  {[0, 1, 2].map((i) => (
+                    <Skeleton key={i} className="h-24 rounded-2xl" />
+                  ))}
+                </div>
+              ) : sandboxResult ? (
+                <>
                   <div
-                    data-kb-sandbox-empty="true"
-                    className="rounded-2xl border border-dashed border-[var(--glass-border)] px-4 py-8 text-center text-xs text-[var(--text-muted)]"
+                    data-kb-sandbox-summary="true"
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-2 text-[11px] text-[var(--text-muted)]"
                   >
-                    当前设备作用域下未命中相关手册切片（其他设备的专属手册已被严格隔离，零串台）。
+                    <span>
+                      检索词：<strong className="text-[var(--text-primary)]">{sandboxResult.query}</strong>
+                      {" · "}上下文：
+                      <code
+                        data-kb-sandbox-result-context="true"
+                        className="font-mono text-[var(--text-primary)]"
+                      >
+                        {sandboxResultDeviceId || "global"}
+                      </code>
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      命中 {sandboxResult.total} 条
+                    </span>
                   </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    {sandboxResult.results.map((item, idx) => {
-                      const pct = Math.min(
-                        100,
-                        Math.max(0, Math.round(item.score * 100)),
-                      );
-                      const scopeKey = item.is_builtin
-                        ? "builtin"
-                        : (item.scope_type ?? "global");
-                      const scopeClass =
-                        getOwn(SCOPE_STYLE, scopeKey) ?? SCOPE_STYLE.builtin;
 
-                      return (
-                        <div
-                          key={`${item.doc_id ?? item.doc_name}-${idx}`}
-                          data-kb-sandbox-hit={idx}
-                          className="rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3.5 space-y-2"
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-                              <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--text-primary)]">
-                                #{idx + 1}
-                              </span>
-                              <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                {item.doc_name}
-                              </span>
-                              <span className="text-[11px] text-[var(--text-muted)]">
-                                — {item.section}
-                              </span>
-                              {item.scope_label && (
-                                <span
-                                  data-kb-sandbox-scope-badge={idx}
-                                  className={cn(
-                                    "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none whitespace-nowrap",
-                                    scopeClass,
-                                  )}
-                                >
-                                  {item.scope_label}
+                  {sandboxResult.results.length === 0 ? (
+                    <div
+                      data-kb-sandbox-empty="true"
+                      className="rounded-2xl border border-dashed border-[var(--glass-border)] px-4 py-8 text-center text-xs text-[var(--text-muted)]"
+                    >
+                      当前设备作用域下未命中相关手册切片（其他设备的专属手册已被严格隔离，零串台）。
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {sandboxResult.results.map((item, idx) => {
+                        const pct = Math.min(
+                          100,
+                          Math.max(0, Math.round(item.score * 100)),
+                        );
+                        const scopeKey = item.is_builtin
+                          ? "builtin"
+                          : (item.scope_type ?? "global");
+                        const scopeClass =
+                          getOwn(SCOPE_STYLE, scopeKey) ?? SCOPE_STYLE.builtin;
+
+                        return (
+                          <div
+                            key={`${item.doc_id ?? item.doc_name}-${idx}`}
+                            data-kb-sandbox-hit={idx}
+                            className="rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3.5 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="rounded-md border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--text-primary)]">
+                                  #{idx + 1}
                                 </span>
-                              )}
+                                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                  {item.doc_name}
+                                </span>
+                                <span className="text-[11px] text-[var(--text-muted)]">
+                                  — {item.section}
+                                </span>
+                                {item.scope_label && (
+                                  <span
+                                    data-kb-sandbox-scope-badge={idx}
+                                    className={cn(
+                                      "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none whitespace-nowrap",
+                                      scopeClass,
+                                    )}
+                                  >
+                                    {item.scope_label}
+                                  </span>
+                                )}
+                              </div>
+
+                              <span className="shrink-0 pt-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                                {pct}%
+                              </span>
                             </div>
 
-                            <span className="shrink-0 pt-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-                              {pct}%
-                            </span>
+                            <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-secondary)]">
+                              {item.excerpt}
+                            </p>
                           </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="rounded-2xl border border-dashed border-[var(--glass-border)] px-4 py-8 text-center text-xs text-[var(--text-muted)]">
+                  输入故障码或设备症状并选择上下文设备，实时查看多智能体将引用的 Top-K SOP 切片。
+                </div>
+              )}
+            </div>
 
-                          <p className="m-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--text-secondary)]">
-                            {item.excerpt}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-[var(--glass-border)] px-4 py-8 text-center text-xs text-[var(--text-muted)]">
-                输入故障码或设备症状并选择上下文设备，实时查看多智能体将引用的 Top-K SOP 切片。
-              </div>
-            )}
+            <DialogFooter className="shrink-0">
+              <RippleButton
+                variant="glass"
+                size="sm"
+                data-kb-sandbox-close="true"
+                onClick={closeSandboxModal}
+              >
+                关闭
+              </RippleButton>
+            </DialogFooter>
           </div>
-
-          <DialogFooter className="shrink-0">
-            <RippleButton
-              variant="glass"
-              size="sm"
-              onClick={() => {
-                sandboxAbortRef.current?.abort();
-                setSandboxOpen(false);
-              }}
-            >
-              关闭
-            </RippleButton>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

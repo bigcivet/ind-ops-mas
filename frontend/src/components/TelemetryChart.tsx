@@ -573,9 +573,9 @@ export function TelemetryChart({
           <div className="min-w-0 pr-2 sm:pr-3">
             <div
               data-kpi-latest-header="true"
-              className="flex min-h-[22px] flex-nowrap items-center gap-1 whitespace-nowrap text-[11px] text-[var(--text-muted)]"
+              className="flex min-h-[22px] flex-wrap sm:flex-nowrap items-center gap-1 text-[11px] text-[var(--text-muted)]"
             >
-              <span className="shrink-0">最新读数</span>
+              <span className="shrink-0 whitespace-nowrap">最新读数</span>
               <span
                 title={trendTitle}
                 data-trend-indicator={stats.trendDirection}
