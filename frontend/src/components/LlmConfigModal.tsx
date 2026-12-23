@@ -212,6 +212,10 @@ export function LlmConfigModal({
 
   const handleTestConnection = async () => {
     if (testing || saving || resetting) return;
+    if (clearApiKey && provider !== "ollama") {
+      toast.warning("请先保存以清空密钥，或取消勾选后再测试连通。");
+      return;
+    }
     const cleanUrl = baseUrl.trim();
     const cleanModel = model.trim();
     if (!cleanUrl || !cleanModel) {
@@ -377,8 +381,9 @@ export function LlmConfigModal({
   const sourceMeta = getOwn(SOURCE_META, config?.source) ?? SOURCE_META.offline;
   const presets = config?.presets ?? [];
   const isBusy = testing || saving || resetting;
-  const isCustomWithKey = Boolean(config?.source === "custom" && config.has_api_key);
+  const isCustomWithKey = Boolean(config?.has_api_key && config.source !== "env");
   const isSwitchingFromEnv = Boolean(config?.source === "env" && provider !== "ollama");
+  const testBlockedByClearKey = clearApiKey && provider !== "ollama";
 
   return (
     <>
@@ -648,19 +653,26 @@ export function LlmConfigModal({
                       </div>
 
                       {isCustomWithKey && (
-                        <label className="mt-1.5 inline-flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={clearApiKey}
-                            disabled={isBusy}
-                            onChange={(e) => {
-                              setClearApiKey(e.target.checked);
-                              if (e.target.checked) setApiKeyInput("");
-                            }}
-                            className="h-3.5 w-3.5 rounded border-[var(--glass-border-strong)] accent-rose-500"
-                          />
-                          <span>清空当前已加密保存的 API Key</span>
-                        </label>
+                        <div className="mt-1.5 space-y-1">
+                          <label className="inline-flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={clearApiKey}
+                              disabled={isBusy}
+                              onChange={(e) => {
+                                setClearApiKey(e.target.checked);
+                                if (e.target.checked) setApiKeyInput("");
+                              }}
+                              className="h-3.5 w-3.5 rounded border-[var(--glass-border-strong)] accent-rose-500"
+                            />
+                            <span>清空当前已加密保存的 API Key</span>
+                          </label>
+                          {testBlockedByClearKey && (
+                            <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300/90">
+                              已勾选清空密钥，请先保存以生效，或取消勾选后再执行「测试连通」。
+                            </p>
+                          )}
+                        </div>
                       )}
 
                       {isSwitchingFromEnv && (
@@ -739,7 +751,12 @@ export function LlmConfigModal({
                 <RippleButton
                   variant="glass"
                   size="sm"
-                  disabled={isBusy || loading}
+                  disabled={isBusy || loading || testBlockedByClearKey}
+                  title={
+                    testBlockedByClearKey
+                      ? "请先保存以清空密钥，或取消勾选后再测试连通"
+                      : undefined
+                  }
                   data-llm-test-btn="true"
                   onClick={() => void handleTestConnection()}
                 >

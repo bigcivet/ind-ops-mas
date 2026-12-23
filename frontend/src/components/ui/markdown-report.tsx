@@ -111,10 +111,21 @@ function renderInline(input: string, depth = 0, keyPrefix = "in"): ReactNode[] {
       }
     }
 
-    // 4. Chinese SOP document citation: 《...》
+    // 4. Chinese SOP document citation: 《...》 (bounded 120-char scan, zero-alloc, early-break on nested 《)
     if (ch === "《") {
-      const closeIdx = input.indexOf("》", idx + 1);
-      if (closeIdx > idx + 1 && closeIdx - idx <= 120) {
+      const scanEnd = Math.min(len, idx + 121);
+      let closeIdx = -1;
+      for (let j = idx + 1; j < scanEnd; j += 1) {
+        const cj = input[j];
+        if (cj === "》") {
+          closeIdx = j;
+          break;
+        }
+        if (cj === "《") {
+          break;
+        }
+      }
+      if (closeIdx > idx + 1) {
         flushPlain();
         const titleText = input.slice(idx + 1, closeIdx);
         nodes.push(
@@ -150,7 +161,14 @@ function parseMarkdownHeading(trimmed: string): { level: 1 | 2 | 3 | 4; text: st
   if (hashes === 1 && after[0] !== " " && after[0] !== "\t") {
     return null;
   }
-  const headingText = after.replace(/^\s+/, "").replace(/\s+#+\s*$/, "").trim();
+  let headingText = after.trim();
+  let end = headingText.length;
+  while (end > 0 && headingText[end - 1] === "#") {
+    end -= 1;
+  }
+  if (end < headingText.length && end > 0 && /\s/.test(headingText[end - 1])) {
+    headingText = headingText.slice(0, end).trimEnd();
+  }
   if (!headingText) return null;
   return { level: hashes as 1 | 2 | 3 | 4, text: headingText };
 }
@@ -327,13 +345,16 @@ function parseBlocks(text: string): BlockNode[] {
 }
 
 function renderListItemBody(body: string, keyPrefix: string): ReactNode {
-  // Highlight clean short "Key：Value" lead-ins when not starting with markdown tokens
+  // Highlight clean short "Key：Value" lead-ins without splitting inside code or unclosed **bold**
   const colonIdx = body.search(/[:：]/);
+  const prefix = colonIdx > 0 ? body.slice(0, colonIdx) : "";
+  const boldMarkerCount = prefix ? (prefix.match(/\*\*/g)?.length ?? 0) : 0;
   if (
     colonIdx > 0 &&
     colonIdx <= 14 &&
-    !body.slice(0, colonIdx).includes("`") &&
-    !body.slice(0, colonIdx).includes("http")
+    !prefix.includes("`") &&
+    !prefix.includes("http") &&
+    boldMarkerCount % 2 === 0
   ) {
     const keyPart = body.slice(0, colonIdx).trim();
     const valPart = body.slice(colonIdx + 1).trim();

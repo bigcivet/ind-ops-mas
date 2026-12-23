@@ -452,6 +452,8 @@ export function McpServersView({
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const modalAbortRef = useRef<AbortController | null>(null);
+  const toggleAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const probeAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const activeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const focusRafRef = useRef<number | null>(null);
@@ -462,9 +464,15 @@ export function McpServersView({
   }, [activePopover]);
 
   useEffect(() => {
+    const toggleMap = toggleAbortMapRef.current;
+    const probeMap = probeAbortMapRef.current;
     return () => {
       loadAbortRef.current?.abort();
       modalAbortRef.current?.abort();
+      toggleMap.forEach((ctrl) => ctrl.abort());
+      toggleMap.clear();
+      probeMap.forEach((ctrl) => ctrl.abort());
+      probeMap.clear();
       if (focusRafRef.current !== null) {
         cancelAnimationFrame(focusRafRef.current);
         focusRafRef.current = null;
@@ -699,9 +707,14 @@ export function McpServersView({
     const name = server.server_name;
     if (getOwn(togglingServers, name)) return;
 
+    const controller = new AbortController();
+    toggleAbortMapRef.current.set(name, controller);
     setTogglingServers((prev) => ({ ...prev, [name]: true }));
     try {
-      const res = await apiClient.toggleMcpServer(name, nextEnabled);
+      const res = await apiClient.toggleMcpServer(name, nextEnabled, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       toast.success(`${res.server_name} 已${res.enabled ? "启用" : "停用"}`, {
         description: res.enabled
           ? "权限网关已恢复工具调度。"
@@ -710,17 +723,23 @@ export function McpServersView({
       await loadServersAndStats(false);
       onStatusChanged();
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
       if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
       } else {
         toast.error("切换 MCP 服务状态失败");
       }
     } finally {
-      setTogglingServers((prev) => {
-        const next = { ...prev };
-        delete next[name];
-        return next;
-      });
+      if (toggleAbortMapRef.current.get(name) === controller) {
+        toggleAbortMapRef.current.delete(name);
+      }
+      if (!controller.signal.aborted) {
+        setTogglingServers((prev) => {
+          const next = { ...prev };
+          delete next[name];
+          return next;
+        });
+      }
     }
   };
 
@@ -733,9 +752,14 @@ export function McpServersView({
       }
       if (getOwn(probingServers, serverName)) return;
 
+      const controller = new AbortController();
+      probeAbortMapRef.current.set(serverName, controller);
       setProbingServers((prev) => ({ ...prev, [serverName]: true }));
       try {
-        const res = await apiClient.testMcpServer(serverName);
+        const res = await apiClient.testMcpServer(serverName, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
         setProbeLatencies((prev) => ({ ...prev, [serverName]: res.latency_ms }));
         setJustCreatedServer((prev) =>
           prev?.serverName === serverName ? null : prev,
@@ -755,6 +779,7 @@ export function McpServersView({
         await loadServersAndStats(false);
         onStatusChanged();
       } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return;
         const msg =
           err instanceof ApiClientError
             ? `[${err.errorCode}] ${err.message}`
@@ -763,11 +788,16 @@ export function McpServersView({
               : "连通探测请求失败";
         toast.error(msg);
       } finally {
-        setProbingServers((prev) => {
-          const next = { ...prev };
-          delete next[serverName];
-          return next;
-        });
+        if (probeAbortMapRef.current.get(serverName) === controller) {
+          probeAbortMapRef.current.delete(serverName);
+        }
+        if (!controller.signal.aborted) {
+          setProbingServers((prev) => {
+            const next = { ...prev };
+            delete next[serverName];
+            return next;
+          });
+        }
       }
     },
     [isAdmin, loadServersAndStats, onStatusChanged, probingServers],
