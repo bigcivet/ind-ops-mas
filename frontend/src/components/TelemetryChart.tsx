@@ -10,11 +10,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Activity } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import { cn, formatShortTime, formatTimeHM } from "../lib/utils";
 import type { DeviceItem, TelemetryPoint } from "../types/api";
-import { LiquidGlassCard } from "./fx/LiquidGlassCard";
 import { NumberTicker } from "./fx/NumberTicker";
 import { Badge } from "./ui/badge";
 import { Skeleton } from "./ui/skeleton";
@@ -99,7 +97,7 @@ function TelemetryTooltip({ active, payload, device, activeKey }: CustomTooltipP
   ];
 
   return (
-    <div className="liquid-glass-elevated min-w-[200px] rounded-xl p-3">
+    <div className="liquid-glass-elevated min-w-[196px] rounded-xl p-3">
       <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-1.5">
         <span className="font-mono text-[11px] font-medium tabular-nums text-[var(--text-secondary)]">
           {point.fullTime}
@@ -129,7 +127,7 @@ function TelemetryTooltip({ active, payload, device, activeKey }: CustomTooltipP
               className={cn(
                 "font-mono tabular-nums",
                 row.over
-                  ? "font-semibold text-rose-600 dark:text-rose-400"
+                  ? "font-semibold text-rose-500"
                   : "text-[var(--text-primary)]",
               )}
             >
@@ -137,13 +135,6 @@ function TelemetryTooltip({ active, payload, device, activeKey }: CustomTooltipP
             </span>
           </div>
         ))}
-      </div>
-
-      <div className="mt-1.5 flex items-center justify-between border-t border-[var(--glass-hairline)] pt-1.5 text-[11px]">
-        <span className="text-[var(--text-muted)]">健康度</span>
-        <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
-          {formatFinite(point.health_score, 1)} / 100
-        </span>
       </div>
     </div>
   );
@@ -160,8 +151,8 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "temperature",
         label: "温度",
         unit: "°C",
-        colorDark: "#f43f5e",
-        colorLight: "#e11d48",
+        colorDark: "#ff453a",
+        colorLight: "#d70015",
         threshold: device.temp_threshold,
         decimals: 1,
       },
@@ -169,8 +160,8 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "vibration",
         label: "振动",
         unit: "mm/s",
-        colorDark: "#f59e0b",
-        colorLight: "#d97706",
+        colorDark: "#ff9f0a",
+        colorLight: "#c93400",
         threshold: device.vibration_threshold,
         decimals: 2,
       },
@@ -187,8 +178,8 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
         key: "rpm",
         label: "转速",
         unit: "RPM",
-        colorDark: "#10b981",
-        colorLight: "#059669",
+        colorDark: "#30d158",
+        colorLight: "#1b8a42",
         decimals: 0,
       },
     ],
@@ -256,35 +247,17 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
     };
   }, [activeConfig.key, activeConfig.threshold, chartData]);
 
-  const gridStroke = theme === "dark" ? "rgba(148,163,184,0.1)" : "rgba(15,23,42,0.07)";
-  const axisStroke = theme === "dark" ? "#94a3b8" : "#475569";
+  const gridStroke = theme === "dark" ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)";
+  const axisStroke = theme === "dark" ? "#8a8a95" : "#59595e";
   const gradientId = `tel-grad-${safeUid}-${activeConfig.key}`;
 
   return (
-    <LiquidGlassCard elevated className="flex h-full flex-col p-4 sm:p-5">
-      {/* Header + Clean Segmented Metric Switcher */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <Activity className="h-4 w-4 shrink-0 text-[#0071e3] dark:text-[#0a84ff]" />
-            <h3 className="text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
-              遥测趋势 · {device.name}
-            </h3>
-            <Badge variant="mono">{device.device_id}</Badge>
-          </div>
-          <p className="mt-1 text-xs text-[var(--text-muted)]">
-            {device.line_id} · {device.device_type} · 额定上限{" "}
-            <span className="font-mono tabular-nums">
-              T≤{formatFinite(device.temp_threshold, 0)}°C / V≤
-              {formatFinite(device.vibration_threshold, 1)} / I≤
-              {formatFinite(device.current_threshold, 0)}A
-            </span>
-          </p>
-        </div>
-
+    <div className="space-y-5">
+      {/* Metric Segmented Control + Naked 4-Number Editorial Readouts */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
-          aria-label="遥测参数切换"
+          aria-label="遥测维度切换"
           className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] p-0.5"
         >
           {metrics.map((m) => {
@@ -297,15 +270,15 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                 aria-selected={active}
                 onClick={() => setMetric(m.key)}
                 className={cn(
-                  "relative rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500",
+                  "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   active
                     ? "text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                 )}
               >
                 {active && (
                   <motion.span
-                    layoutId="oscilloscope-metric-pill"
+                    layoutId="monitor-metric-pill"
                     transition={{ type: "spring", stiffness: 420, damping: 32 }}
                     className="liquid-pill-active absolute inset-0 rounded-full"
                   />
@@ -315,26 +288,28 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
             );
           })}
         </div>
+
+        {stats && (
+          <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+            最新采样 {stats.latest.fullTime}
+          </span>
+        )}
       </div>
 
-      {/* Hairline-Divided Telemetry Readout Strip (Zero Box-in-Box Clutter) */}
+      {/* Naked 4 High-Contrast Tabular Numbers (Zero Small Boxes!) */}
       {stats ? (
-        <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 border-y border-[var(--glass-hairline)] py-3 gap-y-3 sm:divide-x sm:divide-[var(--glass-hairline)]">
-          <div className="col-span-2 sm:col-span-1 sm:pr-3">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 border-y border-[var(--glass-hairline)] py-4">
+          <div>
             <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <span>最新{activeConfig.label}</span>
+              <span>最新读数</span>
               {stats.isOver && (
-                <span className="rounded bg-[var(--semantic-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-300">
-                  越限
-                </span>
+                <span className="text-[10px] font-semibold text-rose-500">越限</span>
               )}
             </div>
             <div
               className={cn(
-                "mt-0.5 font-mono text-xl font-semibold tabular-nums tracking-tight",
-                stats.isOver
-                  ? "text-rose-600 dark:text-rose-400"
-                  : "text-[var(--text-primary)]",
+                "mt-1 font-mono text-2xl font-semibold tabular-nums tracking-tight",
+                stats.isOver ? "text-rose-500" : "text-[var(--text-primary)]",
               )}
             >
               {Number.isFinite(stats.latestVal) ? (
@@ -349,71 +324,70 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
             </div>
           </div>
 
-          <div className="sm:px-3">
+          <div>
             <div className="text-[11px] text-[var(--text-muted)]">窗口峰值</div>
-            <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-              {formatFinite(stats.peak, activeConfig.decimals)} {activeConfig.unit}
+            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+              {formatFinite(stats.peak, activeConfig.decimals)}
+              <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
+                {activeConfig.unit}
+              </span>
             </div>
           </div>
 
-          <div className="sm:px-3">
+          <div>
             <div className="text-[11px] text-[var(--text-muted)]">窗口均值</div>
-            <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-              {formatFinite(stats.avg, activeConfig.decimals)} {activeConfig.unit}
+            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+              {formatFinite(stats.avg, activeConfig.decimals)}
+              <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
+                {activeConfig.unit}
+              </span>
             </div>
           </div>
 
-          <div className="sm:px-3">
+          <div>
             <div className="text-[11px] text-[var(--text-muted)]">额定阈值</div>
-            <div className="mt-1 font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-              {activeConfig.threshold !== undefined
-                ? `${formatFinite(activeConfig.threshold, activeConfig.key === "vibration" ? 1 : 0)} ${activeConfig.unit}`
-                : "监控参考"}
-            </div>
-          </div>
-
-          <div className="sm:pl-3">
-            <div className="text-[11px] text-[var(--text-muted)]">实时健康度</div>
-            <div
-              className={cn(
-                "mt-1 font-mono text-sm font-medium tabular-nums",
-                stats.latest.health_score >= 80
-                  ? "text-emerald-700 dark:text-emerald-400"
-                  : stats.latest.health_score >= 60
-                    ? "text-amber-700 dark:text-amber-400"
-                    : "text-rose-700 dark:text-rose-400",
+            <div className="mt-1 font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+              {activeConfig.threshold !== undefined ? (
+                <>
+                  {formatFinite(
+                    activeConfig.threshold,
+                    activeConfig.key === "vibration" ? 1 : 0,
+                  )}
+                  <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
+                    {activeConfig.unit}
+                  </span>
+                </>
+              ) : (
+                <span className="text-sm text-[var(--text-muted)]">参考曲线</span>
               )}
-            >
-              {formatFinite(stats.latest.health_score, 1)}
-              <span className="text-[11px] font-normal text-[var(--text-muted)]"> /100</span>
             </div>
           </div>
         </div>
       ) : (
-        loading && <Skeleton className="mt-4 h-14 w-full" />
+        loading && <Skeleton className="h-16 w-full" />
       )}
 
-      {/* Clean Precision Recharts AreaChart (Zero Neon Blur) */}
-      <div className="mt-4 flex-1 min-h-[260px]">
+      {/* Full-Width Immediate-Draw Recharts AreaChart (isAnimationActive={false} guarantees 100% complete curve!) */}
+      <div>
         {loading ? (
-          <Skeleton className="h-[268px] w-full" />
+          <Skeleton className="h-[310px] w-full" />
         ) : chartData.length === 0 ? (
-          <div className="flex h-[268px] items-center justify-center rounded-xl border border-dashed border-[var(--glass-border)] text-xs text-[var(--text-muted)]">
+          <div className="flex h-[310px] items-center justify-center rounded-2xl border border-dashed border-[var(--glass-border)] text-xs text-[var(--text-muted)]">
             该设备暂无遥测采样记录。
           </div>
         ) : (
-          <div className="h-[272px] w-full">
+          <div className="h-[316px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 14, right: 12, left: -6, bottom: 2 }}
+                margin={{ top: 14, right: 12, left: -8, bottom: 2 }}
               >
                 <defs>
                   <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
                     <stop
                       offset="0%"
                       stopColor={strokeColor}
-                      stopOpacity={theme === "dark" ? 0.2 : 0.14}
+                      stopOpacity={theme === "dark" ? 0.18 : 0.12}
                     />
                     <stop offset="100%" stopColor={strokeColor} stopOpacity={0.0} />
                   </linearGradient>
@@ -438,7 +412,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                 />
                 <Tooltip
                   cursor={{
-                    stroke: theme === "dark" ? "rgba(148,163,184,0.35)" : "rgba(15,23,42,0.2)",
+                    stroke: theme === "dark" ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.18)",
                     strokeWidth: 1,
                     strokeDasharray: "4 4",
                   }}
@@ -449,14 +423,14 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                 {activeConfig.threshold !== undefined && (
                   <ReferenceLine
                     y={activeConfig.threshold}
-                    stroke="#e11d48"
-                    strokeOpacity={0.75}
+                    stroke="#ff453a"
+                    strokeOpacity={0.78}
                     strokeWidth={1.25}
                     strokeDasharray="5 4"
                     label={{
                       value: `告警阈值 ${formatFinite(activeConfig.threshold, activeConfig.key === "vibration" ? 1 : 0)} ${activeConfig.unit}`,
                       position: "insideTopRight",
-                      fill: theme === "dark" ? "#fda4af" : "#be123c",
+                      fill: theme === "dark" ? "#ff8a80" : "#c81e32",
                       fontSize: 11,
                       fontWeight: 500,
                     }}
@@ -468,8 +442,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                   stroke={strokeColor}
                   strokeWidth={2}
                   fill={`url(#${gradientId})`}
-                  isAnimationActive={true}
-                  animationDuration={280}
+                  isAnimationActive={false}
                   dot={(dotProps) => {
                     const { cx, cy, payload, index } = dotProps as {
                       cx?: number;
@@ -492,7 +465,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                           cx={cx}
                           cy={cy}
                           r={2.2}
-                          fill={theme === "dark" ? "#0b1120" : "#ffffff"}
+                          fill={theme === "dark" ? "#121215" : "#ffffff"}
                           stroke={strokeColor}
                           strokeWidth={1.5}
                         />
@@ -503,9 +476,9 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                         key={`dot-anom-${index ?? 0}`}
                         cx={cx}
                         cy={cy}
-                        r={3.6}
-                        fill="#e11d48"
-                        stroke={theme === "dark" ? "#0b1120" : "#ffffff"}
+                        r={3.5}
+                        fill="#ff453a"
+                        stroke={theme === "dark" ? "#121215" : "#ffffff"}
                         strokeWidth={1.5}
                       />
                     );
@@ -513,7 +486,7 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
                   activeDot={{
                     r: 5,
                     fill: strokeColor,
-                    stroke: theme === "dark" ? "#0b1120" : "#ffffff",
+                    stroke: theme === "dark" ? "#121215" : "#ffffff",
                     strokeWidth: 2,
                   }}
                 />
@@ -522,6 +495,6 @@ export function TelemetryChart({ device, records, loading }: TelemetryChartProps
           </div>
         )}
       </div>
-    </LiquidGlassCard>
+    </div>
   );
 }

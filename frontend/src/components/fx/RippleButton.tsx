@@ -4,26 +4,28 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/utils";
 
 const rippleButtonVariants = cva(
-  "group relative inline-flex items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap font-medium select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/80 focus-visible:ring-offset-1 focus-visible:ring-offset-transparent disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-45 transition-colors duration-150",
+  "group relative inline-flex items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap font-medium select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/80 dark:focus-visible:ring-white/60 focus-visible:ring-offset-1 focus-visible:ring-offset-transparent disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-40 transition-colors duration-150",
   {
     variants: {
       variant: {
+        apple:
+          "rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 shadow-sm",
         primary:
-          "rounded-lg bg-[#0071e3] dark:bg-[#0a84ff] text-white border border-white/15 shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_14px_-4px_rgba(0,113,227,0.45)] hover:bg-[#0077ed] dark:hover:bg-[#2393ff]",
+          "rounded-full bg-[#0071e3] dark:bg-[#0a84ff] text-white hover:bg-[#0077ed] dark:hover:bg-[#2393ff] shadow-sm",
         glass:
-          "rounded-lg bg-[var(--glass-pill-bg)] backdrop-blur-md text-[var(--text-primary)] border border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-black/[0.04] dark:hover:bg-white/[0.09]",
+          "rounded-full bg-[var(--glass-pill-bg)] backdrop-blur-md text-[var(--text-primary)] border border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
         approve:
-          "rounded-lg bg-emerald-600 text-white border border-white/15 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] hover:bg-emerald-500",
+          "rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 shadow-sm",
         reject:
-          "rounded-lg bg-[var(--semantic-danger-soft)] text-rose-700 dark:text-rose-300 border border-[var(--semantic-danger-border)] hover:bg-rose-500/20",
+          "rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] border border-[var(--glass-border)] hover:text-rose-600 dark:hover:text-rose-400 hover:border-[var(--semantic-danger-border)]",
         danger:
-          "rounded-lg bg-rose-600 text-white border border-white/15 hover:bg-rose-500",
+          "rounded-full bg-rose-600 text-white hover:bg-rose-500",
         ghost:
-          "rounded-lg bg-transparent text-[var(--text-secondary)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)]",
+          "rounded-full bg-transparent text-[var(--text-secondary)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)]",
       },
       size: {
-        xs: "h-7 px-2.5 text-[11px]",
-        sm: "h-8 px-3 text-xs",
+        xs: "h-7 px-3 text-[11px]",
+        sm: "h-8 px-3.5 text-xs",
         md: "h-9 px-4 text-[13px]",
         lg: "h-10 px-5 text-sm",
         icon: "h-8 w-8 p-0",
@@ -101,7 +103,7 @@ export const RippleButton = React.forwardRef<HTMLButtonElement, RippleButtonProp
             <motion.span
               key={r.id}
               aria-hidden="true"
-              initial={{ opacity: 0.32, scale: 0 }}
+              initial={{ opacity: 0.28, scale: 0 }}
               animate={{ opacity: 0, scale: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
@@ -111,7 +113,7 @@ export const RippleButton = React.forwardRef<HTMLButtonElement, RippleButtonProp
                 width: r.size,
                 height: r.size,
               }}
-              className="pointer-events-none absolute rounded-full bg-white/35"
+              className="pointer-events-none absolute rounded-full bg-current opacity-20"
             />
           ))}
         </AnimatePresence>
