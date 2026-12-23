@@ -25,9 +25,10 @@ import type {
   ApprovalItem,
   ApprovalStatus,
 } from "../types/api";
+import { LiquidGlassCard } from "./fx/LiquidGlassCard";
+import { NumberTicker } from "./fx/NumberTicker";
+import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import {
   Dialog,
   DialogContent,
@@ -45,7 +46,6 @@ interface ApprovalsViewProps {
 const ACTION_META: Record<
   ApprovalActionType,
   {
-    label: string;
     short: string;
     icon: typeof FilePlus2;
     impactApprove: string;
@@ -54,24 +54,23 @@ const ACTION_META: Record<
   }
 > = {
   draft_workorder: {
-    label: "起草维修工单 (draft_workorder)",
     short: "起草维修工单",
     icon: FilePlus2,
-    impactApprove: "批准后将正式签发该草稿工单并流转至已批准待派单状态，写入不可篡改审计日志。",
+    impactApprove:
+      "批准后将正式签发该草稿工单并流转至已批准待派单状态，写入不可篡改审计日志。",
     impactReject: "拒绝后该草稿工单将被驳回终止，不会进入现场派工执行队列。",
   },
   request_status_change: {
-    label: "工单状态变更 (request_status_change)",
     short: "工单状态变更",
     icon: RefreshCw,
     impactApprove: "批准后将按载荷指定的目标状态更新该维修工单记录并留痕。",
     impactReject: "拒绝后将维持原工单状态不变并记录驳回意见。",
   },
   request_shutdown_advice: {
-    label: "设备停机建议 (request_shutdown_advice)",
     short: "设备停机建议",
     icon: PowerOff,
-    impactApprove: "高风险动作：批准后将向产线确认该设备的计划停机检修建议，请务必核实工艺安全条件。",
+    impactApprove:
+      "高风险动作：批准后将把目标设备状态切换为「维护中（maintenance）」并确认计划停机检修建议，请务必核实工艺安全条件。",
     impactReject: "拒绝后将取消该停机建议，设备继续保持当前运行状态。",
     highRisk: true,
   },
@@ -99,7 +98,6 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
   const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Radix Dialog state for secondary confirmation
   const [modalState, setModalState] = useState<PendingModalState | null>(null);
   const [modalReviewer, setModalReviewer] = useState<string>("ops-engineer-01");
   const [modalComment, setModalComment] = useState<string>("");
@@ -114,7 +112,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
         );
         setApprovals(res.approvals);
         if (manual) {
-          toast.success(`已刷新审批队列（共 ${res.approvals.length} 条记录）`);
+          toast.success(`已刷新审批保险库（共 ${res.approvals.length} 条记录）`);
         }
       } catch (err) {
         const msg =
@@ -150,7 +148,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
   };
 
   const handleConfirmDecision = async () => {
-    if (!modalState) return;
+    if (!modalState || submitting) return;
     const cleanReviewer = modalReviewer.trim();
     if (!cleanReviewer) {
       toast.warning("请填写审批人姓名或工号（不可为空白）。");
@@ -169,7 +167,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
       toast.success(
         `审批单 ${res.approval_id} 已${modalState.decision === "approved" ? "批准" : "拒绝"}（审批人：${res.reviewer}）`,
         {
-          description: res.executed_effect ?? "已写入只追加审计日志。",
+          description: res.executed_effect ?? "已写入不可篡改审计日志。",
         },
       );
       await loadApprovals(false);
@@ -178,7 +176,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
       if (err instanceof ApiClientError && err.status === 409) {
         setModalState(null);
         toast.warning(`重复审批已拦截（409 Conflict · ${err.errorCode}）`, {
-          description: `${err.message}，审批队列已自动刷新同步。`,
+          description: `${err.message}，队列已自动同步。`,
         });
         await loadApprovals(false);
         onApprovalsChanged();
@@ -207,113 +205,141 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
 
   return (
     <div className="space-y-5">
-      {/* Prominent Pending Banner */}
+      {/* Luminous Amber Security Vault Banner */}
       {pendingCountInView > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-4 py-3.5">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/20 text-amber-600 dark:text-amber-300">
-              <ShieldAlert className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-                当前有{" "}
-                <span className="font-mono tabular-nums">{pendingCountInView}</span>{" "}
-                项智能体受控写操作等待人工审批
+        <LiquidGlassCard
+          elevated
+          beam
+          beamTone="amber"
+          beamDuration={7}
+          tone="amber"
+          className="px-5 py-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3.5">
+              <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-amber-400/45 bg-amber-500/20 text-amber-600 dark:text-amber-300 shadow-[0_0_20px_rgba(251,191,36,0.28)]">
+                <ShieldAlert className="h-5 w-5" />
               </div>
-              <p className="mt-0.5 text-xs text-amber-800/80 dark:text-amber-300/80">
-                所有高危写动作在人工二次确认前严格冻结；后端强制执行单次终态防重入（409 Conflict）并持久化审计轨迹。
+              <div>
+                <div className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                  安全保险库拦截中：当前有{" "}
+                  <NumberTicker
+                    value={pendingCountInView}
+                    className="font-mono text-base font-bold"
+                  />{" "}
+                  项受控写操作等待人工授权
+                </div>
+                <p className="mt-0.5 text-xs text-amber-800/80 dark:text-amber-200/75">
+                  写操作在人工二次确认前严格冻结；后端强制执行单次终态防重入（409 Conflict）并持久化只追加审计日志。
+                </p>
+              </div>
+            </div>
+            <Badge variant="warn" className="font-mono px-3 py-1">
+              Human-in-the-Loop 已激活
+            </Badge>
+          </div>
+        </LiquidGlassCard>
+      )}
+
+      {/* Main HITL Vault Control Panel */}
+      <LiquidGlassCard spotlight className="p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-2xl border border-sky-400/35 bg-sky-500/15 text-sky-600 dark:text-sky-300">
+              <ShieldCheck className="h-4 w-4" />
+            </span>
+            <div>
+              <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+                人工审批安全保险库（HITL Vault）
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                审核智能体起草工单、状态变更与停机建议 · 点击批准/拒绝将唤起毛玻璃二次安全确认弹窗
               </p>
             </div>
           </div>
-          <Badge variant="warn" className="font-mono tabular-nums">
-            Human-in-the-Loop 已激活
-          </Badge>
-        </div>
-      )}
-
-      <Card>
-        <CardHeader>
-          <div>
-            <CardTitle>
-              <ShieldCheck className="h-4 w-4 text-blue-500 dark:text-blue-400" />
-              人工审批工作台（Human-in-the-Loop）
-            </CardTitle>
-            <CardDescription>
-              审核多智能体发起的起草工单、工单状态变更与停机建议；点击批准/拒绝将唤起二次安全确认弹窗
-            </CardDescription>
-          </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1">
-              <UserCheck className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <span className="text-[11px] text-[var(--text-secondary)]">默认审批人</span>
+            <label className="inline-flex items-center gap-2 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 backdrop-blur-md">
+              <UserCheck className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" />
+              <span className="text-[11px] text-[var(--text-muted)]">审批人</span>
               <input
                 type="text"
                 maxLength={64}
                 value={defaultReviewer}
                 onChange={(e) => setDefaultReviewer(e.target.value)}
                 placeholder="ops-engineer-01"
-                className="w-32 bg-transparent font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                className="w-28 bg-transparent font-mono text-xs text-[var(--text-primary)] focus:outline-none"
               />
             </label>
 
-            <Button
-              variant="outline"
+            <RippleButton
+              variant="glass"
               size="sm"
               onClick={() => void loadApprovals(true)}
               disabled={loading}
             >
               <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
               刷新队列
-            </Button>
+            </RippleButton>
           </div>
-        </CardHeader>
+        </div>
 
-        <CardContent className="space-y-4">
-          {/* Status Filter Pills */}
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-1">
-            {(
-              [
-                { id: "pending", label: "待审批" },
-                { id: "approved", label: "已批准" },
-                { id: "rejected", label: "已拒绝" },
-                { id: "all", label: "全部审批单" },
-              ] as const
-            ).map((opt) => (
+        {/* Jelly-Spring Status Filter Capsule */}
+        <div className="mt-5 inline-flex flex-wrap items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] p-1 shadow-[inset_0_1px_2px_rgba(0,0,0,0.12)]">
+          {(
+            [
+              { id: "pending", label: "待审批" },
+              { id: "approved", label: "已批准" },
+              { id: "rejected", label: "已拒绝" },
+              { id: "all", label: "全部审批单" },
+            ] as const
+          ).map((opt) => {
+            const active = statusFilter === opt.id;
+            return (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setStatusFilter(opt.id)}
                 className={cn(
-                  "rounded-md px-3 py-1.5 text-xs font-medium transition-all cursor-pointer",
-                  statusFilter === opt.id
-                    ? "bg-[var(--surface-card)] text-[var(--text-primary)] shadow-sm"
+                  "relative rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
+                  active
+                    ? "text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
                 )}
               >
-                {opt.label}
+                {active && (
+                  <motion.span
+                    layoutId="approval-filter-pill"
+                    transition={{ type: "spring", stiffness: 380, damping: 28 }}
+                    className="liquid-pill-active absolute inset-0 rounded-full"
+                  />
+                )}
+                <span className="relative z-10">{opt.label}</span>
               </button>
-            ))}
-          </div>
+            );
+          })}
+        </div>
 
+        {/* Approvals List */}
+        <div className="mt-5">
           {loading && approvals.length === 0 ? (
-            <div className="space-y-3">
+            <div className="space-y-3.5">
               {[0, 1].map((i) => (
-                <Skeleton key={i} className="h-44 rounded-xl" />
+                <Skeleton key={i} className="h-44" />
               ))}
             </div>
           ) : approvals.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-12 text-center">
-              <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-500/70" />
-              <p className="mt-2.5 text-sm font-medium text-[var(--text-primary)]">
+            <div className="rounded-2xl border border-dashed border-[var(--glass-border)] py-14 text-center">
+              <CheckCircle2 className="mx-auto h-9 w-9 text-emerald-500/75" />
+              <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">
                 当前筛选条件下暂无审批单
               </p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                可切换筛选标签或前往「多智能体协同诊断」触发工单起草与停机建议流程
+                可切换上方筛选胶囊或前往「多智能体协同」发起工单起草与停机建议流程
               </p>
             </div>
           ) : (
-            <div className="space-y-3.5">
+            <div className="space-y-4">
               {approvals.map((item) => {
                 const isPending = item.status === "pending";
                 const actionInfo = ACTION_META[item.action_type];
@@ -322,16 +348,13 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                 const isPayloadOpen = Boolean(expandedPayloads[item.approval_id]);
 
                 return (
-                  <div
+                  <LiquidGlassCard
                     key={item.approval_id}
-                    className={cn(
-                      "rounded-xl border bg-[var(--surface-elevated)]/80 p-4 transition-colors",
-                      isPending
-                        ? "border-[var(--semantic-warn-border)]/80"
-                        : "border-[var(--border-subtle)]",
-                    )}
+                    elevated={isPending}
+                    spotlight
+                    tone={isPending ? (actionInfo.highRisk ? "danger" : "amber") : "default"}
+                    className="p-5"
                   >
-                    {/* Card Header */}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge variant={stInfo.variant}>{stInfo.label}</Badge>
@@ -347,34 +370,41 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                       </div>
                     </div>
 
-                    {/* Summary */}
-                    <p className="mt-3 text-sm font-medium leading-relaxed text-[var(--text-primary)]">
+                    <p className="mt-3 text-[15px] font-medium leading-relaxed text-[var(--text-primary)]">
                       {item.summary}
                     </p>
 
-                    {/* 4-cell metadata strip */}
-                    <div className="mt-3 grid grid-cols-2 gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)]/70 p-3 text-xs sm:grid-cols-4">
+                    {/* 4-cell Frosted Metadata Strip */}
+                    <div className="mt-3.5 grid grid-cols-2 gap-3 rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 text-xs backdrop-blur-md sm:grid-cols-4">
                       <div>
-                        <div className="text-[11px] text-[var(--text-muted)]">目标对象 ID</div>
-                        <div className="mt-0.5 font-mono font-semibold text-[var(--text-primary)]">
+                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                          目标对象 ID
+                        </div>
+                        <div className="mt-1 font-mono font-semibold text-[var(--text-primary)]">
                           {item.target_id}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-[var(--text-muted)]">发起智能体</div>
-                        <div className="mt-0.5 font-mono text-[var(--text-primary)]">
+                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                          发起智能体
+                        </div>
+                        <div className="mt-1 font-mono text-[var(--text-primary)]">
                           {item.caller_agent}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-[var(--text-muted)]">受控工具</div>
-                        <div className="mt-0.5 font-mono text-[var(--text-primary)]">
+                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                          受控工具
+                        </div>
+                        <div className="mt-1 font-mono text-[var(--text-primary)]">
                           {item.tool_name}
                         </div>
                       </div>
                       <div>
-                        <div className="text-[11px] text-[var(--text-muted)]">关联运行 ID</div>
-                        <div className="mt-0.5 truncate font-mono text-[var(--text-secondary)]">
+                        <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+                          关联运行 ID
+                        </div>
+                        <div className="mt-1 truncate font-mono text-[var(--text-secondary)]">
                           {item.run_id ?? "独立演示工单"}
                         </div>
                       </div>
@@ -391,7 +421,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                               [item.approval_id]: !prev[item.approval_id],
                             }))
                           }
-                          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           {isPayloadOpen ? (
                             <ChevronDown className="h-3.5 w-3.5" />
@@ -402,15 +432,14 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                         </button>
 
                         {isPayloadOpen && (
-                          <Button
+                          <RippleButton
                             variant="ghost"
-                            size="sm"
+                            size="xs"
                             onClick={() => void handleCopyPayload(item)}
-                            className="h-7 px-2 text-[11px]"
                           >
                             {copiedId === item.approval_id ? (
                               <>
-                                <Check className="h-3 w-3 text-emerald-500" />
+                                <Check className="h-3 w-3 text-emerald-400" />
                                 已复制
                               </>
                             ) : (
@@ -419,7 +448,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                                 复制 JSON
                               </>
                             )}
-                          </Button>
+                          </RippleButton>
                         )}
                       </div>
 
@@ -429,10 +458,10 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                             initial={{ opacity: 0, height: 0 }}
                             animate={{ opacity: 1, height: "auto" }}
                             exit={{ opacity: 0, height: 0 }}
-                            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
                             className="overflow-hidden"
                           >
-                            <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-code)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                            <pre className="mt-2.5 overflow-x-auto rounded-xl border border-[var(--glass-border)] bg-[var(--glass-code-bg)] p-3.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
                               {JSON.stringify(item.payload, null, 2)}
                             </pre>
                           </motion.div>
@@ -440,33 +469,33 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                       </AnimatePresence>
                     </div>
 
-                    {/* Action / Audit Footer */}
+                    {/* Footer Actions or Audit Record */}
                     {isPending ? (
-                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3.5">
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--glass-border)] pt-3.5">
                         <span className="text-[11px] text-[var(--text-muted)]">
-                          操作需经二次弹窗确认，确保写操作审计可追溯
+                          执行前需经二次弹窗安全确认并落盘只追加审计记录
                         </span>
-                        <div className="flex items-center gap-2">
-                          <Button
+                        <div className="flex items-center gap-2.5">
+                          <RippleButton
                             variant="reject"
                             size="sm"
                             onClick={() => openDecisionDialog(item, "rejected")}
                           >
                             <XCircle className="h-3.5 w-3.5" />
                             拒绝
-                          </Button>
-                          <Button
+                          </RippleButton>
+                          <RippleButton
                             variant="approve"
                             size="sm"
                             onClick={() => openDecisionDialog(item, "approved")}
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             批准并执行
-                          </Button>
+                          </RippleButton>
                         </div>
                       </div>
                     ) : (
-                      <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--text-secondary)]">
+                      <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--glass-border)] pt-3 text-xs text-[var(--text-secondary)]">
                         <span>
                           审批人：
                           <strong className="font-mono text-[var(--text-primary)]">
@@ -484,15 +513,15 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                         </span>
                       </div>
                     )}
-                  </div>
+                  </LiquidGlassCard>
                 );
               })}
             </div>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </LiquidGlassCard>
 
-      {/* Radix Dialog Secondary Confirmation Modal */}
+      {/* Apple-Style Frosted Liquid Glass Secondary Confirmation Modal */}
       <Dialog
         open={modalState !== null}
         onOpenChange={(open) => {
@@ -501,13 +530,17 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
       >
         <DialogContent>
           {modalState && (
-            <>
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 6 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              transition={{ type: "spring", stiffness: 360, damping: 28 }}
+            >
               <DialogHeader>
                 <DialogTitle className="flex items-center gap-2">
                   {modalState.decision === "approved" ? (
                     <CheckCircle2 className="h-5 w-5 text-emerald-500" />
                   ) : (
-                    <AlertTriangle className="h-5 w-5 text-red-500" />
+                    <AlertTriangle className="h-5 w-5 text-rose-500" />
                   )}
                   <span>
                     {modalState.decision === "approved"
@@ -530,13 +563,13 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
               <div className="mt-4 space-y-4">
                 <div
                   className={cn(
-                    "rounded-lg border p-3 text-xs leading-relaxed",
+                    "rounded-2xl border p-3.5 text-xs leading-relaxed backdrop-blur-md",
                     modalState.decision === "approved" &&
                       ACTION_META[modalState.item.action_type].highRisk
-                      ? "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-red-700 dark:text-red-300"
+                      ? "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-rose-700 dark:text-rose-200"
                       : modalState.decision === "approved"
-                        ? "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] text-emerald-800 dark:text-emerald-300"
-                        : "border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] text-amber-800 dark:text-amber-300",
+                        ? "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] text-emerald-800 dark:text-emerald-200"
+                        : "border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] text-amber-800 dark:text-amber-200",
                   )}
                 >
                   <div className="font-semibold mb-1">
@@ -549,7 +582,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                   </p>
                 </div>
 
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text-secondary)]">
+                <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 text-xs text-[var(--text-secondary)]">
                   <span className="font-medium text-[var(--text-primary)]">工单/动作摘要：</span>
                   {modalState.item.summary}
                 </div>
@@ -557,7 +590,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                 <label className="flex flex-col gap-1.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-medium text-[var(--text-primary)]">
-                      审批人姓名 / 工号 <span className="text-red-500">*</span>
+                      审批人姓名 / 工号 <span className="text-rose-500">*</span>
                     </span>
                     <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                       {modalReviewer.length}/64
@@ -569,7 +602,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                     value={modalReviewer}
                     onChange={(e) => setModalReviewer(e.target.value)}
                     placeholder="例如：ops-engineer-01"
-                    className="h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    className="h-9 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3.5 font-mono text-xs text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/25"
                   />
                 </label>
 
@@ -592,43 +625,43 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                         ? "例如：已复核现场传感器温升趋势与 SOP 规程，批准派发检修工单。"
                         : "例如：当前产线处于关键加工阶段，暂缓执行并改为夜班检修。"
                     }
-                    className="w-full resize-none rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    className="w-full resize-none rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] backdrop-blur-md focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-400/25"
                   />
                 </label>
               </div>
 
               <DialogFooter>
-                <Button
-                  variant="outline"
+                <RippleButton
+                  variant="glass"
                   onClick={() => setModalState(null)}
                   disabled={submitting}
                 >
                   取消
-                </Button>
-                <Button
-                  variant={modalState.decision === "approved" ? "approve" : "destructive"}
+                </RippleButton>
+                <RippleButton
+                  variant={modalState.decision === "approved" ? "approve" : "danger"}
                   onClick={() => void handleConfirmDecision()}
                   disabled={submitting}
                 >
                   {submitting ? (
                     <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      提交中...
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      提交中…
                     </>
                   ) : modalState.decision === "approved" ? (
                     <>
-                      <CheckCircle2 className="h-4 w-4" />
+                      <CheckCircle2 className="h-3.5 w-3.5" />
                       确认批准并生效
                     </>
                   ) : (
                     <>
-                      <XCircle className="h-4 w-4" />
+                      <XCircle className="h-3.5 w-3.5" />
                       确认拒绝
                     </>
                   )}
-                </Button>
+                </RippleButton>
               </DialogFooter>
-            </>
+            </motion.div>
           )}
         </DialogContent>
       </Dialog>

@@ -32,9 +32,12 @@ import type {
   DeviceItem,
   RunMode,
 } from "../types/api";
+import { AiThinkingOrb } from "./fx/AiThinkingOrb";
+import { AnimatedBeamFlow } from "./fx/AnimatedBeamFlow";
+import { LiquidGlassCard } from "./fx/LiquidGlassCard";
+import { NumberTicker } from "./fx/NumberTicker";
+import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Skeleton } from "./ui/skeleton";
 
 interface CollaborationViewProps {
@@ -42,37 +45,30 @@ interface CollaborationViewProps {
   initialQuery?: string;
   onApprovalsChanged: () => void;
   onJumpToApprovals: () => void;
+  onJumpToMcp: () => void;
 }
 
 const ROLE_META: Record<
   AgentRole,
   {
     label: string;
-    short: string;
     variant: "info" | "violet" | "ok";
-    nodeBg: string;
     icon: typeof Compass;
   }
 > = {
   coordinator: {
     label: "调度智能体 (Coordinator)",
-    short: "调度 Coordinator",
     variant: "info",
-    nodeBg: "border-blue-500/40 bg-blue-500/12 text-blue-600 dark:text-blue-300",
     icon: Compass,
   },
   diagnostics: {
     label: "诊断智能体 (Diagnostics)",
-    short: "诊断 Diagnostics",
     variant: "violet",
-    nodeBg: "border-indigo-500/40 bg-indigo-500/12 text-indigo-600 dark:text-indigo-300",
     icon: SearchCheck,
   },
   operations: {
     label: "运维执行智能体 (Operations)",
-    short: "运维执行 Operations",
     variant: "ok",
-    nodeBg: "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
     icon: Wrench,
   },
 };
@@ -117,6 +113,7 @@ const PRESET_PROMPTS = [
 ];
 
 const COLLAPSE_EASE = [0.22, 1, 0.36, 1] as const;
+const MAX_QUERY_LEN = 2000;
 
 function renderFormattedLine(line: string) {
   const parts = line.split(/(\*\*[^*]+\*\*)/g);
@@ -143,7 +140,7 @@ function FormattedFinalAnswer({ text }: { text: string }) {
           return (
             <div
               key={idx}
-              className="pt-2 first:pt-0 text-xs font-semibold tracking-wide text-blue-600 dark:text-blue-400"
+              className="pt-2 first:pt-0 text-xs font-semibold tracking-wide text-sky-600 dark:text-sky-300"
             >
               {trimmed}
             </div>
@@ -152,7 +149,7 @@ function FormattedFinalAnswer({ text }: { text: string }) {
         if (trimmed.startsWith("- ")) {
           return (
             <div key={idx} className="flex items-start gap-2 pl-1">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500/70" />
+              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
               <div className="min-w-0 flex-1">{renderFormattedLine(trimmed.slice(2))}</div>
             </div>
           );
@@ -172,16 +169,17 @@ export function CollaborationView({
   initialQuery,
   onApprovalsChanged,
   onJumpToApprovals,
+  onJumpToMcp,
 }: CollaborationViewProps) {
   const [devices, setDevices] = useState<DeviceItem[]>([]);
-  const [query, setQuery] = useState<string>(
-    initialQuery || PRESET_PROMPTS[0].query,
-  );
+  const [query, setQuery] = useState<string>(initialQuery || PRESET_PROMPTS[0].query);
   const [deviceId, setDeviceId] = useState<string>(initialDeviceId ?? "cnc-01");
   const [mode, setMode] = useState<RunMode>("multi_agent");
   const [maxSteps, setMaxSteps] = useState<number>(6);
   const [running, setRunning] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ code?: string; message: string } | null>(
+    null,
+  );
 
   const [activeRun, setActiveRun] = useState<CollaborationResponse | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({});
@@ -195,13 +193,12 @@ export function CollaborationView({
     if (initialDeviceId !== undefined && initialDeviceId !== null) {
       setDeviceId(initialDeviceId);
     }
-    if (initialQuery) setQuery(initialQuery);
+    if (initialQuery) setQuery(initialQuery.slice(0, MAX_QUERY_LEN));
   }, [initialDeviceId, initialQuery]);
 
   const applyActiveRun = useCallback((run: CollaborationResponse) => {
     setActiveRun(run);
     setExpandAnswer(false);
-    // Default expand steps that contain MCP tool calls so audit details are visible right away
     const nextExpanded: Record<number, boolean> = {};
     for (const step of run.route) {
       nextExpanded[step.step_index] = step.tool_calls.length > 0;
@@ -251,13 +248,13 @@ export function CollaborationView({
     e.preventDefault();
     const trimmed = query.trim();
     if (!trimmed) {
-      setErrorMsg("请输入自然语言运维诊断指令。");
+      setErrorState({ message: "请输入自然语言运维诊断指令。" });
       toast.warning("请输入运维诊断指令后再发起协同。");
       return;
     }
 
     setRunning(true);
-    setErrorMsg(null);
+    setErrorState(null);
     try {
       const res = await apiClient.collaborate({
         query: trimmed,
@@ -271,7 +268,7 @@ export function CollaborationView({
       if (res.pending_approvals.length > 0) {
         onApprovalsChanged();
         toast.success(
-          `协同诊断完成（${res.step_count} 步 · ${res.total_latency_ms.toFixed(0)} ms），已拦截 ${res.pending_approvals.length} 项写操作进入人工审批队列`,
+          `协同诊断完成（${res.step_count} 步 · ${res.total_latency_ms.toFixed(0)} ms），已拦截 ${res.pending_approvals.length} 项写操作入队审批`,
         );
       } else {
         toast.success(
@@ -279,14 +276,14 @@ export function CollaborationView({
         );
       }
     } catch (err) {
-      const msg =
-        err instanceof ApiClientError
-          ? `[${err.errorCode}] ${err.message}`
-          : err instanceof Error
-            ? err.message
-            : "多智能体协同执行失败";
-      setErrorMsg(msg);
-      toast.error(msg);
+      if (err instanceof ApiClientError) {
+        setErrorState({ code: err.errorCode, message: `[${err.errorCode}] ${err.message}` });
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        const msg = err instanceof Error ? err.message : "多智能体协同执行失败";
+        setErrorState({ message: msg });
+        toast.error(msg);
+      }
     } finally {
       setRunning(false);
     }
@@ -294,7 +291,7 @@ export function CollaborationView({
 
   const handleSelectRun = async (runId: string) => {
     setLoadingRunId(runId);
-    setErrorMsg(null);
+    setErrorState(null);
     try {
       const detail = await apiClient.getAgentRun(runId);
       applyActiveRun(detail);
@@ -303,7 +300,10 @@ export function CollaborationView({
         err instanceof ApiClientError
           ? `[${err.errorCode}] ${err.message}`
           : "加载历史轨迹失败";
-      setErrorMsg(msg);
+      setErrorState({
+        code: err instanceof ApiClientError ? err.errorCode : undefined,
+        message: msg,
+      });
       toast.error(msg);
     } finally {
       setLoadingRunId(null);
@@ -315,317 +315,218 @@ export function CollaborationView({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
-      {/* Left/Main Collaboration Workspace */}
-      <div className="space-y-5 xl:col-span-8">
-        {/* Diagnostic Console Card */}
-        <Card>
-          <CardHeader>
-            <div>
-              <CardTitle>
-                <GitBranch className="h-4 w-4 text-blue-500 dark:text-blue-400" />
-                多智能体协同诊断控制台
-              </CardTitle>
-              <CardDescription>
-                确定性状态机编排（调度 → 诊断 → 运维执行），受控写操作严格拦截并进入人工审批队列
-              </CardDescription>
-            </div>
-            <Badge variant="info" className="font-mono tabular-nums">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              MAX_AGENT_STEPS ≤ 6 确定性护栏
-            </Badge>
-          </CardHeader>
-
-          <CardContent className="space-y-4">
-            {/* Preset industrial scenarios */}
-            <div>
-              <div className="mb-2 text-[11px] font-medium text-[var(--text-muted)]">
-                快捷工业故障与安全测试预设
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {PRESET_PROMPTS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => {
-                      setDeviceId(preset.deviceId);
-                      setQuery(preset.query);
-                    }}
-                    className={cn(
-                      "rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all cursor-pointer",
-                      query === preset.query
-                        ? "border-blue-500/60 bg-[var(--accent-blue-soft)] text-blue-600 dark:text-blue-300"
-                        : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
-                    )}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <form className="space-y-4" onSubmit={(e) => void handleSubmit(e)}>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    目标设备（可选）
-                  </span>
-                  <select
-                    value={deviceId}
-                    onChange={(e) => setDeviceId(e.target.value)}
-                    className="h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                  >
-                    <option value="">自动识别 / 全厂巡检</option>
-                    {devices.map((d) => (
-                      <option key={d.device_id} value={d.device_id}>
-                        {d.device_id} · {d.name}
-                      </option>
-                    ))}
-                    {devices.length === 0 && (
-                      <>
-                        <option value="cnc-01">cnc-01</option>
-                        <option value="pump-01">pump-01</option>
-                        <option value="motor-01">motor-01</option>
-                        <option value="conveyor-01">conveyor-01</option>
-                      </>
-                    )}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    协同运行模式
-                  </span>
-                  <select
-                    value={mode}
-                    onChange={(e) => setMode(e.target.value as RunMode)}
-                    className="h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-3 text-xs text-[var(--text-primary)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                  >
-                    {(Object.keys(MODE_LABELS) as RunMode[]).map((m) => (
-                      <option key={m} value={m}>
-                        {MODE_LABELS[m]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    最大步数护栏 (1~6)
-                  </span>
-                  <select
-                    value={maxSteps}
-                    onChange={(e) => setMaxSteps(Number(e.target.value))}
-                    className="h-9 rounded-lg border border-[var(--border-default)] bg-[var(--surface-input)] px-3 font-mono text-xs tabular-nums text-[var(--text-primary)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                  >
-                    {[6, 5, 4, 3, 2, 1].map((n) => (
-                      <option key={n} value={n}>
-                        上限 {n} 步 (max_steps={n})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-[var(--text-secondary)]">
-                  自然语言运维诊断指令
-                </span>
-                <textarea
-                  rows={3}
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="例如：cnc-01 温度和振动异常升高，请协同诊断根因、检索 SOP 并起草维修工单"
-                  className="w-full resize-y rounded-xl border border-[var(--border-default)] bg-[var(--surface-input)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                />
-              </label>
-
-              {errorMsg && (
-                <div className="flex items-center gap-2 rounded-lg border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span>{errorMsg}</span>
+    <div className="space-y-5">
+      {/* ================================================================
+          TOP FLAGSHIP AI COMMAND DECK (Spotlight Glass + Fluid Thinking Orb)
+         ================================================================ */}
+      <LiquidGlassCard
+        elevated
+        spotlight
+        beam={running}
+        beamTone="violet"
+        beamDuration={3.8}
+        tone="violet"
+        className="p-5 sm:p-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            <AiThinkingOrb active={running} />
+            {!running && (
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-300">
+                  <GitBranch className="h-3.5 w-3.5" />
+                  <span>Multi-Agent Intelligence Workspace</span>
                 </div>
-              )}
+                <h2 className="mt-0.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+                  多智能体协同诊断中枢
+                </h2>
+                <p className="text-xs text-[var(--text-muted)]">
+                  调度 → 诊断 → 运维执行确定性状态机编排 · 受控写操作强制人工二次审批
+                </p>
+              </div>
+            )}
+          </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  已启用确定性兜底与 MCP 工具参数审计；高危写动作不直接落盘
+          <Badge variant="info" className="font-mono tabular-nums px-3 py-1">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            MAX_AGENT_STEPS ≤ 6 护栏
+          </Badge>
+        </div>
+
+        {/* Preset Liquid Capsules */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+            场景预设：
+          </span>
+          {PRESET_PROMPTS.map((preset) => {
+            const selected = query === preset.query;
+            return (
+              <RippleButton
+                key={preset.label}
+                variant={selected ? "primary" : "glass"}
+                size="xs"
+                onClick={() => {
+                  setDeviceId(preset.deviceId);
+                  setQuery(preset.query);
+                }}
+              >
+                {preset.label}
+              </RippleButton>
+            );
+          })}
+        </div>
+
+        {/* Spotlight Glass Command Box */}
+        <form className="mt-4 space-y-3.5" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] p-3 backdrop-blur-xl focus-within:border-sky-400/65 focus-within:ring-2 focus-within:ring-sky-400/25 transition-all">
+            <textarea
+              rows={3}
+              maxLength={MAX_QUERY_LEN}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="输入自然语言工业运维诊断指令，例如：cnc-01 温度和振动异常升高，请诊断根因、检索 SOP 并起草维修工单"
+              className="w-full resize-y bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--glass-border)] pt-2.5">
+              {/* Compact Inline Selectors */}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="目标设备"
+                  value={deviceId}
+                  onChange={(e) => setDeviceId(e.target.value)}
+                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                >
+                  <option value="" className="bg-slate-900 text-white">
+                    自动识别 / 全厂巡检
+                  </option>
+                  {devices.map((d) => (
+                    <option
+                      key={d.device_id}
+                      value={d.device_id}
+                      className="bg-slate-900 text-white"
+                    >
+                      {d.device_id} · {d.name}
+                    </option>
+                  ))}
+                  {devices.length === 0 && (
+                    <>
+                      <option value="cnc-01" className="bg-slate-900 text-white">
+                        cnc-01
+                      </option>
+                      <option value="pump-01" className="bg-slate-900 text-white">
+                        pump-01
+                      </option>
+                      <option value="motor-01" className="bg-slate-900 text-white">
+                        motor-01
+                      </option>
+                    </>
+                  )}
+                </select>
+
+                <select
+                  aria-label="运行模式"
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value as RunMode)}
+                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                >
+                  {(Object.keys(MODE_LABELS) as RunMode[]).map((m) => (
+                    <option key={m} value={m} className="bg-slate-900 text-white">
+                      {MODE_LABELS[m]}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="最大步数护栏"
+                  value={maxSteps}
+                  onChange={(e) => setMaxSteps(Number(e.target.value))}
+                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 font-mono text-xs tabular-nums text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                >
+                  {[6, 5, 4, 3, 2, 1].map((n) => (
+                    <option key={n} value={n} className="bg-slate-900 text-white">
+                      max_steps={n}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                  {query.length}/{MAX_QUERY_LEN}
                 </span>
-                <Button type="submit" variant="primary" size="md" disabled={running}>
+                <RippleButton type="submit" variant="primary" size="md" disabled={running}>
                   {running ? (
                     <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>智能体协同推理中...</span>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>协同推理中…</span>
                     </>
                   ) : (
                     <>
-                      <Play className="h-4 w-4" />
-                      <span>发起多智能体协同诊断</span>
+                      <Play className="h-3.5 w-3.5" />
+                      <span>发起协同诊断</span>
                     </>
                   )}
-                </Button>
+                </RippleButton>
               </div>
-            </form>
-          </CardContent>
-        </Card>
+            </div>
+          </div>
 
-        {/* Active Run Results */}
-        {activeRun ? (
-          <div className="space-y-5">
-            {/* Final Conclusion + Pending Approvals */}
-            <Card>
-              <CardHeader>
-                <div className="min-w-0">
-                  <CardTitle className="flex-wrap">
-                    <Sparkles className="h-4 w-4 text-blue-500 dark:text-blue-400 shrink-0" />
-                    <span>结构化协同运维结论</span>
-                    <Badge variant="mono">{activeRun.run_id}</Badge>
-                  </CardTitle>
-                  <CardDescription className="mt-1.5">
-                    原始指令：{activeRun.query}
-                  </CardDescription>
-                </div>
+          {errorState && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{errorState.message}</span>
+              </div>
+              {errorState.code === "MCP_SERVER_DISABLED" && (
+                <RippleButton variant="primary" size="xs" onClick={onJumpToMcp}>
+                  前往 MCP 模块重新启用
+                  <ArrowRight className="h-3 w-3" />
+                </RippleButton>
+              )}
+            </div>
+          )}
+        </form>
+      </LiquidGlassCard>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="info">{activeRun.mode}</Badge>
-                  <Badge variant="mono">
-                    步数 {activeRun.step_count}/{activeRun.max_steps}
-                  </Badge>
-                  <Badge variant="mono">
-                    <Clock className="h-3 w-3 opacity-75" />
-                    {activeRun.total_latency_ms.toFixed(1)} ms
-                  </Badge>
-                  {activeRun.offline_fallback && (
-                    <Badge variant="warn">离线规则兜底</Badge>
-                  )}
-                </div>
-              </CardHeader>
-
-              <CardContent className="space-y-4">
-                <div className="relative rounded-xl border border-[var(--border-subtle)] border-l-[3px] border-l-blue-500 bg-[var(--surface-elevated)] p-4">
-                  <div
-                    className={cn(
-                      "pr-1 transition-all",
-                      !expandAnswer && activeRun.final_answer.length > 480
-                        ? "max-h-[260px] overflow-y-auto"
-                        : "",
-                    )}
-                  >
-                    <FormattedFinalAnswer text={activeRun.final_answer} />
-                  </div>
-                  {activeRun.final_answer.length > 480 && (
-                    <div className="mt-3 flex justify-end border-t border-[var(--border-subtle)] pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setExpandAnswer((v) => !v)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                      >
-                        {expandAnswer ? (
-                          <>
-                            <ChevronDown className="h-3.5 w-3.5 rotate-180" />
-                            收起长报告
-                          </>
-                        ) : (
-                          <>
-                            <ChevronDown className="h-3.5 w-3.5" />
-                            展开完整诊断结论
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {activeRun.pending_approvals.length > 0 && (
-                  <div className="rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-2 min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-amber-800 dark:text-amber-300">
-                          <ShieldAlert className="h-4 w-4 shrink-0" />
-                          <span>
-                            Human-in-the-Loop 已拦截 {activeRun.pending_approvals.length} 项受控写操作并入队
-                          </span>
-                        </div>
-                        <div className="space-y-1.5">
-                          {activeRun.pending_approvals.map((p) => (
-                            <div
-                              key={p.approval_id}
-                              className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--semantic-warn-border)] bg-[var(--surface-card)]/85 px-3 py-2 text-xs"
-                            >
-                              <Badge variant="mono">{p.approval_id}</Badge>
-                              <Badge variant="warn">{p.action_type}</Badge>
-                              <span className="font-mono text-[var(--text-secondary)]">
-                                目标：{p.target_id}
-                              </span>
-                              <span className="text-[var(--text-primary)]">{p.summary}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                      <Button variant="primary" size="sm" onClick={onJumpToApprovals}>
-                        <span>前往人工审批工作台</span>
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </Button>
+      {/* ================================================================
+          BOTTOM ASYMMETRIC WORKSPACE (8 Cols Results & Beam Flow + 4 Cols History)
+         ================================================================ */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
+        <div className="space-y-5 xl:col-span-8">
+          {activeRun ? (
+            <>
+              {/* 1. Animated Beam Topology & Step Audit Card */}
+              <LiquidGlassCard spotlight className="p-5 sm:p-6">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-violet-400/35 bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                      <Terminal className="h-3.5 w-3.5" />
+                    </span>
+                    <div>
+                      <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                        多智能体流光拓扑与 MCP 工具调用链
+                      </h3>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        实时还原各智能体决策流转与 MCP 工具调用参数、延迟及拦截审计
+                      </p>
                     </div>
                   </div>
-                )}
-              </CardContent>
-            </Card>
-
-            {/* Multi-Agent Flow Visualization & Tool Audit Timeline */}
-            <Card>
-              <CardHeader>
-                <div>
-                  <CardTitle>
-                    <Terminal className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
-                    多智能体状态流转与 MCP 工具调用链
-                  </CardTitle>
-                  <CardDescription>
-                    完整还原 Coordinator → Diagnostics → Operations 决策流转与每一次 MCP 工具调用参数、耗时及拦截状态
-                  </CardDescription>
-                </div>
-              </CardHeader>
-
-              <CardContent className="space-y-5">
-                {/* Horizontal Flow Pipeline (wraps cleanly with zero clipping) */}
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70 p-3.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {activeRun.route.map((step, idx) => {
-                      const meta = ROLE_META[step.agent];
-                      const Icon = meta.icon;
-                      return (
-                        <div key={step.step_index} className="flex items-center gap-2">
-                          <div
-                            className={cn(
-                              "flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium",
-                              meta.nodeBg,
-                            )}
-                          >
-                            <Icon className="h-3.5 w-3.5 shrink-0" />
-                            <span className="font-mono tabular-nums opacity-80">
-                              #{step.step_index}
-                            </span>
-                            <span>{meta.short}</span>
-                            <span className="ml-0.5 font-mono text-[10px] tabular-nums opacity-75">
-                              {step.latency_ms.toFixed(0)}ms
-                            </span>
-                          </div>
-                          {idx < activeRun.route.length - 1 && (
-                            <ArrowRight className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-                          )}
-                        </div>
-                      );
-                    })}
-                    <ArrowRight className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0" />
-                    <div className="flex items-center gap-1.5 rounded-lg border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>汇总收口</span>
-                    </div>
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant="mono">
+                      步数 {activeRun.step_count}/{activeRun.max_steps}
+                    </Badge>
+                    <Badge variant="info" className="font-mono tabular-nums">
+                      <Clock className="h-3 w-3" />
+                      <NumberTicker value={activeRun.total_latency_ms} decimals={1} suffix=" ms" />
+                    </Badge>
                   </div>
                 </div>
 
-                {/* Step Timeline Cards */}
-                <div className="relative space-y-3.5 pl-4 before:absolute before:left-[11px] before:top-3 before:bottom-3 before:w-[2px] before:bg-[var(--border-default)]">
+                {/* Flowing SVG Beam Pipeline */}
+                <AnimatedBeamFlow route={activeRun.route} />
+
+                {/* Collapsible Step Timeline */}
+                <div className="mt-5 relative space-y-3 pl-5 before:absolute before:left-[9px] before:top-3 before:bottom-3 before:w-[2px] before:bg-gradient-to-b before:from-sky-400/60 before:via-violet-400/40 before:to-emerald-400/60">
                   {activeRun.route.map((step) => {
                     const meta = ROLE_META[step.agent];
                     const RoleIcon = meta.icon;
@@ -634,14 +535,14 @@ export function CollaborationView({
                     return (
                       <div
                         key={step.step_index}
-                        className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/80 p-4"
+                        className="relative rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md"
                       >
-                        <span className="absolute -left-[22px] top-4 flex h-5 w-5 items-center justify-center rounded-full border border-blue-500/60 bg-[var(--surface-card)] font-mono text-[10px] font-bold tabular-nums text-blue-500 dark:text-blue-400">
+                        <span className="absolute -left-[25px] top-4 flex h-5 w-5 items-center justify-center rounded-full border border-sky-400/70 bg-[var(--surface-canvas)] font-mono text-[10px] font-bold tabular-nums text-sky-500 dark:text-sky-300 shadow-[0_0_10px_rgba(56,189,248,0.45)]">
                           {step.step_index}
                         </span>
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant={meta.variant}>
                               <RoleIcon className="h-3 w-3" />
                               {meta.label}
@@ -672,20 +573,18 @@ export function CollaborationView({
                         </p>
 
                         {step.tool_calls.length > 0 && (
-                          <div className="mt-3 border-t border-[var(--border-subtle)] pt-3">
+                          <div className="mt-3 border-t border-[var(--glass-border)] pt-2.5">
                             <button
                               type="button"
                               onClick={() => toggleStepTools(step.step_index)}
-                              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               {isExpanded ? (
                                 <ChevronDown className="h-3.5 w-3.5" />
                               ) : (
                                 <ChevronRight className="h-3.5 w-3.5" />
                               )}
-                              <span>
-                                MCP 工具调用明细 ({step.tool_calls.length} 次调用)
-                              </span>
+                              <span>MCP 工具调用轨迹 ({step.tool_calls.length} 次)</span>
                             </button>
 
                             <AnimatePresence initial={false}>
@@ -694,18 +593,18 @@ export function CollaborationView({
                                   initial={{ opacity: 0, height: 0 }}
                                   animate={{ opacity: 1, height: "auto" }}
                                   exit={{ opacity: 0, height: 0 }}
-                                  transition={{ duration: 0.2, ease: COLLAPSE_EASE }}
+                                  transition={{ duration: 0.22, ease: COLLAPSE_EASE }}
                                   className="overflow-hidden"
                                 >
-                                  <div className="mt-2.5 space-y-2.5">
+                                  <div className="mt-2.5 space-y-2">
                                     {step.tool_calls.map((tc) => (
                                       <div
                                         key={tc.trace_id}
                                         className={cn(
-                                          "rounded-lg border p-3",
+                                          "rounded-xl border p-3 backdrop-blur-md",
                                           tc.ok
-                                            ? "border-[var(--border-subtle)] bg-[var(--surface-card)]"
-                                            : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)]/50",
+                                            ? "border-[var(--glass-border)] bg-[var(--glass-code-bg)]/70"
+                                            : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)]",
                                         )}
                                       >
                                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -716,7 +615,7 @@ export function CollaborationView({
                                               ) : (
                                                 <XCircle className="h-3 w-3" />
                                               )}
-                                              {tc.ok ? "调用成功" : "已拦截 / 失败"}
+                                              {tc.ok ? "成功" : "拦截/失败"}
                                             </Badge>
                                             <Badge variant="info" className="font-mono">
                                               {tc.server_name}
@@ -730,12 +629,12 @@ export function CollaborationView({
                                           </span>
                                         </div>
 
-                                        <pre className="mt-2 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--surface-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                        <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--glass-border)] bg-[var(--glass-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
                                           {JSON.stringify(tc.arguments, null, 2)}
                                         </pre>
 
                                         {!tc.ok && tc.error_message && (
-                                          <div className="mt-2 flex items-start gap-1.5 text-xs text-red-600 dark:text-red-400">
+                                          <div className="mt-2 flex items-start gap-1.5 text-xs text-rose-600 dark:text-rose-300">
                                             <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
                                             <span>拦截原因：{tc.error_message}</span>
                                           </div>
@@ -752,26 +651,125 @@ export function CollaborationView({
                     );
                   })}
                 </div>
-              </CardContent>
-            </Card>
+              </LiquidGlassCard>
 
-            {/* SOP Knowledge Base Citations */}
-            <Card>
-              <CardHeader>
-                <div>
-                  <CardTitle>
-                    <BookOpen className="h-4 w-4 text-emerald-500 dark:text-emerald-400" />
-                    SOP 知识库出处引用 ({activeRun.citations.length})
-                  </CardTitle>
-                  <CardDescription>
-                    由 knowledge-mcp 检索返回的标准化《文档名 — 章节》权威依据与相关性评分
-                  </CardDescription>
+              {/* 2. Glass Structured Conclusion + HITL Intercept Banner */}
+              <LiquidGlassCard
+                elevated
+                spotlight
+                beam={activeRun.pending_approvals.length > 0}
+                beamTone="amber"
+                beamDuration={7}
+                className="p-5 sm:p-6"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 mb-3.5">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-600 dark:text-sky-300">
+                        <Sparkles className="h-3.5 w-3.5" />
+                      </span>
+                      <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                        结构化协同运维结论
+                      </h3>
+                      <Badge variant="mono">{activeRun.run_id}</Badge>
+                    </div>
+                    <p className="mt-1 text-xs text-[var(--text-muted)]">
+                      指令：{activeRun.query}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="info">{activeRun.mode}</Badge>
+                    {activeRun.offline_fallback && (
+                      <Badge variant="warn">离线规则兜底</Badge>
+                    )}
+                  </div>
                 </div>
-              </CardHeader>
-              <CardContent>
+
+                <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md">
+                  <div
+                    className={cn(
+                      "pr-1",
+                      !expandAnswer && activeRun.final_answer.length > 480
+                        ? "max-h-[250px] overflow-y-auto"
+                        : "",
+                    )}
+                  >
+                    <FormattedFinalAnswer text={activeRun.final_answer} />
+                  </div>
+                  {activeRun.final_answer.length > 480 && (
+                    <div className="mt-3 flex justify-end border-t border-[var(--glass-border)] pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setExpandAnswer((v) => !v)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-300 hover:underline cursor-pointer"
+                      >
+                        <ChevronDown
+                          className={cn(
+                            "h-3.5 w-3.5 transition-transform",
+                            expandAnswer && "rotate-180",
+                          )}
+                        />
+                        {expandAnswer ? "收起完整报告" : "展开完整诊断结论"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {activeRun.pending_approvals.length > 0 && (
+                  <div className="mt-4 rounded-2xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] p-4 backdrop-blur-md">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-2 min-w-0 flex-1">
+                        <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                          <ShieldAlert className="h-4 w-4 shrink-0" />
+                          <span>
+                            Human-in-the-Loop 已拦截 {activeRun.pending_approvals.length}{" "}
+                            项受控写操作进入审批保险库
+                          </span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {activeRun.pending_approvals.map((p) => (
+                            <div
+                              key={p.approval_id}
+                              className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
+                            >
+                              <Badge variant="mono">{p.approval_id}</Badge>
+                              <Badge variant="warn">{p.action_type}</Badge>
+                              <span className="font-mono text-[var(--text-secondary)]">
+                                目标：{p.target_id}
+                              </span>
+                              <span className="text-[var(--text-primary)]">{p.summary}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <RippleButton variant="primary" size="sm" onClick={onJumpToApprovals}>
+                        <span>前往审批保险库</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </RippleButton>
+                    </div>
+                  </div>
+                )}
+              </LiquidGlassCard>
+
+              {/* 3. SOP Literature Provenance Glass Cards */}
+              <LiquidGlassCard spotlight className="p-5 sm:p-6">
+                <div className="flex items-center gap-2 mb-4">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
+                    <BookOpen className="h-3.5 w-3.5" />
+                  </span>
+                  <div>
+                    <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                      SOP 知识库文献溯源 ({activeRun.citations.length})
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      由 knowledge-mcp 检索返回的标准化《文档名 — 章节》依据
+                    </p>
+                  </div>
+                </div>
+
                 {activeRun.citations.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--border-default)] py-8 text-center text-xs text-[var(--text-muted)]">
-                    本次协同未检索到 SOP 出处（可能为纯台账巡检或 knowledge-mcp 已停用）。
+                  <div className="rounded-2xl border border-dashed border-[var(--glass-border)] py-8 text-center text-xs text-[var(--text-muted)]">
+                    本次协同未检索到 SOP 出处（可能为纯台账查询或 knowledge-mcp 已停用）。
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -780,19 +778,19 @@ export function CollaborationView({
                       return (
                         <div
                           key={`${c.doc_name}-${idx}`}
-                          className="rounded-xl border border-[var(--accent-blue-border)]/70 bg-[var(--surface-elevated)] p-3.5"
+                          className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="text-xs font-semibold leading-snug text-[var(--text-primary)]">
                               《{c.doc_name} — {c.section}》
                             </div>
-                            <Badge variant="info" className="shrink-0 font-mono tabular-nums">
-                              相关度 {pct}%
+                            <Badge variant="info" className="shrink-0 font-mono">
+                              相关度 <NumberTicker value={pct} suffix="%" />
                             </Badge>
                           </div>
-                          <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
+                          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20">
                             <div
-                              className="h-full rounded-full bg-blue-500"
+                              className="h-full rounded-full bg-gradient-to-r from-sky-400 to-indigo-500"
                               style={{ width: `${pct}%` }}
                             />
                           </div>
@@ -804,49 +802,49 @@ export function CollaborationView({
                     })}
                   </div>
                 )}
-              </CardContent>
-            </Card>
-          </div>
-        ) : (
-          <Card className="p-8 text-center">
-            <GitBranch className="mx-auto h-9 w-9 text-[var(--text-muted)] opacity-60" />
-            <h3 className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
-              准备发起多智能体协同诊断
-            </h3>
-            <p className="mt-1 text-xs text-[var(--text-muted)]">
-              选择上方快捷场景或输入自然语言问题，点击「发起多智能体协同诊断」，也可从右侧历史轨迹回放任意运行记录。
-            </p>
-          </Card>
-        )}
-      </div>
+              </LiquidGlassCard>
+            </>
+          ) : (
+            <LiquidGlassCard className="p-10 text-center">
+              <GitBranch className="mx-auto h-9 w-9 text-sky-400/70" />
+              <h3 className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
+                准备启动多智能体协同推理
+              </h3>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                点击上方场景预设或输入指令后发起协同，亦可从右侧历史轨迹回放完整调用链。
+              </p>
+            </LiquidGlassCard>
+          )}
+        </div>
 
-      {/* Right Sticky Sidebar: Historical Run Replay */}
-      <aside className="xl:col-span-4 xl:sticky xl:top-[126px]">
-        <Card>
-          <CardHeader className="pb-3">
-            <div>
-              <CardTitle>
-                <History className="h-4 w-4 text-blue-500 dark:text-blue-400" />
-                历史运行轨迹回放
-              </CardTitle>
-              <CardDescription>
-                共 <span className="font-mono tabular-nums">{runs.length}</span> 条持久化记录 · 点击完整回放
-              </CardDescription>
+        {/* Right 4 Cols: Sticky Floating Glass History Rail */}
+        <aside className="xl:col-span-4 xl:sticky xl:top-[96px]">
+          <LiquidGlassCard spotlight className="p-5">
+            <div className="flex items-center justify-between gap-2 mb-3.5">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-sky-500 dark:text-sky-400" />
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                    历史轨迹回放
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    共 <span className="font-mono tabular-nums">{runs.length}</span> 条记录
+                  </p>
+                </div>
+              </div>
+              <RippleButton
+                variant="glass"
+                size="xs"
+                onClick={() => void loadHistory(false)}
+                disabled={loadingRuns}
+              >
+                <RefreshCw className={cn("h-3 w-3", loadingRuns && "animate-spin")} />
+                刷新
+              </RippleButton>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void loadHistory(false)}
-              disabled={loadingRuns}
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", loadingRuns && "animate-spin")} />
-              刷新
-            </Button>
-          </CardHeader>
 
-          <CardContent>
             {historyError && (
-              <div className="mb-3 rounded-lg border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              <div className="mb-3 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
                 {historyError}
               </div>
             )}
@@ -854,15 +852,15 @@ export function CollaborationView({
             {loadingRuns && runs.length === 0 ? (
               <div className="space-y-2.5">
                 {[0, 1, 2].map((i) => (
-                  <Skeleton key={i} className="h-24 rounded-xl" />
+                  <Skeleton key={i} className="h-24" />
                 ))}
               </div>
             ) : runs.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--border-default)] py-10 text-center text-xs text-[var(--text-muted)]">
-                暂无历史协同运行记录，请发起一次诊断。
+              <div className="rounded-2xl border border-dashed border-[var(--glass-border)] py-10 text-center text-xs text-[var(--text-muted)]">
+                暂无历史运行记录。
               </div>
             ) : (
-              <div className="space-y-2.5 max-h-[620px] overflow-y-auto pr-1">
+              <div className="space-y-2.5 max-h-[640px] overflow-y-auto pr-1">
                 {runs.map((r) => {
                   const isSelected = activeRun?.run_id === r.run_id;
                   const isLoadingItem = loadingRunId === r.run_id;
@@ -873,17 +871,17 @@ export function CollaborationView({
                       onClick={() => void handleSelectRun(r.run_id)}
                       disabled={isLoadingItem}
                       className={cn(
-                        "w-full rounded-xl border p-3 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70",
+                        "w-full rounded-2xl border p-3.5 text-left transition-all cursor-pointer backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
                         isSelected
-                          ? "border-blue-500/70 bg-[var(--accent-blue-soft)]/60 ring-1 ring-blue-500/25"
-                          : "border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70 hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]/60",
+                          ? "border-sky-400/55 bg-[var(--accent-blue-soft)] shadow-[0_10px_24px_-12px_rgba(56,189,248,0.45)]"
+                          : "border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-white/[0.08]",
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <Badge variant="mono" className="text-[11px]">
+                        <Badge variant="mono" className="text-[10px]">
                           {r.run_id}
                         </Badge>
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                        <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                           {r.step_count}/{r.max_steps} 步
                         </span>
                       </div>
@@ -892,17 +890,17 @@ export function CollaborationView({
                         {r.query}
                       </p>
 
-                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--text-muted)]">
+                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--glass-border)] pt-2 text-[10px] text-[var(--text-muted)]">
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono">{r.mode}</span>
                           {r.offline_fallback && (
-                            <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-600 dark:text-amber-300">
                               离线
                             </span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 font-mono tabular-nums">
-                          <span>{r.total_latency_ms.toFixed(0)} ms</span>
+                          <span>{r.total_latency_ms.toFixed(0)}ms</span>
                           <span>{formatShortTime(r.created_at)}</span>
                         </div>
                       </div>
@@ -911,9 +909,9 @@ export function CollaborationView({
                 })}
               </div>
             )}
-          </CardContent>
-        </Card>
-      </aside>
+          </LiquidGlassCard>
+        </aside>
+      </div>
     </div>
   );
 }

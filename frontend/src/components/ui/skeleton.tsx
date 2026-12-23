@@ -4,7 +4,7 @@ export function Skeleton({ className, ...props }: React.HTMLAttributes<HTMLDivEl
   return (
     <div
       className={cn(
-        "animate-pulse rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-subtle)]",
+        "animate-pulse rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] backdrop-blur-md",
         className,
       )}
       {...props}

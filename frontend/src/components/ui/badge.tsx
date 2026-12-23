@@ -3,21 +3,21 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium leading-tight whitespace-nowrap transition-colors",
+  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap backdrop-blur-md transition-colors",
   {
     variants: {
       variant: {
         neutral:
-          "bg-[var(--surface-subtle)] text-[var(--text-secondary)] border-[var(--border-subtle)]",
-        info: "bg-[var(--accent-blue-soft)] text-blue-600 dark:text-blue-400 border-[var(--accent-blue-border)]",
-        ok: "bg-[var(--semantic-ok-soft)] text-emerald-700 dark:text-emerald-400 border-[var(--semantic-ok-border)]",
-        warn: "bg-[var(--semantic-warn-soft)] text-amber-700 dark:text-amber-400 border-[var(--semantic-warn-border)]",
+          "bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] border-[var(--glass-border)]",
+        info: "bg-[var(--accent-blue-soft)] text-sky-700 dark:text-sky-300 border-[var(--accent-blue-border)]",
+        ok: "bg-[var(--semantic-ok-soft)] text-emerald-700 dark:text-emerald-300 border-[var(--semantic-ok-border)]",
+        warn: "bg-[var(--semantic-warn-soft)] text-amber-700 dark:text-amber-300 border-[var(--semantic-warn-border)]",
         danger:
-          "bg-[var(--semantic-danger-soft)] text-red-700 dark:text-red-400 border-[var(--semantic-danger-border)]",
+          "bg-[var(--semantic-danger-soft)] text-rose-700 dark:text-rose-300 border-[var(--semantic-danger-border)]",
         violet:
-          "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/30",
-        cyan: "bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/30",
-        mono: "font-mono tabular-nums bg-[var(--surface-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)]",
+          "bg-violet-500/14 text-violet-700 dark:text-violet-300 border-violet-400/35",
+        cyan: "bg-cyan-500/14 text-cyan-700 dark:text-cyan-300 border-cyan-400/35",
+        mono: "font-mono tabular-nums bg-[var(--glass-pill-bg)] text-[var(--text-primary)] border-[var(--glass-border)]",
       },
     },
     defaultVariants: {

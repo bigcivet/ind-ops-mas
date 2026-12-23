@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import {
   AlertTriangle,
   ArrowRight,
   BellRing,
+  Blocks,
   CheckCircle2,
   Cpu,
   Factory,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Thermometer,
   Waves,
   Zap,
@@ -21,15 +23,19 @@ import type {
   AlertSeverity,
   DeviceItem,
   DeviceStatus,
+  HealthResponse,
   TelemetryPoint,
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
+import { BorderBeam } from "./fx/BorderBeam";
+import { LiquidGlassCard } from "./fx/LiquidGlassCard";
+import { NumberTicker } from "./fx/NumberTicker";
+import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
-import { Button } from "./ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
 import { Skeleton } from "./ui/skeleton";
 
 interface DashboardViewProps {
+  health: HealthResponse | null;
   pendingApprovalCount: number;
   onJumpToCollaborate: (deviceId: string, presetQuery: string) => void;
   onJumpToApprovals: () => void;
@@ -42,14 +48,45 @@ const STATUS_META: Record<
     label: string;
     variant: "ok" | "warn" | "danger" | "info" | "neutral";
     dotClass: string;
+    glowClass: string;
   }
 > = {
-  running: { label: "运行中", variant: "ok", dotClass: "bg-emerald-500" },
-  idle: { label: "待机", variant: "neutral", dotClass: "bg-slate-400" },
-  warning: { label: "预警", variant: "warn", dotClass: "bg-amber-500" },
-  fault: { label: "故障", variant: "danger", dotClass: "bg-red-500" },
-  maintenance: { label: "维护中", variant: "info", dotClass: "bg-blue-500" },
-  offline: { label: "离线", variant: "neutral", dotClass: "bg-slate-500" },
+  running: {
+    label: "运行中",
+    variant: "ok",
+    dotClass: "bg-emerald-400",
+    glowClass: "shadow-[0_0_10px_rgba(52,211,153,0.8)]",
+  },
+  idle: {
+    label: "待机",
+    variant: "neutral",
+    dotClass: "bg-slate-400",
+    glowClass: "",
+  },
+  warning: {
+    label: "预警",
+    variant: "warn",
+    dotClass: "bg-amber-400",
+    glowClass: "shadow-[0_0_10px_rgba(251,191,36,0.8)]",
+  },
+  fault: {
+    label: "故障",
+    variant: "danger",
+    dotClass: "bg-rose-500",
+    glowClass: "shadow-[0_0_10px_rgba(244,63,94,0.85)]",
+  },
+  maintenance: {
+    label: "维护中",
+    variant: "info",
+    dotClass: "bg-sky-400",
+    glowClass: "shadow-[0_0_10px_rgba(56,189,248,0.8)]",
+  },
+  offline: {
+    label: "离线",
+    variant: "neutral",
+    dotClass: "bg-slate-500",
+    glowClass: "",
+  },
 };
 
 const SEVERITY_ORDER: Record<AlertSeverity, number> = {
@@ -60,26 +97,130 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
 
 const SEVERITY_META: Record<
   AlertSeverity,
-  { label: string; variant: "danger" | "warn" | "info"; borderClass: string }
+  { label: string; variant: "danger" | "warn" | "info"; accentBar: string }
 > = {
   critical: {
     label: "严重",
     variant: "danger",
-    borderClass: "border-l-red-500",
+    accentBar: "from-rose-400 via-rose-500 to-orange-500",
   },
   warning: {
     label: "预警",
     variant: "warn",
-    borderClass: "border-l-amber-500",
+    accentBar: "from-amber-300 via-amber-500 to-orange-400",
   },
   info: {
     label: "提示",
     variant: "info",
-    borderClass: "border-l-blue-500",
+    accentBar: "from-sky-400 via-blue-500 to-indigo-400",
   },
 };
 
+function PlantHealthGauge({
+  score,
+  faultCount,
+  totalDevices,
+}: {
+  score: number;
+  faultCount: number;
+  totalDevices: number;
+}) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const radius = 58;
+  const circumference = 2 * Math.PI * radius;
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(score) ? score : 0));
+  const strokeDashoffset = circumference * (1 - clamped / 100);
+
+  const gradColors =
+    clamped >= 80
+      ? ["#34d399", "#06b6d4"]
+      : clamped >= 65
+        ? ["#fbbf24", "#f97316"]
+        : ["#fb7185", "#f43f5e"];
+
+  return (
+    <div className="flex flex-col items-center justify-center">
+      <div className="relative flex h-[156px] w-[156px] items-center justify-center">
+        {/* Soft optical backlight behind ring */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-4 rounded-full blur-2xl opacity-35"
+          style={{
+            background: `radial-gradient(circle, ${gradColors[0]} 0%, transparent 72%)`,
+          }}
+        />
+        <svg viewBox="0 0 144 144" className="h-full w-full -rotate-90 overflow-visible">
+          <defs>
+            <linearGradient id={`gauge-${uid}`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor={gradColors[0]} />
+              <stop offset="100%" stopColor={gradColors[1]} />
+            </linearGradient>
+          </defs>
+          <circle
+            cx="72"
+            cy="72"
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="10"
+            className="text-slate-400/20 dark:text-white/10"
+          />
+          <motion.circle
+            cx="72"
+            cy="72"
+            r={radius}
+            fill="none"
+            stroke={`url(#gauge-${uid})`}
+            strokeWidth="10"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            initial={{ strokeDashoffset: circumference }}
+            animate={{ strokeDashoffset }}
+            transition={{ duration: 0.75, ease: [0.22, 1, 0.36, 1] }}
+            style={{ filter: `drop-shadow(0 0 8px ${gradColors[0]}80)` }}
+          />
+        </svg>
+
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+          <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            全厂健康指数
+          </span>
+          <div className="mt-0.5 font-mono text-[32px] font-bold leading-none tracking-tight text-[var(--text-primary)]">
+            <NumberTicker value={clamped} decimals={1} />
+          </div>
+          <span className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
+            / 100.0
+          </span>
+        </div>
+      </div>
+
+      <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+        <span className="relative flex h-2 w-2">
+          <span
+            className={cn(
+              "animate-pulse-ring absolute inline-flex h-full w-full rounded-full",
+              faultCount > 0 ? "bg-rose-400" : "bg-emerald-400",
+            )}
+          />
+          <span
+            className={cn(
+              "relative inline-flex h-2 w-2 rounded-full",
+              faultCount > 0 ? "bg-rose-500" : "bg-emerald-500",
+            )}
+          />
+        </span>
+        <span>
+          {faultCount > 0
+            ? `${faultCount}/${totalDevices} 台设备预警或故障`
+            : "全厂产线平稳运行"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function DashboardView({
+  health,
   pendingApprovalCount,
   onJumpToCollaborate,
   onJumpToApprovals,
@@ -114,16 +255,15 @@ export function DashboardView({
         return prioritized ? prioritized.device_id : null;
       });
       if (manual) {
-        toast.success(`已刷新产线台账：${devRes.devices.length} 台设备，${alertRes.alerts.filter((a) => a.status !== "resolved").length} 条活跃告警`);
+        toast.success(
+          `台账已刷新：${devRes.devices.length} 台工业设备，${alertRes.alerts.filter((a) => a.status !== "resolved").length} 条活跃告警`,
+        );
       }
     } catch (err) {
       const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
-      const message =
-        err instanceof Error ? err.message : "加载监控数据失败";
+      const message = err instanceof Error ? err.message : "加载监控数据失败";
       setErrorBanner({ code, message });
-      if (manual) {
-        toast.error(`[${code}] ${message}`);
-      }
+      if (manual) toast.error(`[${code}] ${message}`);
     } finally {
       setLoadingDevices(false);
     }
@@ -149,8 +289,7 @@ export function DashboardView({
         if (!cancelled) {
           setTelemetry([]);
           const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
-          const message =
-            err instanceof Error ? err.message : "加载设备遥测数据失败";
+          const message = err instanceof Error ? err.message : "加载设备遥测数据失败";
           setErrorBanner({ code, message });
         }
       })
@@ -162,9 +301,10 @@ export function DashboardView({
     };
   }, [selectedDeviceId]);
 
-  const lines = useMemo(() => {
-    return Array.from(new Set(devices.map((d) => d.line_id))).sort();
-  }, [devices]);
+  const lines = useMemo(
+    () => Array.from(new Set(devices.map((d) => d.line_id))).sort(),
+    [devices],
+  );
 
   const filteredDevices = useMemo(() => {
     if (lineFilter === "all") return devices;
@@ -196,240 +336,360 @@ export function DashboardView({
     [activeAlerts],
   );
 
+  const avgHealthScore = useMemo(() => {
+    const scored = devices
+      .map((d) => d.latest_health_score)
+      .filter((s): s is number => typeof s === "number" && Number.isFinite(s));
+    if (scored.length === 0) return 100;
+    return scored.reduce((a, b) => a + b, 0) / scored.length;
+  }, [devices]);
+
+  const enabledMcpCount = health
+    ? Object.values(health.mcp_servers_enabled).filter(Boolean).length
+    : 3;
+  const totalMcpCount = health ? Object.keys(health.mcp_servers_enabled).length : 3;
+
   return (
     <div className="space-y-5">
       {errorBanner && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-red-700 dark:text-red-300">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>
-              <strong className="font-mono">[{errorBanner.code}]</strong> {errorBanner.message}
-            </span>
+        <LiquidGlassCard tone="danger" className="px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                <strong className="font-mono">[{errorBanner.code}]</strong>{" "}
+                {errorBanner.message}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {errorBanner.code === "MCP_SERVER_DISABLED" && (
+                <RippleButton variant="primary" size="xs" onClick={onJumpToMcp}>
+                  前往 MCP 模块重新启用
+                </RippleButton>
+              )}
+              <RippleButton variant="glass" size="xs" onClick={() => void fetchOverview(true)}>
+                重试刷新
+              </RippleButton>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            {errorBanner.code === "MCP_SERVER_DISABLED" && (
-              <Button variant="primary" size="sm" onClick={onJumpToMcp}>
-                前往 MCP 状态页重新启用
-              </Button>
-            )}
-            <Button variant="outline" size="sm" onClick={() => void fetchOverview(true)}>
-              重试刷新
-            </Button>
-          </div>
-        </div>
+        </LiquidGlassCard>
       )}
 
-      {/* 4 KPI Summary Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Card interactive className="p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-[var(--text-secondary)]">
-                接入工业设备总数
-              </p>
-              <div className="mt-2 font-mono text-3xl font-bold tracking-tight tabular-nums text-[var(--text-primary)]">
-                {devices.length}
-              </div>
-            </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--accent-blue-border)] bg-[var(--accent-blue-soft)] text-blue-600 dark:text-blue-400">
-              <Cpu className="h-5 w-5" />
-            </div>
-          </div>
-          <div className="mt-3 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-            <Factory className="h-3.5 w-3.5" />
-            <span>覆盖产线：{lines.length > 0 ? lines.join(" / ") : "加载中..."}</span>
-          </div>
-        </Card>
-
-        <Card interactive className="p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-[var(--text-secondary)]">
-                预警 / 故障设备
-              </p>
-              <div
-                className={cn(
-                  "mt-2 font-mono text-3xl font-bold tracking-tight tabular-nums",
-                  warningOrFaultCount > 0
-                    ? "text-red-600 dark:text-red-400"
-                    : "text-emerald-600 dark:text-emerald-400",
-                )}
-              >
-                {warningOrFaultCount}
-                <span className="ml-1 text-sm font-normal text-[var(--text-muted)]">
-                  / {devices.length}
-                </span>
-              </div>
-            </div>
-            <div
-              className={cn(
-                "flex h-10 w-10 items-center justify-center rounded-xl border",
-                warningOrFaultCount > 0
-                  ? "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-red-600 dark:text-red-400"
-                  : "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] text-emerald-600 dark:text-emerald-400",
-              )}
-            >
-              <AlertTriangle className="h-5 w-5" />
-            </div>
-          </div>
-          <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-            实时监测温升、高频振动与电流越限状态
-          </p>
-        </Card>
-
-        <Card interactive className="p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-xs font-medium text-[var(--text-secondary)]">
-                活跃未闭环告警
-              </p>
-              <div
-                className={cn(
-                  "mt-2 font-mono text-3xl font-bold tracking-tight tabular-nums",
-                  activeAlerts.length > 0
-                    ? "text-amber-600 dark:text-amber-400"
-                    : "text-emerald-600 dark:text-emerald-400",
-                )}
-              >
-                {activeAlerts.length}
-              </div>
-            </div>
-            <div
-              className={cn(
-                "flex h-10 w-10 items-center justify-center rounded-xl border",
-                activeAlerts.length > 0
-                  ? "border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] text-amber-600 dark:text-amber-400"
-                  : "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] text-emerald-600 dark:text-emerald-400",
-              )}
-            >
-              <BellRing className="h-5 w-5" />
-            </div>
-          </div>
-          <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-            含 <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">{criticalAlertCount}</span> 条严重级告警 · 支持一键多智能体诊断
-          </p>
-        </Card>
-
-        <Card
-          interactive
-          onClick={pendingApprovalCount > 0 ? onJumpToApprovals : undefined}
-          className={cn(
-            "p-4",
-            pendingApprovalCount > 0 && "cursor-pointer",
-          )}
+      {/* ================================================================
+          HERO BENTO ROW (Asymmetric 6 + 6 Spatial Command Deck)
+         ================================================================ */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left 6 Cols: Hero Plant Health Radial Gauge + 2x2 Glass Capsules */}
+        <LiquidGlassCard
+          elevated
+          spotlight
+          tilt
+          tone="blue"
+          className="lg:col-span-6 p-5 sm:p-6"
         >
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center justify-between gap-2 mb-4">
             <div>
-              <p className="text-xs font-medium text-[var(--text-secondary)]">
-                待人工审批请求
-              </p>
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-300">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Spatial Operations Telemetry</span>
+              </div>
+              <h2 className="mt-0.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+                全厂智能运维态势总览
+              </h2>
+            </div>
+            <RippleButton
+              variant="glass"
+              size="xs"
+              onClick={() => void fetchOverview(true)}
+              disabled={loadingDevices}
+            >
+              <RefreshCw className={cn("h-3 w-3", loadingDevices && "animate-spin")} />
+              同步数据
+            </RippleButton>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 sm:grid-cols-12 items-center">
+            {/* Radial Health Gauge */}
+            <div className="sm:col-span-5">
+              <PlantHealthGauge
+                score={avgHealthScore}
+                faultCount={warningOrFaultCount}
+                totalDevices={devices.length}
+              />
+            </div>
+
+            {/* 2x2 Glass Sub-Metric Capsules */}
+            <div className="sm:col-span-7 grid grid-cols-2 gap-3">
+              {/* Capsule 1: Devices */}
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 backdrop-blur-md">
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>接入设备</span>
+                  <Cpu className="h-3.5 w-3.5 text-sky-500 dark:text-sky-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold text-[var(--text-primary)]">
+                  <NumberTicker value={devices.length} />
+                </div>
+                <div className="mt-1 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                  {lines.length > 0 ? lines.join(" · ") : "加载产线…"}
+                </div>
+              </div>
+
+              {/* Capsule 2: Active Alerts */}
+              <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 backdrop-blur-md">
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>异常告警</span>
+                  <BellRing className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />
+                </div>
+                <div
+                  className={cn(
+                    "mt-1.5 font-mono text-2xl font-bold",
+                    activeAlerts.length > 0
+                      ? "text-amber-600 dark:text-amber-300"
+                      : "text-emerald-600 dark:text-emerald-400",
+                  )}
+                >
+                  <NumberTicker value={activeAlerts.length} />
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  含 <span className="font-mono font-semibold text-rose-500 dark:text-rose-400">{criticalAlertCount}</span> 条严重级
+                </div>
+              </div>
+
+              {/* Capsule 3: Pending Approvals (Keyboard-Accessible Interactive Glass Tile) */}
               <div
-                className={cn(
-                  "mt-2 font-mono text-3xl font-bold tracking-tight tabular-nums",
-                  pendingApprovalCount > 0
-                    ? "text-blue-600 dark:text-blue-400"
-                    : "text-[var(--text-primary)]",
-                )}
+                role="button"
+                tabIndex={0}
+                onClick={onJumpToApprovals}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onJumpToApprovals();
+                  }
+                }}
+                className="group rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 backdrop-blur-md transition-all cursor-pointer hover:border-[var(--glass-border-strong)] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
-                {pendingApprovalCount}
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>待人工审批</span>
+                  <ShieldAlert className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold text-sky-600 dark:text-sky-300">
+                  <NumberTicker value={pendingApprovalCount} />
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                  <span>HITL 写隔离</span>
+                  <span className="inline-flex items-center gap-0.5 font-medium text-sky-600 dark:text-sky-300 group-hover:translate-x-0.5 transition-transform">
+                    审批 <ArrowRight className="h-2.5 w-2.5" />
+                  </span>
+                </div>
+              </div>
+
+              {/* Capsule 4: MCP Gateway (Keyboard-Accessible Interactive Glass Tile) */}
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={onJumpToMcp}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onJumpToMcp();
+                  }
+                }}
+                className="group rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3.5 backdrop-blur-md transition-all cursor-pointer hover:border-[var(--glass-border-strong)] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                  <span>MCP 在线</span>
+                  <Blocks className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
+                </div>
+                <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[var(--text-primary)]">
+                  <NumberTicker value={enabledMcpCount} />
+                  <span className="text-sm font-normal text-[var(--text-muted)]">
+                    /{totalMcpCount}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                  <span>热插拔协议</span>
+                  <span className="inline-flex items-center gap-0.5 font-medium text-emerald-600 dark:text-emerald-300 group-hover:translate-x-0.5 transition-transform">
+                    管理 <ArrowRight className="h-2.5 w-2.5" />
+                  </span>
+                </div>
               </div>
             </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
-              <ShieldAlert className="h-5 w-5" />
+          </div>
+        </LiquidGlassCard>
+
+        {/* Right 6 Cols: Live Floating Alert Stream Glass Card */}
+        <LiquidGlassCard
+          elevated
+          spotlight
+          beam={criticalAlertCount > 0}
+          beamTone="danger"
+          beamDuration={8}
+          tone={criticalAlertCount > 0 ? "danger" : "default"}
+          className="lg:col-span-6 p-5 sm:p-6 flex flex-col"
+        >
+          <div className="flex items-center justify-between gap-3 mb-3.5">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-rose-400/35 bg-rose-500/15 text-rose-500 dark:text-rose-300">
+                  <BellRing className="h-3.5 w-3.5" />
+                </span>
+                <h2 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  实时告警灵动流
+                </h2>
+                {activeAlerts.length > 0 && (
+                  <Badge variant={criticalAlertCount > 0 ? "danger" : "warn"}>
+                    {activeAlerts.length} 条活跃
+                  </Badge>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                严重告警自动置顶 · 点击直接唤醒多智能体根因协同与 SOP 检索
+              </p>
             </div>
           </div>
-          <div className="mt-3 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-            <span>Human-in-the-Loop 受控写隔离</span>
-            {pendingApprovalCount > 0 && (
-              <span className="inline-flex items-center gap-0.5 font-medium text-blue-600 dark:text-blue-400">
-                前往审批 <ArrowRight className="h-3 w-3" />
-              </span>
-            )}
-          </div>
-        </Card>
+
+          {activeAlerts.length === 0 ? (
+            <div className="flex flex-1 min-h-[195px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--glass-border)] text-center">
+              <CheckCircle2 className="h-8 w-8 text-emerald-500/80" />
+              <p className="text-sm font-medium text-[var(--text-primary)]">
+                当前产线无活跃告警
+              </p>
+              <p className="text-xs text-[var(--text-muted)]">
+                全部设备传感器指标处于安全阈值区间
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5 max-h-[224px] overflow-y-auto pr-1 [mask-image:linear-gradient(to_bottom,black_86%,transparent_100%)]">
+              {activeAlerts.map((alert) => {
+                const sev = SEVERITY_META[alert.severity];
+                return (
+                  <div
+                    key={alert.alert_id}
+                    className="relative overflow-hidden rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-3 pl-4 backdrop-blur-md transition-colors hover:border-[var(--glass-border-strong)]"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "absolute inset-y-2.5 left-1.5 w-[3px] rounded-full bg-gradient-to-b",
+                        sev.accentBar,
+                      )}
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={sev.variant}>{sev.label}</Badge>
+                        <Badge variant="mono">{alert.device_id}</Badge>
+                        <span className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                          {alert.category}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                        {formatShortTime(alert.created_at)}
+                      </span>
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+                      <p className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--text-primary)]">
+                        {alert.message}
+                      </p>
+                      <RippleButton
+                        variant="primary"
+                        size="xs"
+                        className="shrink-0"
+                        onClick={() =>
+                          onJumpToCollaborate(
+                            alert.device_id,
+                            `${alert.device_id} 触发 ${alert.category} 告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
+                          )
+                        }
+                      >
+                        <span>启动协同诊断</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </RippleButton>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </LiquidGlassCard>
       </div>
 
-      {/* Device Registry Grid */}
-      <Card>
-        <CardHeader>
-          <div>
-            <CardTitle>
-              <Factory className="h-4 w-4 text-blue-500 dark:text-blue-400" />
-              产线设备台账概览
-            </CardTitle>
-            <CardDescription>
-              点击任意设备卡片切换下方交互式遥测趋势图与阈值越限详情
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-1">
-              <button
-                type="button"
-                onClick={() => setLineFilter("all")}
-                className={cn(
-                  "rounded-md px-2.5 py-1 text-xs font-medium transition-all cursor-pointer",
-                  lineFilter === "all"
-                    ? "bg-[var(--surface-card)] text-[var(--text-primary)] shadow-sm"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-                )}
-              >
-                全部产线 <span className="font-mono tabular-nums opacity-75">({devices.length})</span>
-              </button>
-              {lines.map((line) => {
-                const count = devices.filter((d) => d.line_id === line).length;
+      {/* ================================================================
+          CORE SPATIAL WORKSPACE ROW (Asymmetric 5 + 7 Bento)
+         ================================================================ */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-stretch">
+        {/* Left 5 Cols: Spatial 2-Column Device Glass Rack */}
+        <LiquidGlassCard spotlight className="xl:col-span-5 p-5 sm:p-6 flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-indigo-400/35 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                <Factory className="h-3.5 w-3.5" />
+              </span>
+              <div>
+                <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                  产线设备空间矩阵
+                </h3>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  点击设备切换右侧液态示波器
+                </p>
+              </div>
+            </div>
+
+            {/* Jelly-Spring Line Filter Capsule */}
+            <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] p-1">
+              {(["all", ...lines] as const).map((line) => {
+                const active = lineFilter === line;
                 return (
                   <button
                     key={line}
                     type="button"
                     onClick={() => setLineFilter(line)}
                     className={cn(
-                      "rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-all cursor-pointer",
-                      lineFilter === line
-                        ? "bg-[var(--surface-card)] text-[var(--text-primary)] shadow-sm"
+                      "relative rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
+                      line !== "all" && "font-mono",
+                      active
+                        ? "text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
                     )}
                   >
-                    {line} <span className="tabular-nums opacity-75">({count})</span>
+                    {active && (
+                      <motion.span
+                        layoutId="line-filter-pill"
+                        transition={{ type: "spring", stiffness: 380, damping: 28 }}
+                        className="liquid-pill-active absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">
+                      {line === "all" ? "全部" : line}
+                    </span>
                   </button>
                 );
               })}
             </div>
-
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void fetchOverview(true)}
-              disabled={loadingDevices}
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", loadingDevices && "animate-spin")} />
-              刷新台账
-            </Button>
           </div>
-        </CardHeader>
 
-        <CardContent>
           {loadingDevices && devices.length === 0 ? (
-            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {[0, 1, 2, 3, 4, 5].map((i) => (
-                <Skeleton key={i} className="h-[146px] rounded-xl" />
+                <Skeleton key={i} className="h-[126px]" />
               ))}
             </div>
           ) : filteredDevices.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-default)] py-10 text-center text-xs text-[var(--text-muted)]">
-              当前筛选条件下无设备记录。
+            <div className="flex flex-1 items-center justify-center rounded-2xl border border-dashed border-[var(--glass-border)] py-10 text-xs text-[var(--text-muted)]">
+              当前产线筛选下无设备记录。
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {filteredDevices.map((dev) => {
                 const score = dev.latest_health_score;
-                const barColor =
+                const barGradient =
                   score === null
-                    ? "bg-slate-500"
+                    ? "from-slate-400 to-slate-500"
                     : score >= 80
-                      ? "bg-emerald-500"
+                      ? "from-emerald-400 to-cyan-400"
                       : score >= 60
-                        ? "bg-amber-500"
-                        : "bg-red-500";
+                        ? "from-amber-400 to-orange-400"
+                        : "from-rose-400 to-red-500";
                 const statusInfo = STATUS_META[dev.status];
                 const isSelected = dev.device_id === selectedDeviceId;
 
@@ -446,99 +706,101 @@ export function DashboardView({
                       }
                     }}
                     className={cn(
-                      "group relative rounded-xl border p-4 text-left transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70",
+                      "group relative rounded-2xl border p-3.5 text-left transition-all duration-200 cursor-pointer backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
                       isSelected
-                        ? "border-blue-500/70 bg-[var(--accent-blue-soft)]/50 shadow-md shadow-blue-950/15 ring-1 ring-blue-500/30"
-                        : "border-[var(--border-subtle)] bg-[var(--surface-elevated)]/70 hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]/60",
+                        ? "bg-[var(--glass-bg-elevated)] border-sky-400/50 shadow-[0_12px_30px_-14px_rgba(56,189,248,0.45)]"
+                        : "bg-[var(--glass-subtle-bg)] border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-white/[0.08]",
                     )}
                   >
-                    {isSelected && (
-                      <div className="pointer-events-none absolute inset-x-6 top-0 h-[2px] rounded-full bg-gradient-to-r from-transparent via-blue-500 to-transparent" />
-                    )}
+                    {isSelected && <BorderBeam tone="blue" duration={5.5} />}
 
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                    <div className="relative z-10">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                             {dev.name}
-                          </span>
-                          {isSelected && (
-                            <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-300">
-                              监控中
-                            </span>
-                          )}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] text-[var(--text-muted)]">
+                            <span>{dev.device_id}</span>
+                            <span>·</span>
+                            <span>{dev.line_id}</span>
+                          </div>
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)]">
-                          <span>{dev.device_id}</span>
-                          <span>·</span>
-                          <span>{dev.line_id}</span>
-                          <span>·</span>
-                          <span className="truncate">{dev.device_type}</span>
+
+                        <Badge variant={statusInfo.variant} className="shrink-0 px-2 py-0.5 text-[10px]">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 rounded-full",
+                              statusInfo.dotClass,
+                              statusInfo.glowClass,
+                            )}
+                          />
+                          {statusInfo.label}
+                        </Badge>
+                      </div>
+
+                      {/* Health Liquid Bar */}
+                      <div className="mt-3">
+                        <div className="mb-1 flex items-center justify-between text-[11px]">
+                          <span className="text-[var(--text-muted)]">健康度</span>
+                          <span
+                            className={cn(
+                              "font-mono font-semibold tabular-nums",
+                              score === null
+                                ? "text-[var(--text-muted)]"
+                                : score >= 80
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : score >= 60
+                                    ? "text-amber-600 dark:text-amber-400"
+                                    : "text-rose-600 dark:text-rose-400",
+                            )}
+                          >
+                            {score !== null && Number.isFinite(score) ? (
+                              <NumberTicker value={score} decimals={1} />
+                            ) : (
+                              "—"
+                            )}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20">
+                          <motion.div
+                            initial={false}
+                            animate={{
+                              width: `${score !== null && Number.isFinite(score) ? Math.min(100, Math.max(5, score)) : 0}%`,
+                            }}
+                            transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+                            className={cn(
+                              "h-full rounded-full bg-gradient-to-r",
+                              barGradient,
+                            )}
+                          />
                         </div>
                       </div>
 
-                      <Badge variant={statusInfo.variant} className="shrink-0">
-                        <span className={cn("h-1.5 w-1.5 rounded-full", statusInfo.dotClass)} />
-                        {statusInfo.label}
-                      </Badge>
-                    </div>
-
-                    {/* Health Score Progress */}
-                    <div className="mt-3.5">
-                      <div className="mb-1.5 flex items-center justify-between text-xs">
-                        <span className="text-[var(--text-secondary)]">健康度评分</span>
-                        <span
-                          className={cn(
-                            "font-mono font-semibold tabular-nums",
-                            score === null
-                              ? "text-[var(--text-muted)]"
-                              : score >= 80
-                                ? "text-emerald-600 dark:text-emerald-400"
-                                : score >= 60
-                                  ? "text-amber-600 dark:text-amber-400"
-                                  : "text-red-600 dark:text-red-400",
-                          )}
-                        >
-                          {score !== null ? `${score.toFixed(1)} / 100` : "暂无采样"}
+                      {/* Compact Threshold Micro-Chips */}
+                      <div className="mt-2.5 flex items-center justify-between gap-1 border-t border-[var(--glass-border)] pt-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                        <span className="inline-flex items-center gap-0.5">
+                          <Thermometer className="h-2.5 w-2.5 text-rose-400" />
+                          {dev.temp_threshold}°
+                        </span>
+                        <span className="inline-flex items-center gap-0.5">
+                          <Waves className="h-2.5 w-2.5 text-amber-400" />
+                          {dev.vibration_threshold}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5">
+                          <Zap className="h-2.5 w-2.5 text-sky-400" />
+                          {dev.current_threshold}A
                         </span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
-                        <motion.div
-                          initial={false}
-                          animate={{
-                            width: `${score !== null ? Math.min(100, Math.max(4, score)) : 0}%`,
-                          }}
-                          transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
-                          className={cn("h-full rounded-full", barColor)}
-                        />
-                      </div>
-                    </div>
-
-                    {/* Threshold Micro-Tags */}
-                    <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                      <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5">
-                        <Thermometer className="h-3 w-3 text-red-400" />
-                        T≤{dev.temp_threshold}°C
-                      </span>
-                      <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5">
-                        <Waves className="h-3 w-3 text-amber-400" />
-                        V≤{dev.vibration_threshold}mm/s
-                      </span>
-                      <span className="inline-flex items-center gap-1 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5">
-                        <Zap className="h-3 w-3 text-blue-400" />
-                        I≤{dev.current_threshold}A
-                      </span>
                     </div>
                   </div>
                 );
               })}
             </div>
           )}
-        </CardContent>
-      </Card>
+        </LiquidGlassCard>
 
-      {/* Bottom Responsive Dual-Column: Recharts Telemetry + Active Alerts Center */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+        {/* Right 7 Cols: Full-Size Immersive Liquid Glass Oscilloscope */}
         <div className="xl:col-span-7">
           {selectedDevice ? (
             <TelemetryChart
@@ -547,100 +809,10 @@ export function DashboardView({
               loading={loadingTelemetry}
             />
           ) : (
-            <Card className="flex h-[380px] items-center justify-center p-6 text-xs text-[var(--text-muted)]">
-              请选择一台设备查看实时遥测趋势图。
-            </Card>
+            <LiquidGlassCard className="flex h-[420px] items-center justify-center p-6 text-xs text-[var(--text-muted)]">
+              请选择左侧任意工业设备以查看实时液态遥测示波器。
+            </LiquidGlassCard>
           )}
-        </div>
-
-        <div className="xl:col-span-5">
-          <Card className="h-full flex flex-col">
-            <CardHeader className="pb-3">
-              <div>
-                <CardTitle>
-                  <BellRing className="h-4 w-4 text-amber-500 dark:text-amber-400" />
-                  活跃设备告警中心
-                </CardTitle>
-                <CardDescription>
-                  按严重级别自动排序 · 当前共{" "}
-                  <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
-                    {activeAlerts.length}
-                  </span>{" "}
-                  条未闭环告警
-                </CardDescription>
-              </div>
-              {activeAlerts.length > 0 && (
-                <Badge variant={criticalAlertCount > 0 ? "danger" : "warn"} className="tabular-nums">
-                  {activeAlerts.length} 活跃
-                </Badge>
-              )}
-            </CardHeader>
-
-            <CardContent className="flex-1">
-              {activeAlerts.length === 0 ? (
-                <div className="flex h-[320px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--border-default)] text-center">
-                  <CheckCircle2 className="h-8 w-8 text-emerald-500/80" />
-                  <p className="text-sm font-medium text-[var(--text-primary)]">
-                    当前产线无活跃告警
-                  </p>
-                  <p className="text-xs text-[var(--text-muted)]">
-                    全部接入设备传感器指标处于安全阈值区间
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-3 max-h-[395px] overflow-y-auto pr-1">
-                  {activeAlerts.map((alert) => {
-                    const sev = SEVERITY_META[alert.severity];
-                    return (
-                      <div
-                        key={alert.alert_id}
-                        className={cn(
-                          "rounded-xl border border-[var(--border-subtle)] border-l-[3px] bg-[var(--surface-elevated)]/80 p-3.5 transition-colors hover:border-[var(--border-strong)]",
-                          sev.borderClass,
-                        )}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant={sev.variant}>{sev.label}</Badge>
-                            <Badge variant="mono">{alert.device_id}</Badge>
-                            <Badge variant="neutral" className="font-mono text-[11px]">
-                              {alert.category}
-                            </Badge>
-                          </div>
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                            {formatShortTime(alert.created_at)}
-                          </span>
-                        </div>
-
-                        <p className="mt-2 text-xs leading-relaxed text-[var(--text-primary)]">
-                          {alert.message}
-                        </p>
-
-                        <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            产线 {alert.line_id}
-                          </span>
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() =>
-                              onJumpToCollaborate(
-                                alert.device_id,
-                                `${alert.device_id} 触发 ${alert.category} 告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
-                              )
-                            }
-                          >
-                            <span>一键发起协同诊断</span>
-                            <ArrowRight className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </CardContent>
-          </Card>
         </div>
       </div>
     </div>
