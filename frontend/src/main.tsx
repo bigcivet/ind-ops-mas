@@ -1,6 +1,9 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { MotionConfig } from "motion/react";
 import { App } from "./App";
+import { TooltipProvider } from "./components/ui/tooltip";
+import { ThemeProvider } from "./context/ThemeContext";
 import "./styles.css";
 
 const rootEl = document.getElementById("root");
@@ -10,6 +13,12 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <ThemeProvider>
+      <MotionConfig reducedMotion="user">
+        <TooltipProvider delayDuration={240}>
+          <App />
+        </TooltipProvider>
+      </MotionConfig>
+    </ThemeProvider>
   </StrictMode>,
 );
