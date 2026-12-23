@@ -1,0 +1,2116 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronDown,
+  Copy,
+  Cpu,
+  Eye,
+  EyeOff,
+  Factory,
+  KeyRound,
+  Loader2,
+  Pencil,
+  Plus,
+  Radio,
+  RefreshCw,
+  RotateCw,
+  Send,
+  Trash2,
+  Wifi,
+} from "lucide-react";
+import { toast } from "sonner";
+import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { cn, formatShortTime } from "../lib/utils";
+import type {
+  DeviceConnectionResponse,
+  DeviceItem,
+  DeviceProtocol,
+  DeviceStatus,
+  HttpTelemetryIngestResponse,
+  IngestStatusResponse,
+  ProductionLineItem,
+  UserRole,
+} from "../types/api";
+import { NumberTicker } from "./fx/NumberTicker";
+import { RippleButton } from "./fx/RippleButton";
+import { Badge } from "./ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "./ui/dialog";
+import { Skeleton } from "./ui/skeleton";
+import { Switch } from "./ui/switch";
+
+interface AssetIngestViewProps {
+  userRole: UserRole;
+  onJumpToMonitor: (lineId?: string, deviceId?: string) => void;
+}
+
+const LINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+const DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const MQTT_TOPIC_RE = /^[a-zA-Z0-9/_.-]{1,256}$/;
+
+const DEVICE_TYPE_PRESETS = [
+  { value: "cnc_machine", label: "CNC 数控加工中心" },
+  { value: "hydraulic_pump", label: "高压液压泵" },
+  { value: "induction_motor", label: "变频感应电机" },
+  { value: "air_compressor", label: "螺杆空气压缩机" },
+  { value: "welding_robot", label: "焊接机械臂" },
+  { value: "conveyor_drive", label: "输送带驱动" },
+  { value: "vibration_sensor", label: "外部振动传感器" },
+  { value: "temperature_sensor", label: "外部温控传感节点" },
+];
+
+const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
+  running: { label: "运行中", dot: "bg-emerald-500/90" },
+  idle: { label: "待机", dot: "bg-zinc-400/75" },
+  warning: { label: "预警", dot: "bg-amber-400/90" },
+  fault: { label: "故障", dot: "bg-rose-400/95" },
+  maintenance: { label: "维护中", dot: "bg-sky-400/90" },
+  offline: { label: "离线", dot: "bg-zinc-500/75" },
+};
+
+function getOwn<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+function parseOptionalNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+export function AssetIngestView({
+  userRole,
+  onJumpToMonitor,
+}: AssetIngestViewProps) {
+  const canWrite = userRole === "admin" || userRole === "operator";
+  const canDelete = userRole === "admin";
+
+  const [ingestStatus, setIngestStatus] = useState<IngestStatusResponse | null>(null);
+  const [lines, setLines] = useState<ProductionLineItem[]>([]);
+  const [devices, setDevices] = useState<DeviceItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [selectedLineFilter, setSelectedLineFilter] = useState<string>("all");
+  const [protocolFilter, setProtocolFilter] = useState<"all" | DeviceProtocol>("all");
+
+  // Create Line Dialog State
+  const [createLineOpen, setCreateLineOpen] = useState<boolean>(false);
+  const [newLineId, setNewLineId] = useState<string>("");
+  const [newLineName, setNewLineName] = useState<string>("");
+  const [newLineLocation, setNewLineLocation] = useState<string>("");
+  const [newLineDesc, setNewLineDesc] = useState<string>("");
+  const [savingLine, setSavingLine] = useState<boolean>(false);
+
+  // Delete Line Confirm State
+  const [deleteLineTarget, setDeleteLineTarget] = useState<ProductionLineItem | null>(null);
+  const [deletingLine, setDeletingLine] = useState<boolean>(false);
+
+  // Create / Edit Device Dialog State
+  const [deviceModalMode, setDeviceModalMode] = useState<"create" | "edit" | null>(null);
+  const [editingDevice, setEditingDevice] = useState<DeviceItem | null>(null);
+  const [devIdInput, setDevIdInput] = useState<string>("");
+  const [devNameInput, setDevNameInput] = useState<string>("");
+  const [devTypeInput, setDevTypeInput] = useState<string>("vibration_sensor");
+  const [devLineInput, setDevLineInput] = useState<string>("");
+  const [devProtocolInput, setDevProtocolInput] = useState<DeviceProtocol>("http");
+  const [devSimInput, setDevSimInput] = useState<boolean>(false);
+  const [devAdvancedOpen, setDevAdvancedOpen] = useState<boolean>(false);
+  const [devTopicInput, setDevTopicInput] = useState<string>("");
+  const [devTempInput, setDevTempInput] = useState<string>("");
+  const [devVibInput, setDevVibInput] = useState<string>("");
+  const [devCurrInput, setDevCurrInput] = useState<string>("");
+  const [devRpmMinInput, setDevRpmMinInput] = useState<string>("");
+  const [devRpmMaxInput, setDevRpmMaxInput] = useState<string>("");
+  const [savingDevice, setSavingDevice] = useState<boolean>(false);
+
+  // Recently created device highlight banner (1-click open connection modal)
+  const [justCreatedConn, setJustCreatedConn] = useState<{
+    device: DeviceItem;
+    connection: DeviceConnectionResponse;
+  } | null>(null);
+
+  // Delete Device Confirm State
+  const [deleteDeviceTarget, setDeleteDeviceTarget] = useState<DeviceItem | null>(null);
+  const [deletingDevice, setDeletingDevice] = useState<boolean>(false);
+
+  // Connection Credentials & Live HTTP Test Dialog State
+  const [connModalOpen, setConnModalOpen] = useState<boolean>(false);
+  const [connLoading, setConnLoading] = useState<boolean>(false);
+  const [connData, setConnData] = useState<DeviceConnectionResponse | null>(null);
+  const [connDeviceName, setConnDeviceName] = useState<string>("");
+  const [showToken, setShowToken] = useState<boolean>(false);
+  const [rotatingToken, setRotatingToken] = useState<boolean>(false);
+  const [snippetTab, setSnippetTab] = useState<"curl" | "python" | "mqtt">("curl");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Live HTTP push form state
+  const [testTemp, setTestTemp] = useState<string>("68.5");
+  const [testVib, setTestVib] = useState<string>("3.4");
+  const [testCurr, setTestCurr] = useState<string>("26.2");
+  const [testRpm, setTestRpm] = useState<string>("2800");
+  const [sendingTest, setSendingTest] = useState<boolean>(false);
+  const [testReceipt, setTestReceipt] = useState<HttpTelemetryIngestResponse | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const connAbortRef = useRef<AbortController | null>(null);
+  const connActiveDeviceIdRef = useRef<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      loadAbortRef.current?.abort();
+      connAbortRef.current?.abort();
+      connActiveDeviceIdRef.current = null;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const loadAll = useCallback(async (manual = false) => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
+    if (manual) setRefreshing(true);
+    else setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [statusRes, linesRes, devRes] = await Promise.all([
+        apiClient.getIngestStatus({ signal: controller.signal }),
+        apiClient.listLines({ signal: controller.signal }),
+        apiClient.listDevices({ signal: controller.signal }),
+      ]);
+      if (controller.signal.aborted) return;
+      setIngestStatus(statusRes);
+      setLines(linesRes.lines);
+      setDevices(devRes.devices);
+      if (manual) {
+        toast.success(
+          `已同步 ${linesRes.lines.length} 条产线与 ${devRes.devices.length} 台设备`,
+        );
+      }
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
+      const msg =
+        err instanceof ApiClientError
+          ? `[${err.errorCode}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : "加载设备接入数据失败";
+      setErrorMsg(msg);
+      if (manual) toast.error(msg);
+    } finally {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll(false);
+  }, [loadAll]);
+
+  // Silent background polling (3.5s) for live unified ingest telemetry counters
+  useEffect(() => {
+    let disposed = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
+
+    const pollStatus = async () => {
+      if (
+        disposed ||
+        inFlight ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const [statusRes, linesRes, devRes] = await Promise.all([
+          apiClient.getIngestStatus({ signal: controller.signal }),
+          apiClient.listLines({ signal: controller.signal }),
+          apiClient.listDevices({ signal: controller.signal }),
+        ]);
+        if (disposed || controller.signal.aborted) return;
+        setIngestStatus(statusRes);
+        setLines(linesRes.lines);
+        setDevices(devRes.devices);
+      } catch (err) {
+        if (!isAbortError(err)) {
+          // Keep existing snapshot silently
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+          inFlight = false;
+        }
+      }
+    };
+
+    const timerId = window.setInterval(() => {
+      void pollStatus();
+    }, 3500);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        activeController?.abort();
+        activeController = null;
+        inFlight = false;
+      } else if (document.visibilityState === "visible") {
+        void pollStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      activeController?.abort();
+      activeController = null;
+      inFlight = false;
+    };
+  }, []);
+
+  const filteredDevices = useMemo(() => {
+    return devices.filter((dev) => {
+      if (selectedLineFilter !== "all" && dev.line_id !== selectedLineFilter) {
+        return false;
+      }
+      if (protocolFilter !== "all" && dev.protocol !== protocolFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [devices, protocolFilter, selectedLineFilter]);
+
+  const copyText = async (key: string, value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      toast.success(`已复制 ${label}`);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+        copyTimerRef.current = null;
+      }, 1600);
+    } catch {
+      toast.error("复制失败，请手动选中文本复制");
+    }
+  };
+
+  // --- Create Line ---
+  const openCreateLineModal = () => {
+    setNewLineId("");
+    setNewLineName("");
+    setNewLineLocation("");
+    setNewLineDesc("");
+    setCreateLineOpen(true);
+  };
+
+  const handleCreateLine = async () => {
+    if (savingLine) return;
+    const cleanId = newLineId.trim().toLowerCase();
+    const cleanName = newLineName.trim();
+    if (!LINE_ID_RE.test(cleanId)) {
+      toast.warning("产线编号需 2-32 位，仅支持小写字母、数字、连字符或下划线（如 line-c）。");
+      return;
+    }
+    if (!cleanName) {
+      toast.warning("请填写产线名称。");
+      return;
+    }
+
+    setSavingLine(true);
+    try {
+      const created = await apiClient.createLine({
+        line_id: cleanId,
+        name: cleanName,
+        location: newLineLocation.trim(),
+        description: newLineDesc.trim(),
+      });
+      toast.success(`已创建产线 ${created.line_id}`, {
+        description: created.name,
+      });
+      setCreateLineOpen(false);
+      await loadAll(false);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("创建产线失败");
+      }
+    } finally {
+      setSavingLine(false);
+    }
+  };
+
+  const handleDeleteLine = async () => {
+    if (!deleteLineTarget || deletingLine) return;
+    setDeletingLine(true);
+    try {
+      await apiClient.deleteLine(deleteLineTarget.line_id);
+      toast.success(`已删除产线 ${deleteLineTarget.line_id}`);
+      if (selectedLineFilter === deleteLineTarget.line_id) {
+        setSelectedLineFilter("all");
+      }
+      setDeleteLineTarget(null);
+      await loadAll(false);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        toast.warning("无法删除非空产线", {
+          description: err.message,
+        });
+      } else if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("删除产线失败");
+      }
+    } finally {
+      setDeletingLine(false);
+    }
+  };
+
+  // --- Create / Edit Device ---
+  const openCreateDeviceModal = () => {
+    setEditingDevice(null);
+    setDevIdInput("");
+    setDevNameInput("");
+    setDevTypeInput("vibration_sensor");
+    const defaultLine =
+      selectedLineFilter !== "all"
+        ? selectedLineFilter
+        : lines[lines.length - 1]?.line_id ?? lines[0]?.line_id ?? "line-a";
+    setDevLineInput(defaultLine);
+    setDevProtocolInput("http");
+    setDevSimInput(false);
+    setDevAdvancedOpen(false);
+    setDevTopicInput("");
+    setDevTempInput("");
+    setDevVibInput("");
+    setDevCurrInput("");
+    setDevRpmMinInput("");
+    setDevRpmMaxInput("");
+    setDeviceModalMode("create");
+  };
+
+  const openEditDeviceModal = (dev: DeviceItem) => {
+    setEditingDevice(dev);
+    setDevIdInput(dev.device_id);
+    setDevNameInput(dev.name);
+    setDevTypeInput(dev.device_type);
+    setDevLineInput(dev.line_id);
+    setDevProtocolInput(dev.protocol);
+    setDevSimInput(dev.simulator_enabled);
+    setDevAdvancedOpen(false);
+    setDevTopicInput(dev.mqtt_topic ?? "");
+    setDevTempInput(String(dev.temp_threshold));
+    setDevVibInput(String(dev.vibration_threshold));
+    setDevCurrInput(String(dev.current_threshold));
+    setDevRpmMinInput(
+      dev.rpm_min_threshold !== null && dev.rpm_min_threshold !== undefined
+        ? String(dev.rpm_min_threshold)
+        : "",
+    );
+    setDevRpmMaxInput(
+      dev.rpm_max_threshold !== null && dev.rpm_max_threshold !== undefined
+        ? String(dev.rpm_max_threshold)
+        : "",
+    );
+    setDeviceModalMode("edit");
+  };
+
+  const handleSaveDevice = async () => {
+    if (savingDevice || !deviceModalMode) return;
+    const cleanId = devIdInput.trim().toLowerCase();
+    const cleanName = devNameInput.trim();
+    const cleanType = devTypeInput.trim();
+    const cleanLine = devLineInput.trim();
+    const cleanTopic = devTopicInput.trim();
+
+    if (deviceModalMode === "create" && !DEVICE_ID_RE.test(cleanId)) {
+      toast.warning(
+        "设备编号需 2-64 位，仅支持小写字母、数字、连字符或下划线（如 sensor-custom-01）。",
+      );
+      return;
+    }
+    if (!cleanName) {
+      toast.warning("请填写设备名称。");
+      return;
+    }
+    if (!cleanType) {
+      toast.warning("请填写设备类型。");
+      return;
+    }
+    if (!cleanLine) {
+      toast.warning("请选择所属产线。");
+      return;
+    }
+    if (cleanTopic) {
+      if (cleanTopic.includes("+") || cleanTopic.includes("#")) {
+        toast.warning("MQTT Topic 不允许包含通配符 '+' 或 '#'。");
+        return;
+      }
+      if (!MQTT_TOPIC_RE.test(cleanTopic)) {
+        toast.warning("MQTT Topic 格式不合法。");
+        return;
+      }
+    }
+
+    const tempVal = parseOptionalNumber(devTempInput);
+    const vibVal = parseOptionalNumber(devVibInput);
+    const currVal = parseOptionalNumber(devCurrInput);
+    const rpmMinVal = parseOptionalNumber(devRpmMinInput);
+    const rpmMaxVal = parseOptionalNumber(devRpmMaxInput);
+
+    if (
+      [tempVal, vibVal, currVal, rpmMinVal, rpmMaxVal].some(
+        (v) => v !== null && Number.isNaN(v),
+      )
+    ) {
+      toast.warning("高级阈值必须为合法数字。");
+      return;
+    }
+    if (rpmMinVal !== null && rpmMaxVal !== null && rpmMinVal >= rpmMaxVal) {
+      toast.warning("转速下限必须严格小于转速上限。");
+      return;
+    }
+
+    setSavingDevice(true);
+    try {
+      if (deviceModalMode === "create") {
+        const res = await apiClient.createDevice({
+          device_id: cleanId,
+          name: cleanName,
+          device_type: cleanType,
+          line_id: cleanLine,
+          protocol: devProtocolInput,
+          simulator_enabled: devSimInput,
+          mqtt_topic: cleanTopic || null,
+          temp_threshold: tempVal,
+          vibration_threshold: vibVal,
+          current_threshold: currVal,
+          rpm_min_threshold: rpmMinVal,
+          rpm_max_threshold: rpmMaxVal,
+        });
+        setDeviceModalMode(null);
+        setJustCreatedConn({ device: res.device, connection: res.connection });
+        toast.success(`设备 ${res.device.device_id} 已注册接入`, {
+          description: "已自动签发专属 X-Device-Token，可立即打开接入凭证测试发数。",
+        });
+        await loadAll(false);
+      } else if (editingDevice) {
+        const originalTopic = (editingDevice.mqtt_topic ?? "").trim();
+        const topicChanged = cleanTopic !== originalTopic;
+        const updated = await apiClient.updateDevice(editingDevice.device_id, {
+          name: cleanName,
+          device_type: cleanType,
+          line_id: cleanLine,
+          protocol: devProtocolInput,
+          simulator_enabled: devSimInput,
+          ...(topicChanged && cleanTopic ? { mqtt_topic: cleanTopic } : {}),
+          temp_threshold: tempVal ?? undefined,
+          vibration_threshold: vibVal ?? undefined,
+          current_threshold: currVal ?? undefined,
+          rpm_min_threshold: rpmMinVal,
+          rpm_max_threshold: rpmMaxVal,
+        });
+        setDeviceModalMode(null);
+        toast.success(`已更新设备 ${updated.device_id} 配置`);
+        await loadAll(false);
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error(deviceModalMode === "create" ? "添加设备失败" : "更新设备失败");
+      }
+    } finally {
+      setSavingDevice(false);
+    }
+  };
+
+  const handleDeleteDevice = async () => {
+    if (!deleteDeviceTarget || deletingDevice) return;
+    setDeletingDevice(true);
+    try {
+      await apiClient.deleteDevice(deleteDeviceTarget.device_id);
+      toast.success(`已删除设备 ${deleteDeviceTarget.device_id}`);
+      if (justCreatedConn?.device.device_id === deleteDeviceTarget.device_id) {
+        setJustCreatedConn(null);
+      }
+      setDeleteDeviceTarget(null);
+      await loadAll(false);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("删除设备失败");
+      }
+    } finally {
+      setDeletingDevice(false);
+    }
+  };
+
+  // --- Connection Credentials & Live HTTP Test Dialog ---
+  const closeConnectionModal = useCallback(() => {
+    connAbortRef.current?.abort();
+    connAbortRef.current = null;
+    connActiveDeviceIdRef.current = null;
+    setConnModalOpen(false);
+    setShowToken(false);
+    setConnData(null);
+    setConnLoading(false);
+  }, []);
+
+  const openConnectionModal = async (
+    device: DeviceItem,
+    preloaded?: DeviceConnectionResponse,
+  ) => {
+    connAbortRef.current?.abort();
+    connAbortRef.current = null;
+    connActiveDeviceIdRef.current = device.device_id;
+    setConnDeviceName(device.name);
+    setShowToken(false);
+    setTestReceipt(null);
+    setTestError(null);
+    setSnippetTab(device.protocol === "mqtt" ? "mqtt" : "curl");
+    setTestTemp("68.5");
+    setTestVib("3.4");
+    setTestCurr("26.2");
+    setTestRpm("2800");
+    setConnModalOpen(true);
+
+    if (preloaded) {
+      setConnData(preloaded);
+      setConnLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    connAbortRef.current = controller;
+    setConnData(null);
+    setConnLoading(true);
+    try {
+      const res = await apiClient.getDeviceConnection(device.device_id, {
+        signal: controller.signal,
+      });
+      if (
+        !controller.signal.aborted &&
+        connActiveDeviceIdRef.current === device.device_id
+      ) {
+        setConnData(res);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
+      const msg =
+        err instanceof ApiClientError
+          ? `[${err.errorCode}] ${err.message}`
+          : "获取设备接入凭证失败";
+      toast.error(msg);
+      closeConnectionModal();
+    } finally {
+      if (connAbortRef.current === controller) {
+        connAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setConnLoading(false);
+      }
+    }
+  };
+
+  const handleRotateToken = async () => {
+    if (!connData || rotatingToken) return;
+    const targetDeviceId = connData.device_id;
+    connAbortRef.current?.abort();
+    const controller = new AbortController();
+    connAbortRef.current = controller;
+
+    setRotatingToken(true);
+    try {
+      await apiClient.rotateDeviceToken(targetDeviceId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const fresh = await apiClient.getDeviceConnection(targetDeviceId, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      setJustCreatedConn((prev) =>
+        prev && prev.device.device_id === fresh.device_id
+          ? { ...prev, connection: fresh }
+          : prev,
+      );
+
+      if (connActiveDeviceIdRef.current !== targetDeviceId) return;
+      setConnData(fresh);
+      setShowToken(true);
+      toast.success(`已轮换 ${targetDeviceId} 的设备接入 Token`, {
+        description: "旧 Token 已立即失效，代码示例已同步刷新。",
+      });
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("轮换 Token 失败");
+      }
+    } finally {
+      if (connAbortRef.current === controller) {
+        connAbortRef.current = null;
+      }
+      setRotatingToken(false);
+    }
+  };
+
+  const handleSendTestHttpFrame = async () => {
+    if (!connData || sendingTest) return;
+    const temperature = Number(testTemp);
+    const vibration = Number(testVib);
+    const current = Number(testCurr);
+    const rpm = Number(testRpm);
+    if (
+      !Number.isFinite(temperature) ||
+      !Number.isFinite(vibration) ||
+      !Number.isFinite(current) ||
+      !Number.isFinite(rpm)
+    ) {
+      setTestError("请输入有效的温度、振动、电流与转速数值。");
+      return;
+    }
+
+    setSendingTest(true);
+    setTestError(null);
+    try {
+      const receipt = await apiClient.ingestHttpTelemetry(
+        connData.device_id,
+        connData.ingest_token,
+        { temperature, vibration, current, rpm },
+      );
+      setTestReceipt(receipt);
+      toast.success(
+        `HTTP 遥测帧入库成功（#${receipt.telemetry_record_id} · 健康分 ${receipt.health_score.toFixed(1)}）`,
+      );
+      void loadAll(false);
+    } catch (err) {
+      const msg =
+        err instanceof ApiClientError
+          ? `[${err.errorCode}] ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : "HTTP 遥测测试推送失败";
+      setTestError(msg);
+      toast.error(msg);
+    } finally {
+      setSendingTest(false);
+    }
+  };
+
+  const brokerLabel = !ingestStatus
+    ? "正在检测协议接入面…"
+    : ingestStatus.broker_mode === "embedded"
+      ? `内嵌 Broker · ${ingestStatus.mqtt_host}:${ingestStatus.mqtt_port}`
+      : ingestStatus.broker_mode === "external"
+        ? `外部 Broker · ${ingestStatus.mqtt_host}:${ingestStatus.mqtt_port}`
+        : "MQTT Broker 未启用";
+
+  const activeSnippet = connData
+    ? snippetTab === "curl"
+      ? connData.curl_example
+      : snippetTab === "python"
+        ? connData.python_http_example
+        : connData.mqtt_example
+    : "";
+
+  const snippetHasToken = Boolean(
+    connData?.ingest_token && activeSnippet.includes(connData.ingest_token),
+  );
+
+  const displayedSnippet =
+    !showToken && connData?.ingest_token && snippetHasToken
+      ? activeSnippet.split(connData.ingest_token).join("••••••••••••••••")
+      : activeSnippet;
+
+  return (
+    <div data-assets-ingest-view="true" className="mx-auto max-w-5xl space-y-6">
+      {/* Minimal Editorial Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
+            UNIFIED PROTOCOL INGESTION &amp; ASSETS
+          </div>
+          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+            设备接入与产线管理
+          </h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {canWrite && (
+            <>
+              <RippleButton
+                variant="glass"
+                size="sm"
+                data-create-line-btn="true"
+                onClick={openCreateLineModal}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>新建产线</span>
+              </RippleButton>
+              <RippleButton
+                variant="apple"
+                size="sm"
+                data-create-device-btn="true"
+                onClick={openCreateDeviceModal}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加设备</span>
+              </RippleButton>
+            </>
+          )}
+          <button
+            type="button"
+            aria-label="刷新设备接入状态"
+            onClick={() => void loadAll(true)}
+            disabled={refreshing}
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
+          </button>
+        </div>
+      </div>
+
+      {/* Section 1: Unified Protocol Data-Plane Live Status Bar */}
+      <section
+        data-ingest-status-bar="true"
+        className="liquid-glass-elevated rounded-2xl p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="relative flex h-2 w-2">
+              {ingestStatus?.mqtt_connected && (
+                <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+              )}
+              <span
+                className={cn(
+                  "relative inline-flex h-2 w-2 rounded-full",
+                  ingestStatus?.mqtt_connected
+                    ? "bg-emerald-500"
+                    : ingestStatus?.broker_mode === "disabled"
+                      ? "bg-zinc-400"
+                      : "bg-amber-400",
+                )}
+              />
+            </span>
+            <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
+              {brokerLabel}
+            </span>
+            <Badge variant={ingestStatus?.mqtt_subscriber_active ? "ok" : "neutral"}>
+              {ingestStatus?.mqtt_subscriber_active ? "MQTT 订阅就绪" : "MQTT 待命"}
+            </Badge>
+            <Badge variant={ingestStatus?.live_stream_running ? "info" : "neutral"}>
+              {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
+            </Badge>
+          </div>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            内置协议模拟与外部真实硬件共享同一 MQTT / HTTP 入库管道
+          </span>
+        </div>
+
+        {loading && !ingestStatus ? (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {[0, 1, 2, 3].map((i) => (
+              <Skeleton key={i} className="h-16 rounded-xl" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 border-t border-[var(--glass-hairline)] pt-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
+            <div className="pr-3 sm:pr-4">
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Radio className="h-3 w-3 text-sky-500" />
+                <span>MQTT 累计入库帧</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span
+                  data-ingest-mqtt-count="true"
+                  className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]"
+                >
+                  <NumberTicker value={ingestStatus?.mqtt_messages_ingested ?? 0} />
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                  {ingestStatus?.mqtt_devices ?? 0} 台设备
+                </span>
+              </div>
+            </div>
+
+            <div className="pl-3 sm:px-4">
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Wifi className="h-3 w-3 text-violet-500" />
+                <span>HTTP 累计入库帧</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span
+                  data-ingest-http-count="true"
+                  className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]"
+                >
+                  <NumberTicker value={ingestStatus?.http_messages_ingested ?? 0} />
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                  {ingestStatus?.http_devices ?? 0} 台设备
+                </span>
+              </div>
+            </div>
+
+            <div className="pr-3 sm:px-4">
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Cpu className="h-3 w-3 text-emerald-500" />
+                <span>内置协议模拟</span>
+              </div>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+                  <NumberTicker value={ingestStatus?.active_simulated_devices ?? 0} />
+                </span>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  / {devices.length} 台总设备
+                </span>
+              </div>
+            </div>
+
+            <div className="pl-3 sm:pl-4">
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Activity className="h-3 w-3 text-[var(--text-secondary)]" />
+                <span>最近协议入库</span>
+              </div>
+              <div className="mt-1.5 space-y-0.5 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                <div>
+                  MQTT{" "}
+                  {ingestStatus?.last_mqtt_ingest_at
+                    ? formatShortTime(ingestStatus.last_mqtt_ingest_at)
+                    : "—"}
+                </div>
+                <div>
+                  HTTP{" "}
+                  {ingestStatus?.last_http_ingest_at
+                    ? formatShortTime(ingestStatus.last_http_ingest_at)
+                    : "—"}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {errorMsg && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <RippleButton variant="glass" size="xs" onClick={() => void loadAll(true)}>
+            重试
+          </RippleButton>
+        </div>
+      )}
+
+      {justCreatedConn && (
+        <div
+          data-just-created-banner="true"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-4 py-3 text-xs"
+        >
+          <div className="min-w-0">
+            <span className="font-medium text-emerald-800 dark:text-emerald-200">
+              设备 <code className="font-mono">{justCreatedConn.device.device_id}</code>（
+              {justCreatedConn.device.name}）已创建就绪
+            </span>
+            <span className="ml-2 text-emerald-700/85 dark:text-emerald-300/85">
+              可立即查看 X-Device-Token 与推送命令，或发送首帧 HTTP 测试遥测。
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <RippleButton
+              variant="apple"
+              size="xs"
+              data-open-created-conn="true"
+              onClick={() =>
+                void openConnectionModal(
+                  justCreatedConn.device,
+                  justCreatedConn.connection,
+                )
+              }
+            >
+              <KeyRound className="h-3 w-3" />
+              <span>打开接入凭证与测试</span>
+            </RippleButton>
+            <button
+              type="button"
+              onClick={() => setJustCreatedConn(null)}
+              className="px-2 py-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Section 2: Production Lines */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between px-1">
+          <div className="flex items-center gap-2">
+            <Factory className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
+              产线列表
+            </h3>
+            <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+              {lines.length}
+            </span>
+          </div>
+          {selectedLineFilter !== "all" && (
+            <button
+              type="button"
+              onClick={() => setSelectedLineFilter("all")}
+              className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              显示全部产线
+            </button>
+          )}
+        </div>
+
+        {loading && lines.length === 0 ? (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {[0, 1].map((i) => (
+              <Skeleton key={i} className="h-24 rounded-2xl" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {lines.map((line) => {
+              const isSelected = selectedLineFilter === line.line_id;
+              return (
+                <div
+                  key={line.line_id}
+                  data-line-card={line.line_id}
+                  onClick={() =>
+                    setSelectedLineFilter((prev) =>
+                      prev === line.line_id ? "all" : line.line_id,
+                    )
+                  }
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedLineFilter((prev) =>
+                        prev === line.line_id ? "all" : line.line_id,
+                      );
+                    }
+                  }}
+                  className={cn(
+                    "liquid-glass group relative flex flex-col justify-between rounded-2xl p-4 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    isSelected
+                      ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
+                      : "hover:border-[var(--glass-border-strong)]",
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                          {line.line_id}
+                        </span>
+                        {line.location && (
+                          <span className="truncate text-[11px] text-[var(--text-muted)]">
+                            · {line.location}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 truncate text-[13px] font-medium text-[var(--text-primary)]">
+                        {line.name}
+                      </div>
+                    </div>
+
+                    {canDelete && (
+                      <button
+                        type="button"
+                        aria-label={`删除产线 ${line.line_id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteLineTarget(line);
+                        }}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-70 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="mt-3 flex items-center gap-3 border-t border-[var(--glass-hairline)] pt-2.5 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                    <span>设备 {line.device_count}</span>
+                    <span className="text-emerald-600 dark:text-emerald-400">
+                      在线 {line.online_count}
+                    </span>
+                    <span
+                      className={cn(
+                        line.alert_count > 0
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "text-[var(--text-muted)]",
+                      )}
+                    >
+                      告警 {line.alert_count}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Device Ingestion Registry */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+          <div className="flex items-center gap-2">
+            <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
+              设备接入清单
+            </h3>
+            <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
+              {filteredDevices.length}
+            </span>
+            {selectedLineFilter !== "all" && (
+              <Badge variant="mono">{selectedLineFilter}</Badge>
+            )}
+          </div>
+
+          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
+            {(
+              [
+                { id: "all", label: "全部协议" },
+                { id: "mqtt", label: "MQTT" },
+                { id: "http", label: "HTTP" },
+              ] as const
+            ).map((opt) => {
+              const active = protocolFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setProtocolFilter(opt.id)}
+                  className={cn(
+                    "rounded-full px-3 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                    opt.id !== "all" && "font-mono",
+                    active
+                      ? "liquid-pill-active text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="liquid-glass-elevated overflow-hidden rounded-2xl">
+          {loading && devices.length === 0 ? (
+            <div className="space-y-2 p-4">
+              {[0, 1, 2, 3].map((i) => (
+                <Skeleton key={i} className="h-14 rounded-xl" />
+              ))}
+            </div>
+          ) : filteredDevices.length === 0 ? (
+            <div className="py-14 text-center text-xs text-[var(--text-muted)]">
+              当前筛选条件下暂无设备。
+              {canWrite && (
+                <div className="mt-3">
+                  <RippleButton
+                    variant="glass"
+                    size="xs"
+                    onClick={openCreateDeviceModal}
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>立即添加设备</span>
+                  </RippleButton>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--glass-hairline)]">
+              {filteredDevices.map((dev) => {
+                const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
+                const isHttp = dev.protocol === "http";
+                return (
+                  <div
+                    key={dev.device_id}
+                    data-asset-device-row={dev.device_id}
+                    className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+                      <span
+                        title={st.label}
+                        className={cn(
+                          "mt-1.5 sm:mt-0 h-2 w-2 shrink-0 rounded-full",
+                          st.dot,
+                        )}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+                            {dev.name}
+                          </span>
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium uppercase leading-none",
+                              isHttp
+                                ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                            )}
+                          >
+                            {dev.protocol}
+                          </span>
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                              dev.simulator_enabled
+                                ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
+                                : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                            )}
+                          >
+                            {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                          <span>{dev.device_id}</span>
+                          <span>·</span>
+                          <span>{dev.line_id}</span>
+                          <span>·</span>
+                          <span>{dev.device_type}</span>
+                          {dev.mqtt_topic && dev.protocol === "mqtt" && (
+                            <>
+                              <span className="hidden sm:inline">·</span>
+                              <span className="hidden sm:inline truncate max-w-[260px]">
+                                {dev.mqtt_topic}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end">
+                      <div className="text-right font-mono text-xs tabular-nums">
+                        <div className="text-[var(--text-primary)]">
+                          {dev.latest_health_score !== null &&
+                          Number.isFinite(dev.latest_health_score)
+                            ? `${dev.latest_health_score.toFixed(1)} 分`
+                            : "待首帧"}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">
+                          {st.label}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {canWrite && (
+                          <>
+                            <RippleButton
+                              variant="glass"
+                              size="xs"
+                              data-device-conn-btn={dev.device_id}
+                              onClick={() => void openConnectionModal(dev)}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              <span>接入凭证</span>
+                            </RippleButton>
+                            <button
+                              type="button"
+                              aria-label={`编辑设备 ${dev.device_id}`}
+                              onClick={() => openEditDeviceModal(dev)}
+                              className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          </>
+                        )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            aria-label={`删除设备 ${dev.device_id}`}
+                            onClick={() => setDeleteDeviceTarget(dev)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {!canWrite && (
+          <p className="px-1 text-xs text-[var(--text-muted)]">
+            只读巡检视角：当前账号可查看统一协议数据面与设备台账，新建/编辑设备及查看接入凭证需运维员或管理员权限。
+          </p>
+        )}
+      </section>
+
+      {/* Dialog 1: Create Production Line */}
+      <Dialog
+        open={createLineOpen}
+        onOpenChange={(open) => {
+          if (!open && !savingLine) setCreateLineOpen(false);
+        }}
+      >
+        <DialogContent className="max-w-[460px]">
+          <DialogHeader>
+            <DialogTitle>新建产线</DialogTitle>
+            <DialogDescription>
+              创建后立即同步至「设备监控」筛选条与设备接入下拉列表。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="mt-4 space-y-3.5">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                产线编号 (line_id) *
+              </span>
+              <input
+                type="text"
+                maxLength={32}
+                value={newLineId}
+                onChange={(e) => setNewLineId(e.target.value)}
+                placeholder="例如 line-c"
+                data-line-id-input="true"
+                className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+              />
+              <span className="block text-[10.5px] text-[var(--text-muted)]">
+                2-32 位小写字母、数字、连字符或下划线，须以字母或数字开头。
+              </span>
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                产线名称 *
+              </span>
+              <input
+                type="text"
+                maxLength={128}
+                value={newLineName}
+                onChange={(e) => setNewLineName(e.target.value)}
+                placeholder="例如 C 号外部协议接入产线"
+                data-line-name-input="true"
+                className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                物理位置（可选）
+              </span>
+              <input
+                type="text"
+                maxLength={128}
+                value={newLineLocation}
+                onChange={(e) => setNewLineLocation(e.target.value)}
+                placeholder="例如 三号实验车间"
+                data-line-location-input="true"
+                className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                说明描述（可选）
+              </span>
+              <textarea
+                rows={2}
+                maxLength={1000}
+                value={newLineDesc}
+                onChange={(e) => setNewLineDesc(e.target.value)}
+                placeholder="产线工艺或外部硬件接入用途…"
+                className="w-full resize-none rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <DialogFooter>
+            <RippleButton
+              variant="glass"
+              size="sm"
+              disabled={savingLine}
+              onClick={() => setCreateLineOpen(false)}
+            >
+              取消
+            </RippleButton>
+            <RippleButton
+              variant="apple"
+              size="sm"
+              disabled={savingLine}
+              data-line-submit-btn="true"
+              onClick={() => void handleCreateLine()}
+            >
+              {savingLine ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>创建中…</span>
+                </>
+              ) : (
+                <span>确认创建</span>
+              )}
+            </RippleButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog 2: Create / Edit Device */}
+      <Dialog
+        open={deviceModalMode !== null}
+        onOpenChange={(open) => {
+          if (!open && !savingDevice) setDeviceModalMode(null);
+        }}
+      >
+        <DialogContent className="max-h-[88vh] max-w-[540px] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>
+              {deviceModalMode === "create"
+                ? "添加工业设备"
+                : `编辑设备 · ${editingDevice?.device_id ?? ""}`}
+            </DialogTitle>
+            <DialogDescription>
+              支持 MQTT 订阅与 HTTP Push 两种标准接入方式；关闭模拟发数后将等待外部真实硬件推送。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="mt-4 space-y-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  设备编号 (device_id) *
+                </span>
+                <input
+                  type="text"
+                  maxLength={64}
+                  disabled={deviceModalMode === "edit"}
+                  value={devIdInput}
+                  onChange={(e) => setDevIdInput(e.target.value)}
+                  placeholder="例如 sensor-custom-01"
+                  data-dev-id-input="true"
+                  className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none disabled:opacity-60"
+                />
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  设备名称 *
+                </span>
+                <input
+                  type="text"
+                  maxLength={128}
+                  value={devNameInput}
+                  onChange={(e) => setDevNameInput(e.target.value)}
+                  placeholder="例如 自定义 HTTP 振动传感节点 01"
+                  data-dev-name-input="true"
+                  className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  所属产线 *
+                </span>
+                <select
+                  value={devLineInput}
+                  onChange={(e) => setDevLineInput(e.target.value)}
+                  data-dev-line-select="true"
+                  className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--surface-input)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                >
+                  {lines.map((l) => (
+                    <option key={l.line_id} value={l.line_id}>
+                      {l.line_id} · {l.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  设备类型 *
+                </span>
+                <input
+                  type="text"
+                  list="device-type-presets"
+                  maxLength={64}
+                  value={devTypeInput}
+                  onChange={(e) => setDevTypeInput(e.target.value)}
+                  placeholder="如 vibration_sensor"
+                  data-dev-type-input="true"
+                  className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                />
+                <datalist id="device-type-presets">
+                  {DEVICE_TYPE_PRESETS.map((p) => (
+                    <option key={p.value} value={p.value}>
+                      {p.label}
+                    </option>
+                  ))}
+                </datalist>
+              </label>
+            </div>
+
+            {/* Protocol Segmented Switch */}
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                接入协议 *
+              </span>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    {
+                      id: "mqtt",
+                      title: "MQTT",
+                      desc: "发布遥测 JSON 至 Broker Topic",
+                    },
+                    {
+                      id: "http",
+                      title: "HTTP Push",
+                      desc: "携带 X-Device-Token POST 推送",
+                    },
+                  ] as const
+                ).map((p) => {
+                  const active = devProtocolInput === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      data-dev-protocol-opt={p.id}
+                      onClick={() => setDevProtocolInput(p.id)}
+                      className={cn(
+                        "rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer",
+                        active
+                          ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
+                          : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)]",
+                      )}
+                    >
+                      <div className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                        {p.title}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                        {p.desc}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Simulator Toggle */}
+            <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-3">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  内置协议模拟器自动发数
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  对接真实外部传感器或手动 HTTP/MQTT 推送时建议关闭此开关。
+                </div>
+              </div>
+              <Switch
+                checked={devSimInput}
+                onCheckedChange={setDevSimInput}
+                aria-label="是否启用内置协议模拟器自动发数"
+                data-dev-sim-switch="true"
+              />
+            </div>
+
+            {/* Collapsible Advanced Thresholds */}
+            <div className="border-t border-[var(--glass-hairline)] pt-3">
+              <button
+                type="button"
+                onClick={() => setDevAdvancedOpen((v) => !v)}
+                className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <span>高级阈值与 MQTT Topic 配置（可选）</span>
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 transition-transform",
+                    devAdvancedOpen && "rotate-180",
+                  )}
+                />
+              </button>
+
+              <AnimatePresence initial={false}>
+                {devAdvancedOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: "auto" }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.16 }}
+                    className="overflow-hidden"
+                  >
+                    <div className="mt-3 space-y-3">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          自定义 MQTT Topic（留空自动生成）
+                        </span>
+                        <input
+                          type="text"
+                          value={devTopicInput}
+                          onChange={(e) => setDevTopicInput(e.target.value)}
+                          placeholder="factory/line-c/sensor-custom-01/telemetry"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                        />
+                      </label>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            温度上限 (°C)
+                          </span>
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={devTempInput}
+                            onChange={(e) => setDevTempInput(e.target.value)}
+                            placeholder="默认 75"
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            振动上限 (mm/s)
+                          </span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            value={devVibInput}
+                            onChange={(e) => setDevVibInput(e.target.value)}
+                            placeholder="默认 6.0"
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            电流上限 (A)
+                          </span>
+                          <input
+                            type="number"
+                            step="0.5"
+                            value={devCurrInput}
+                            onChange={(e) => setDevCurrInput(e.target.value)}
+                            placeholder="默认 38"
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            转速下限 (RPM，可选)
+                          </span>
+                          <input
+                            type="number"
+                            step="50"
+                            value={devRpmMinInput}
+                            onChange={(e) => setDevRpmMinInput(e.target.value)}
+                            placeholder="留空不限"
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            转速上限 (RPM，可选)
+                          </span>
+                          <input
+                            type="number"
+                            step="50"
+                            value={devRpmMaxInput}
+                            onChange={(e) => setDevRpmMaxInput(e.target.value)}
+                            placeholder="留空不限"
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <RippleButton
+              variant="glass"
+              size="sm"
+              disabled={savingDevice}
+              onClick={() => setDeviceModalMode(null)}
+            >
+              取消
+            </RippleButton>
+            <RippleButton
+              variant="apple"
+              size="sm"
+              disabled={savingDevice}
+              data-dev-submit-btn="true"
+              onClick={() => void handleSaveDevice()}
+            >
+              {savingDevice ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>保存中…</span>
+                </>
+              ) : deviceModalMode === "create" ? (
+                <span>确认添加</span>
+              ) : (
+                <span>保存修改</span>
+              )}
+            </RippleButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog 3: Device Connection Credentials & Real HTTP Live Test */}
+      <Dialog
+        open={connModalOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            closeConnectionModal();
+          }
+        }}
+      >
+        <DialogContent
+          data-connection-modal="true"
+          className="max-h-[90vh] max-w-[660px] overflow-y-auto"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex flex-wrap items-center gap-2">
+              <span>接入凭证与协议实测</span>
+              {connData && (
+                <span className="font-mono text-xs font-normal text-[var(--text-muted)]">
+                  {connData.device_id} · {connData.line_id}
+                </span>
+              )}
+            </DialogTitle>
+            <DialogDescription>
+              {connDeviceName} — 使用以下凭证通过 HTTP Push 或 MQTT 直接向平台推送真实遥测数据。
+            </DialogDescription>
+          </DialogHeader>
+
+          {connLoading || !connData ? (
+            <div className="mt-5 space-y-3">
+              <Skeleton className="h-12 rounded-xl" />
+              <Skeleton className="h-28 rounded-xl" />
+              <Skeleton className="h-32 rounded-xl" />
+            </div>
+          ) : (
+            <div className="mt-4 space-y-5">
+              {/* Credentials Grid */}
+              <div className="space-y-2.5 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    HTTP 推送端点
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText("http-url", connData.http_ingest_url, "HTTP 端点")
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {copiedKey === "http-url" ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>复制</span>
+                  </button>
+                </div>
+                <div className="truncate rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                  POST {connData.http_ingest_url}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    设备专属凭证 (X-Device-Token)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((v) => !v)}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      {showToken ? (
+                        <EyeOff className="h-3 w-3" />
+                      ) : (
+                        <Eye className="h-3 w-3" />
+                      )}
+                      <span>{showToken ? "隐藏" : "显示"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          "device-token",
+                          connData.ingest_token,
+                          "X-Device-Token",
+                        )
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      {copiedKey === "device-token" ? (
+                        <Check className="h-3 w-3 text-emerald-500" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>复制</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={rotatingToken}
+                      onClick={() => void handleRotateToken()}
+                      className="inline-flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 hover:underline cursor-pointer disabled:opacity-45"
+                    >
+                      <RotateCw
+                        className={cn("h-3 w-3", rotatingToken && "animate-spin")}
+                      />
+                      <span>轮换 Token</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="truncate rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                  {showToken
+                    ? connData.ingest_token
+                    : "••••••••••••••••••••••••••••••••"}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      MQTT Broker
+                    </span>
+                    <div className="mt-1 truncate rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {connData.mqtt_host}:{connData.mqtt_port}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-[var(--text-muted)]">
+                      MQTT Topic
+                    </span>
+                    <div className="mt-1 truncate rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {connData.mqtt_topic}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Ready-to-run Examples */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
+                    {(
+                      [
+                        { id: "curl", label: "curl (HTTP)" },
+                        { id: "python", label: "Python (HTTP)" },
+                        { id: "mqtt", label: "mosquitto_pub (MQTT)" },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setSnippetTab(t.id)}
+                        className={cn(
+                          "rounded-full px-2.5 py-1 font-mono text-[11px] transition-colors cursor-pointer",
+                          snippetTab === t.id
+                            ? "liquid-pill-active text-[var(--text-primary)]"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                        )}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        "snippet",
+                        activeSnippet,
+                        snippetHasToken ? "含 Token 示例命令" : "示例命令",
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {copiedKey === "snippet" ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>{snippetHasToken ? "复制含 Token 命令" : "复制命令"}</span>
+                  </button>
+                </div>
+
+                <pre
+                  data-snippet-preview="true"
+                  className="m-0 max-h-36 overflow-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]"
+                >
+                  {displayedSnippet}
+                </pre>
+              </div>
+
+              {/* Interactive Real HTTP Telemetry Test Panel */}
+              <div
+                data-http-live-test-panel="true"
+                className="space-y-3 rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        实时发送一帧真实 HTTP 遥测数据
+                      </span>
+                      <Badge variant={connData.protocol === "http" ? "violet" : "info"}>
+                        {connData.protocol.toUpperCase()}
+                      </Badge>
+                    </div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                      浏览器直接携带 <code className="font-mono">X-Device-Token</code> 调用{" "}
+                      <code className="font-mono">POST /api/ingest/http/{connData.device_id}</code>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">温度 (°C)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={testTemp}
+                      onChange={(e) => setTestTemp(e.target.value)}
+                      data-test-temp-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">振动 (mm/s)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={testVib}
+                      onChange={(e) => setTestVib(e.target.value)}
+                      data-test-vib-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">电流 (A)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={testCurr}
+                      onChange={(e) => setTestCurr(e.target.value)}
+                      data-test-curr-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">转速 (RPM)</span>
+                    <input
+                      type="number"
+                      step="10"
+                      value={testRpm}
+                      onChange={(e) => setTestRpm(e.target.value)}
+                      data-test-rpm-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <RippleButton
+                    variant="apple"
+                    size="sm"
+                    disabled={sendingTest}
+                    data-send-http-test-btn="true"
+                    onClick={() => void handleSendTestHttpFrame()}
+                  >
+                    {sendingTest ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>推送入库中…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-3.5 w-3.5" />
+                        <span>发送真实 HTTP 测试数据</span>
+                      </>
+                    )}
+                  </RippleButton>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTestTemp("88.6");
+                      setTestVib("8.9");
+                      setTestCurr("44.2");
+                      setTestRpm("2650");
+                    }}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    填入超温超振样例
+                  </button>
+                </div>
+
+                {testError && (
+                  <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                    {testError}
+                  </div>
+                )}
+
+                {testReceipt && (
+                  <div
+                    data-http-test-receipt="true"
+                    className="space-y-2.5 rounded-xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-emerald-800 dark:text-emerald-200">
+                        入库成功回执 · Telemetry #{testReceipt.telemetry_record_id}
+                      </span>
+                      <Badge variant={testReceipt.is_anomaly ? "warn" : "ok"}>
+                        {testReceipt.is_anomaly ? "触发异常评估" : "指标正常"}
+                      </Badge>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                      <div>健康分：{testReceipt.health_score.toFixed(1)}</div>
+                      <div>设备状态：{testReceipt.device_status}</div>
+                      <div>
+                        告警变更：+{testReceipt.alerts_created.length} / ~
+                        {testReceipt.alerts_updated.length}
+                      </div>
+                    </div>
+                    <div className="flex justify-end pt-1">
+                      <RippleButton
+                        variant="apple"
+                        size="xs"
+                        data-jump-monitor-after-test="true"
+                        onClick={() => {
+                          const targetLine = connData.line_id;
+                          const targetDev = connData.device_id;
+                          closeConnectionModal();
+                          onJumpToMonitor(targetLine, targetDev);
+                        }}
+                      >
+                        <span>去设备监控看曲线</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </RippleButton>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog 4: Delete Line Confirm */}
+      <Dialog
+        open={deleteLineTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingLine) setDeleteLineTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle>确认删除产线？</DialogTitle>
+            <DialogDescription>
+              即将删除产线{" "}
+              <strong className="font-mono text-[var(--text-primary)]">
+                {deleteLineTarget?.line_id}
+              </strong>
+              （{deleteLineTarget?.name}）。若产线下仍绑定设备，后端将返回 409 拦截。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <RippleButton
+              variant="glass"
+              size="sm"
+              disabled={deletingLine}
+              onClick={() => setDeleteLineTarget(null)}
+            >
+              取消
+            </RippleButton>
+            <RippleButton
+              variant="danger"
+              size="sm"
+              disabled={deletingLine}
+              onClick={() => void handleDeleteLine()}
+            >
+              {deletingLine ? "删除中…" : "确认删除"}
+            </RippleButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog 5: Delete Device Confirm */}
+      <Dialog
+        open={deleteDeviceTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingDevice) setDeleteDeviceTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle>确认删除设备？</DialogTitle>
+            <DialogDescription>
+              即将永久移除设备{" "}
+              <strong className="font-mono text-[var(--text-primary)]">
+                {deleteDeviceTarget?.device_id}
+              </strong>
+              （{deleteDeviceTarget?.name}）及其遥测与凭证记录，此操作不可撤销。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <RippleButton
+              variant="glass"
+              size="sm"
+              disabled={deletingDevice}
+              onClick={() => setDeleteDeviceTarget(null)}
+            >
+              取消
+            </RippleButton>
+            <RippleButton
+              variant="danger"
+              size="sm"
+              disabled={deletingDevice}
+              onClick={() => void handleDeleteDevice()}
+            >
+              {deletingDevice ? "删除中…" : "确认删除"}
+            </RippleButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

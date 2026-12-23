@@ -136,6 +136,7 @@
     -moz-osx-font-smoothing: grayscale;
     background-color: var(--surface-canvas);
     color: var(--text-primary);
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -260,162 +261,50 @@
     );
   }
 
-  /* Soft Prismatic Bottom Glow inspired by Libraries.dev Voice/Agent Composer (00:18-00:20) */
-  .prismatic-composer {
+  /* Pure Restrained Apple / Linear Command Composer (no rainbow/prismatic color glow) */
+  .minimal-composer {
     position: relative;
-    background: var(--surface-card);
-    border: 1px solid var(--glass-border-strong);
-    box-shadow: 0 28px 64px -26px rgba(0, 0, 0, 0.72),
-      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    background: #121215;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 24px 54px -26px rgba(0, 0, 0, 0.78),
+      0 2px 10px -2px rgba(0, 0, 0, 0.35),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    transition: border-color 180ms ease, box-shadow 220ms ease;
   }
 
-  [data-theme="light"] .prismatic-composer {
+  .minimal-composer:focus-within {
+    border-color: rgba(255, 255, 255, 0.22);
+    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.82),
+      0 0 0 3px rgba(255, 255, 255, 0.055),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+
+  .minimal-composer[data-running="true"] {
+    border-color: rgba(255, 255, 255, 0.2);
+    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.82),
+      0 0 0 2px rgba(255, 255, 255, 0.05),
+      inset 0 1px 0 rgba(255, 255, 255, 0.11);
+  }
+
+  [data-theme="light"] .minimal-composer {
     background: #ffffff;
     border: 1px solid rgba(0, 0, 0, 0.09);
-    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.12),
-      0 2px 8px -2px rgba(0, 0, 0, 0.04);
+    box-shadow: 0 20px 48px -24px rgba(0, 0, 0, 0.11),
+      0 2px 8px -2px rgba(0, 0, 0, 0.04),
+      inset 0 1px 0 rgba(255, 255, 255, 0.9);
   }
 
-  .prismatic-bottom-aura {
-    position: absolute;
-    inset: auto -6% -18px -6%;
-    height: 62px;
-    border-radius: 9999px;
-    overflow: hidden;
-    filter: blur(24px) saturate(135%);
-    opacity: 0.86;
-    pointer-events: none;
-    transition: opacity 320ms ease, filter 320ms ease;
-    -webkit-mask-image: radial-gradient(78% 100% at 50% 100%, #000 58%, transparent 100%);
-    mask-image: radial-gradient(78% 100% at 50% 100%, #000 58%, transparent 100%);
+  [data-theme="light"] .minimal-composer:focus-within {
+    border-color: rgba(0, 0, 0, 0.2);
+    box-shadow: 0 22px 52px -24px rgba(0, 0, 0, 0.14),
+      0 0 0 3px rgba(24, 24, 27, 0.045),
+      inset 0 1px 0 rgba(255, 255, 255, 0.95);
   }
 
-  /* Primary seamless GPU-composited flowing chromatic ribbon (200% width, identical 0%/50%/100% stops) */
-  .prismatic-bottom-aura::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    width: 200%;
-    height: 100%;
-    background: linear-gradient(
-      90deg,
-      rgba(244, 114, 182, 0.56) 0%,
-      rgba(56, 189, 248, 0.64) 10%,
-      rgba(52, 211, 153, 0.54) 20%,
-      rgba(167, 139, 250, 0.64) 30%,
-      rgba(251, 191, 36, 0.54) 40%,
-      rgba(244, 114, 182, 0.56) 50%,
-      rgba(56, 189, 248, 0.64) 60%,
-      rgba(52, 211, 153, 0.54) 70%,
-      rgba(167, 139, 250, 0.64) 80%,
-      rgba(251, 191, 36, 0.54) 90%,
-      rgba(244, 114, 182, 0.56) 100%
-    );
-    will-change: transform;
-    animation: prismatic-flow-forward 6s linear infinite;
-  }
-
-  /* Secondary counter-drifting luminous prism wave for organic liquid aurora depth */
-  .prismatic-bottom-aura::after {
-    content: "";
-    position: absolute;
-    inset: 6px 0 0 0;
-    width: 200%;
-    height: 100%;
-    background: linear-gradient(
-      90deg,
-      rgba(125, 211, 252, 0.42) 0%,
-      rgba(192, 132, 252, 0.48) 14%,
-      rgba(244, 114, 182, 0.34) 28%,
-      rgba(45, 212, 191, 0.46) 40%,
-      rgba(125, 211, 252, 0.42) 50%,
-      rgba(192, 132, 252, 0.48) 64%,
-      rgba(244, 114, 182, 0.34) 78%,
-      rgba(45, 212, 191, 0.46) 90%,
-      rgba(125, 211, 252, 0.42) 100%
-    );
-    mix-blend-mode: screen;
-    opacity: 0.72;
-    will-change: transform;
-    animation: prismatic-flow-reverse 9.5s linear infinite;
-  }
-
-  /* Razor-thin bottom edge refraction shimmer so the flow reads crisply at a glance */
-  .prismatic-bottom-rim {
-    position: absolute;
-    inset: auto 0 0 0;
-    height: 1.5px;
-    overflow: hidden;
-    opacity: 0.72;
-    pointer-events: none;
-    transition: opacity 320ms ease;
-    -webkit-mask-image: linear-gradient(90deg, transparent 2%, #000 18%, #000 82%, transparent 98%);
-    mask-image: linear-gradient(90deg, transparent 2%, #000 18%, #000 82%, transparent 98%);
-  }
-
-  .prismatic-bottom-rim::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    width: 200%;
-    height: 100%;
-    background: linear-gradient(
-      90deg,
-      rgba(244, 114, 182, 0.75) 0%,
-      rgba(56, 189, 248, 0.85) 10%,
-      rgba(52, 211, 153, 0.75) 20%,
-      rgba(167, 139, 250, 0.85) 30%,
-      rgba(251, 191, 36, 0.72) 40%,
-      rgba(244, 114, 182, 0.75) 50%,
-      rgba(56, 189, 248, 0.85) 60%,
-      rgba(52, 211, 153, 0.75) 70%,
-      rgba(167, 139, 250, 0.85) 80%,
-      rgba(251, 191, 36, 0.72) 90%,
-      rgba(244, 114, 182, 0.75) 100%
-    );
-    will-change: transform;
-    animation: prismatic-flow-forward 6s linear infinite;
-  }
-
-  .prismatic-composer:focus-within .prismatic-bottom-aura {
-    opacity: 1;
-    filter: blur(22px) saturate(150%);
-  }
-
-  .prismatic-composer:focus-within .prismatic-bottom-rim {
-    opacity: 0.92;
-  }
-
-  .prismatic-composer[data-running="true"] .prismatic-bottom-aura {
-    opacity: 1;
-    filter: blur(22px) saturate(165%);
-  }
-
-  .prismatic-composer[data-running="true"] .prismatic-bottom-aura::before,
-  .prismatic-composer[data-running="true"] .prismatic-bottom-rim::before {
-    animation-duration: 2.6s;
-  }
-
-  .prismatic-composer[data-running="true"] .prismatic-bottom-aura::after {
-    animation-duration: 4.2s;
-  }
-
-  [data-theme="light"] .prismatic-bottom-aura {
-    opacity: 0.46;
-    filter: blur(26px) saturate(140%);
-  }
-
-  [data-theme="light"] .prismatic-bottom-aura::after {
-    mix-blend-mode: normal;
-    opacity: 0.55;
-  }
-
-  [data-theme="light"] .prismatic-bottom-rim {
-    opacity: 0.58;
-  }
-
-  [data-theme="light"] .prismatic-composer:focus-within .prismatic-bottom-aura {
-    opacity: 0.62;
+  [data-theme="light"] .minimal-composer[data-running="true"] {
+    border-color: rgba(0, 0, 0, 0.18);
+    box-shadow: 0 22px 52px -24px rgba(0, 0, 0, 0.14),
+      0 0 0 2px rgba(24, 24, 27, 0.04);
   }
 
   .telemetry-tip-halo {
@@ -443,24 +332,6 @@
   }
   100% {
     background-position: 0% 50%;
-  }
-}
-
-@keyframes prismatic-flow-forward {
-  0% {
-    transform: translate3d(0%, 0, 0);
-  }
-  100% {
-    transform: translate3d(-50%, 0, 0);
-  }
-}
-
-@keyframes prismatic-flow-reverse {
-  0% {
-    transform: translate3d(-50%, 0, 0);
-  }
-  100% {
-    transform: translate3d(0%, 0, 0);
   }
 }
 
@@ -541,10 +412,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .liquid-metal-text,
-  .prismatic-bottom-aura,
-  .prismatic-bottom-aura::before,
-  .prismatic-bottom-aura::after,
-  .prismatic-bottom-rim::before,
   .animate-distortion-wave,
   .animate-pulse-ring,
   .animate-beam-flow,

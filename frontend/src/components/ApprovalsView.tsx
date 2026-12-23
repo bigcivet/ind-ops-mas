@@ -19,6 +19,8 @@ import type {
   ApprovalActionType,
   ApprovalItem,
   ApprovalStatus,
+  UserItem,
+  UserRole,
 } from "../types/api";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
@@ -32,6 +34,8 @@ import {
 import { Skeleton } from "./ui/skeleton";
 
 interface ApprovalsViewProps {
+  currentUser?: UserItem | null;
+  userRole: UserRole;
   onApprovalsChanged: () => void;
 }
 
@@ -322,10 +326,19 @@ interface PendingModalState {
   decision: "approved" | "rejected";
 }
 
-export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
+export function ApprovalsView({
+  currentUser,
+  userRole,
+  onApprovalsChanged,
+}: ApprovalsViewProps) {
+  const canDecide = userRole === "admin" || userRole === "operator";
+  const boundReviewer = currentUser?.username ?? null;
+
   const [allApprovals, setAllApprovals] = useState<ApprovalItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
-  const [defaultReviewer, setDefaultReviewer] = useState<string>("ops-engineer-01");
+  const [defaultReviewer, setDefaultReviewer] = useState<string>(
+    boundReviewer ?? "ops-engineer-01",
+  );
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({});
@@ -409,7 +422,11 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
     item: ApprovalItem,
     decision: "approved" | "rejected",
   ) => {
-    setModalReviewer(defaultReviewer);
+    if (!canDecide) {
+      toast.warning("只读巡检视角无写操作审批权限。");
+      return;
+    }
+    setModalReviewer(boundReviewer ?? defaultReviewer);
     setModalComment("");
     setModalState({ item, decision });
   };
@@ -600,6 +617,15 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
           </div>
         </div>
       </div>
+
+      {!canDecide && (
+        <div
+          data-approvals-readonly-notice="true"
+          className="flex items-center gap-2 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2.5 text-xs text-[var(--text-secondary)]"
+        >
+          <span>只读巡检视角：无写操作审批权限，仅可查阅审批记录与载荷详情。</span>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
@@ -918,6 +944,9 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                         <RippleButton
                           variant="reject"
                           size="md"
+                          disabled={!canDecide}
+                          title={!canDecide ? "只读巡检视角无审批权限" : undefined}
+                          data-approval-reject-btn={item.approval_id}
                           className="flex-1 sm:flex-initial px-4 h-9"
                           onClick={() => openDecisionDialog(item, "rejected")}
                         >
@@ -926,6 +955,9 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                         <RippleButton
                           variant="apple"
                           size="md"
+                          disabled={!canDecide}
+                          title={!canDecide ? "只读巡检视角无审批权限" : undefined}
+                          data-approval-approve-btn={item.approval_id}
                           className="flex-1 sm:flex-initial px-5 h-9 font-medium"
                           onClick={() => openDecisionDialog(item, "approved")}
                         >
@@ -1004,18 +1036,28 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
               <div className="space-y-3">
                 <label className="block space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="text-[var(--text-secondary)]">审批人 *</span>
+                    <span className="text-[var(--text-secondary)]">
+                      {boundReviewer ? "当前审批人（已由登录态绑定）" : "审批人 *"}
+                    </span>
                     <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                      {modalReviewer.length}/64
+                      {boundReviewer
+                        ? currentUser?.display_name ?? boundReviewer
+                        : `${modalReviewer.length}/64`}
                     </span>
                   </div>
                   <input
                     type="text"
                     maxLength={64}
-                    value={modalReviewer}
-                    onChange={(e) => setModalReviewer(e.target.value)}
+                    readOnly={Boolean(boundReviewer)}
+                    value={boundReviewer ?? modalReviewer}
+                    onChange={(e) => {
+                      if (!boundReviewer) setModalReviewer(e.target.value);
+                    }}
                     placeholder="ops-engineer-01"
-                    className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    className={cn(
+                      "h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                      boundReviewer && "cursor-default opacity-75",
+                    )}
                   />
                 </label>
 

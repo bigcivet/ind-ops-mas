@@ -1,43 +1,122 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   Blocks,
+  ChevronDown,
+  Cpu,
+  LogOut,
   Moon,
   ShieldCheck,
   Sparkles,
   Sun,
+  Users,
 } from "lucide-react";
-import { Toaster } from "sonner";
-import { apiClient, isAbortError } from "./api/client";
+import { Toaster, toast } from "sonner";
+import {
+  ApiClientError,
+  apiClient,
+  clearAuthToken,
+  getAuthToken,
+  isAbortError,
+  setUnauthorizedHandler,
+} from "./api/client";
 import { ApprovalsView } from "./components/ApprovalsView";
+import { AssetIngestView } from "./components/AssetIngestView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
+import { LoginView } from "./components/LoginView";
 import { McpServersView } from "./components/McpServersView";
+import { UsersView } from "./components/UsersView";
 import { AmbientMeshBackground } from "./components/fx/AmbientMeshBackground";
+import { DotMatrixThinkingOrb } from "./components/fx/DotMatrixThinkingOrb";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
 import { useTheme } from "./context/ThemeContext";
+import {
+  computeFloatingCoords,
+  isTriggerOutsideViewport,
+  type FloatingCoords,
+} from "./lib/floating";
 import { cn } from "./lib/utils";
-import type { HealthResponse } from "./types/api";
+import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
-type TabId = "home" | "monitor" | "approvals" | "mcp";
+type TabId = "home" | "monitor" | "approvals" | "assets" | "mcp" | "users";
 
-const NAV_ITEMS: Array<{
+interface NavItemSpec {
   id: TabId;
   label: string;
   mobileLabel: string;
   icon: typeof Sparkles;
-}> = [
+  adminOnly?: boolean;
+}
+
+const ALL_NAV_ITEMS: NavItemSpec[] = [
   { id: "home", label: "工作台", mobileLabel: "工作台", icon: Sparkles },
   { id: "monitor", label: "设备监控", mobileLabel: "监控", icon: Activity },
   { id: "approvals", label: "人工审批", mobileLabel: "审批", icon: ShieldCheck },
+  { id: "assets", label: "设备接入", mobileLabel: "接入", icon: Cpu },
   { id: "mcp", label: "MCP", mobileLabel: "MCP", icon: Blocks },
+  { id: "users", label: "用户管理", mobileLabel: "用户", icon: Users, adminOnly: true },
 ];
+
+const ROLE_DISPLAY: Record<
+  UserRole,
+  { badge: string; badgeClass: string; desc: string }
+> = {
+  admin: {
+    badge: "管理员",
+    badgeClass:
+      "border-violet-500/25 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+    desc: "全量系统控制 · MCP 热插拔 · 资产删除 · 用户权限管理",
+  },
+  operator: {
+    badge: "运维员",
+    badgeClass: "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+    desc: "多智能体协同诊断 · 人工审批 · 新建/编辑产线与设备",
+  },
+  viewer: {
+    badge: "只读",
+    badgeClass:
+      "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]",
+    desc: "实时监控 · 告警与审批队列只读巡检（无写操作权限）",
+  },
+};
+
+function getRoleDisplay(role: UserRole) {
+  return Object.prototype.hasOwnProperty.call(ROLE_DISPLAY, role)
+    ? ROLE_DISPLAY[role]
+    : ROLE_DISPLAY.viewer;
+}
 
 const VIEW_EASE = [0.22, 1, 0.36, 1] as const;
 
+interface AuthState {
+  checking: boolean;
+  authRequired: boolean;
+  authenticated: boolean;
+  user: UserItem | null;
+  permissions: string[];
+}
+
 export function App() {
   const { theme, toggleTheme } = useTheme();
+  const [auth, setAuth] = useState<AuthState>({
+    checking: true,
+    authRequired: false,
+    authenticated: false,
+    user: null,
+    permissions: [],
+  });
+
   const [activeTab, setActiveTab] = useState<TabId>("home");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
@@ -47,9 +126,38 @@ export function App() {
     deviceId: string | null;
     query: string;
   }>({ deviceId: "cnc-01", query: "" });
+  const [monitorTarget, setMonitorTarget] = useState<{
+    lineId: string | null;
+    deviceId: string | null;
+    seq: number;
+  }>({ lineId: null, deviceId: null, seq: 0 });
 
+  // User Portal Menu state (0px layout shift)
+  const [userMenuOpen, setUserMenuOpen] = useState<boolean>(false);
+  const [userMenuCoords, setUserMenuCoords] = useState<FloatingCoords | null>(null);
+  const [loggingOut, setLoggingOut] = useState<boolean>(false);
+  const userTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
+  const userMenuFocusRafRef = useRef<number | null>(null);
+  const userMenuId = useId();
+
+  const authRef = useRef<AuthState>(auth);
   const globalSyncInFlightRef = useRef<boolean>(false);
   const globalAbortRef = useRef<AbortController | null>(null);
+  const unauthorizedNotifiedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    authRef.current = auth;
+  }, [auth]);
+
+  useEffect(() => {
+    return () => {
+      if (userMenuFocusRafRef.current !== null) {
+        cancelAnimationFrame(userMenuFocusRafRef.current);
+        userMenuFocusRafRef.current = null;
+      }
+    };
+  }, []);
 
   const abortGlobalSync = useCallback((targetController?: AbortController | null) => {
     const current = globalAbortRef.current;
@@ -60,8 +168,123 @@ export function App() {
     current.abort();
   }, []);
 
+  // Bootstrap authentication state via GET /api/auth/me
+  useEffect(() => {
+    const controller = new AbortController();
+
+    const bootstrapAuth = async () => {
+      const hadToken = Boolean(getAuthToken());
+      try {
+        const me = await apiClient.getAuthMe({ signal: controller.signal });
+        if (controller.signal.aborted) return;
+        unauthorizedNotifiedRef.current = false;
+        setAuth({
+          checking: false,
+          authRequired: me.auth_required,
+          authenticated: me.authenticated,
+          user: me.user,
+          permissions: me.permissions,
+        });
+      } catch (err) {
+        if (controller.signal.aborted || isAbortError(err)) return;
+        if (err instanceof ApiClientError && err.status === 401) {
+          clearAuthToken();
+          if (hadToken) {
+            // Re-probe without stale token to distinguish auth_required=false vs true
+            try {
+              const retryMe = await apiClient.getAuthMe({ signal: controller.signal });
+              if (controller.signal.aborted) return;
+              unauthorizedNotifiedRef.current = false;
+              setAuth({
+                checking: false,
+                authRequired: retryMe.auth_required,
+                authenticated: retryMe.authenticated,
+                user: retryMe.user,
+                permissions: retryMe.permissions,
+              });
+              return;
+            } catch (retryErr) {
+              if (controller.signal.aborted || isAbortError(retryErr)) return;
+            }
+          }
+          setAuth({
+            checking: false,
+            authRequired: true,
+            authenticated: false,
+            user: null,
+            permissions: [],
+          });
+          return;
+        }
+        // Network/unreachable fallback
+        setAuth({
+          checking: false,
+          authRequired: false,
+          authenticated: false,
+          user: null,
+          permissions: [],
+        });
+      }
+    };
+
+    void bootstrapAuth();
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  // Register global 401 handler (deduplicated toast outside state updater + clear stale capsule)
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      const currentAuth = authRef.current;
+      abortGlobalSync();
+      setUserMenuOpen(false);
+
+      if (!currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
+        return;
+      }
+
+      if (!unauthorizedNotifiedRef.current) {
+        unauthorizedNotifiedRef.current = true;
+        toast.warning(
+          currentAuth.authRequired
+            ? "登录会话已过期或失效，请重新登录。"
+            : "当前登录会话已失效，已切换回本地模式。",
+        );
+      }
+
+      setAuth((prev) => ({
+        ...prev,
+        checking: false,
+        authenticated: false,
+        user: null,
+        permissions: [],
+      }));
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, [abortGlobalSync]);
+
+  const canEnterWorkspace = !auth.checking && (!auth.authRequired || auth.authenticated);
+  const effectiveRole: UserRole = auth.user?.role ?? "admin";
+
+  const visibleNavItems = useMemo(
+    () =>
+      ALL_NAV_ITEMS.filter((item) => !item.adminOnly || effectiveRole === "admin"),
+    [effectiveRole],
+  );
+
+  // Guard against lingering on admin-only tab after switching accounts
+  useEffect(() => {
+    if (activeTab === "users" && effectiveRole !== "admin") {
+      setActiveTab("home");
+    }
+  }, [activeTab, effectiveRole]);
+
   const refreshGlobalStatus = useCallback(
     async (options?: { force?: boolean }) => {
+      if (!canEnterWorkspace) return;
       const force = Boolean(options?.force);
       if (force) {
         abortGlobalSync();
@@ -97,10 +320,15 @@ export function App() {
         }
       }
     },
-    [abortGlobalSync],
+    [abortGlobalSync, canEnterWorkspace],
   );
 
   useEffect(() => {
+    if (!canEnterWorkspace) {
+      abortGlobalSync();
+      return;
+    }
+
     let disposed = false;
 
     const triggerSync = () => {
@@ -114,7 +342,6 @@ export function App() {
       void refreshGlobalStatus({ force: false });
     };
 
-    // Initial mount fetch (force=true prevents StrictMode double-mount drops)
     void refreshGlobalStatus({ force: true });
 
     const timerId = window.setInterval(triggerSync, 4500);
@@ -133,12 +360,182 @@ export function App() {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       abortGlobalSync();
     };
-  }, [abortGlobalSync, refreshGlobalStatus]);
+  }, [abortGlobalSync, canEnterWorkspace, refreshGlobalStatus]);
+
+  // --- Portal User Menu positioning & keyboard/outside-click handling ---
+  const updateUserMenuPos = useCallback(() => {
+    const triggerEl = userTriggerRef.current;
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    if (isTriggerOutsideViewport(rect)) {
+      setUserMenuOpen(false);
+      return;
+    }
+    const width = userMenuRef.current?.offsetWidth || 264;
+    const height = userMenuRef.current?.offsetHeight || 196;
+    setUserMenuCoords(
+      computeFloatingCoords({
+        triggerRect: rect,
+        menuWidth: width,
+        menuHeight: height,
+        align: "right",
+        gap: 8,
+        viewportPadding: 12,
+        maxMenuHeight: 320,
+        minMenuWidth: 256,
+      }),
+    );
+  }, []);
+
+  const closeUserMenu = useCallback((restoreFocus = false) => {
+    setUserMenuOpen(false);
+    if (userMenuFocusRafRef.current !== null) {
+      cancelAnimationFrame(userMenuFocusRafRef.current);
+      userMenuFocusRafRef.current = null;
+    }
+    if (restoreFocus) {
+      userMenuFocusRafRef.current = requestAnimationFrame(() => {
+        userMenuFocusRafRef.current = null;
+        userTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!userMenuOpen) return;
+    updateUserMenuPos();
+    const rafId = requestAnimationFrame(updateUserMenuPos);
+    window.addEventListener("resize", updateUserMenuPos);
+    window.addEventListener("scroll", updateUserMenuPos, true);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", updateUserMenuPos);
+      window.removeEventListener("scroll", updateUserMenuPos, true);
+    };
+  }, [userMenuOpen, updateUserMenuPos]);
+
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        userTriggerRef.current?.contains(target) ||
+        userMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeUserMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeUserMenu(true);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [closeUserMenu, userMenuOpen]);
+
+  const handleLoginSuccess = (res: LoginResponse) => {
+    unauthorizedNotifiedRef.current = false;
+    setAuth((prev) => ({
+      checking: false,
+      authRequired: prev.authRequired,
+      authenticated: true,
+      user: res.user,
+      permissions: res.permissions,
+    }));
+    setActiveTab("home");
+  };
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await apiClient.logout();
+    } catch {
+      // Clear local session regardless of network hiccup
+    } finally {
+      clearAuthToken();
+      abortGlobalSync();
+      setUserMenuOpen(false);
+      setLoggingOut(false);
+      setPendingApprovals(0);
+      setCollabDraft({ deviceId: "cnc-01", query: "" });
+      setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
+      setActiveTab("home");
+      setAuth((prev) => ({
+        ...prev,
+        authenticated: false,
+        user: null,
+        permissions: [],
+      }));
+      toast.success("已安全退出登录");
+    }
+  };
 
   const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {
     setCollabDraft({ deviceId, query: presetQuery });
     setActiveTab("home");
   };
+
+  const handleJumpToMonitor = (lineId?: string, deviceId?: string) => {
+    if (lineId || deviceId) {
+      setMonitorTarget((prev) => ({
+        lineId: lineId ?? null,
+        deviceId: deviceId ?? null,
+        seq: prev.seq + 1,
+      }));
+    }
+    setActiveTab("monitor");
+  };
+
+  const toasterNode = (
+    <Toaster
+      theme={theme}
+      richColors
+      position="bottom-right"
+      offset={{ bottom: 20, right: 20 }}
+      mobileOffset={{ bottom: 84, right: 12 }}
+      closeButton
+      toastOptions={{
+        classNames: {
+          toast:
+            "rounded-2xl font-sans text-xs backdrop-blur-xl border border-[var(--glass-border)] shadow-xl",
+        },
+      }}
+    />
+  );
+
+  // Bootstrapping auth state
+  if (auth.checking) {
+    return (
+      <div className="relative flex min-h-screen flex-col items-center justify-center">
+        <AmbientMeshBackground />
+        {toasterNode}
+        <DotMatrixThinkingOrb active size={64} />
+        <span className="mt-4 font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--text-muted)]">
+          VERIFYING SESSION…
+        </span>
+      </div>
+    );
+  }
+
+  // Require login when backend auth_required is active and user is unauthenticated
+  if (auth.authRequired && !auth.authenticated) {
+    return (
+      <>
+        {toasterNode}
+        <LoginView onLoginSuccess={handleLoginSuccess} />
+      </>
+    );
+  }
 
   const enabledMcpCount = health
     ? Object.values(health.mcp_servers_enabled).filter(Boolean).length
@@ -182,50 +579,40 @@ export function App() {
               ? `MCP ${enabledMcpCount}/${totalMcpCount}`
               : "在线";
 
+  const roleUi = getRoleDisplay(effectiveRole);
+
   return (
     <div className="relative flex min-h-screen flex-col">
       <AmbientMeshBackground />
+      {toasterNode}
 
-      <Toaster
-        theme={theme}
-        richColors
-        position="top-right"
-        offset={{ top: 68, right: 20 }}
-        closeButton
-        toastOptions={{
-          classNames: {
-            toast:
-              "rounded-2xl font-sans text-xs backdrop-blur-xl border border-[var(--glass-border)] shadow-xl",
-          },
-        }}
-      />
-
-      {/* Frameless Editorial Single-Line Top Bar (spaceedu / Apple Minimalism) */}
+      {/* Frameless Editorial Single-Line Top Bar — Strict 3-Column Grid (0.00px Shift Across Tabs) */}
       <header className="sticky top-0 z-40 w-full bg-[var(--surface-canvas)]/75 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-4 px-4 sm:px-6">
-          {/* Left: Clean Editorial Brand */}
+        <div className="mx-auto grid h-14 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
+          {/* Left Column: Brand pinned to exact start */}
           <button
             type="button"
+            data-header-brand="true"
             onClick={() => setActiveTab("home")}
             aria-label="返回工业运维协同工作台首页"
-            className="flex min-w-0 items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md"
+            className="justify-self-start shrink-0 flex items-center gap-2 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md"
           >
             <span className="liquid-metal-text font-mono text-sm font-bold tracking-wider">
               MAS
             </span>
             <span className="h-3 w-[1px] bg-[var(--glass-border-strong)]" />
-            <span className="truncate text-[13px] font-medium tracking-tight text-[var(--text-primary)]">
+            <span className="text-[13px] font-medium tracking-tight text-[var(--text-primary)]">
               工业运维协同
             </span>
           </button>
 
-          {/* Center: Frameless Pure Text Navigation Links (Desktop & Tablet) */}
+          {/* Center Column: Pure Text Navigation Links (Constant font-medium, Zero Width Jitter) */}
           <nav
             aria-label="主导航"
             role="tablist"
-            className="hidden md:flex items-center gap-7"
+            className="hidden md:flex justify-self-center items-center gap-5 lg:gap-6"
           >
-            {NAV_ITEMS.map((item) => {
+            {visibleNavItems.map((item) => {
               const isActive = activeTab === item.id;
               return (
                 <button
@@ -236,7 +623,7 @@ export function App() {
                   data-tab-id={item.id}
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    "relative py-1 text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded",
+                    "relative py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded",
                     isActive
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -262,15 +649,18 @@ export function App() {
             })}
           </nav>
 
-          {/* Right: 1 Quiet Status Trigger + Theme Icon + High-Contrast Quick Action Pill */}
-          <div className="flex shrink-0 items-center gap-2">
+          {/* Right Column: Quiet Status + Theme Toggle + User Identity Capsule pinned to exact end */}
+          <div
+            data-header-right="true"
+            className="justify-self-end shrink-0 flex items-center gap-1.5 sm:gap-2"
+          >
             <Tooltip open={statusOpen} onOpenChange={setStatusOpen}>
               <TooltipTrigger asChild>
                 <button
                   type="button"
                   aria-label="查看系统与 MCP 实时运行状态"
                   onClick={() => setStatusOpen((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
                   <span className="relative flex h-1.5 w-1.5">
                     {overallHealthy && (
@@ -339,7 +729,7 @@ export function App() {
               aria-label={
                 theme === "dark" ? "切换至浅色珍珠白模式" : "切换至深色纯黑模式"
               }
-              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
             >
               {theme === "dark" ? (
                 <Sun className="h-3.5 w-3.5" />
@@ -348,23 +738,144 @@ export function App() {
               )}
             </motion.button>
 
-            {/* High-Contrast Editorial Action Pill (spaceedu signature right CTA) */}
-            <button
-              type="button"
-              onClick={() =>
-                setActiveTab(pendingApprovals > 0 ? "approvals" : "monitor")
-              }
-              className="hidden sm:inline-flex h-7 items-center gap-1.5 rounded-full bg-[#1d1d1f] px-3 text-[11px] font-medium text-white transition-colors hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-            >
-              {pendingApprovals > 0 ? (
-                <span className="tabular-nums">待审批 · {pendingApprovals}</span>
-              ) : (
-                <span>实时监控</span>
-              )}
-            </button>
+            {/* User Identity Capsule + Portal Menu */}
+            {auth.user ? (
+              <button
+                ref={userTriggerRef}
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={userMenuOpen}
+                aria-controls={userMenuOpen ? userMenuId : undefined}
+                data-user-menu-trigger="true"
+                onClick={() => {
+                  if (userMenuOpen) {
+                    closeUserMenu(false);
+                  } else {
+                    const rect = userTriggerRef.current?.getBoundingClientRect();
+                    if (rect && !isTriggerOutsideViewport(rect)) {
+                      setUserMenuCoords(
+                        computeFloatingCoords({
+                          triggerRect: rect,
+                          menuWidth: 264,
+                          menuHeight: 196,
+                          align: "right",
+                          gap: 8,
+                          viewportPadding: 12,
+                          maxMenuHeight: 320,
+                          minMenuWidth: 256,
+                        }),
+                      );
+                    }
+                    setUserMenuOpen(true);
+                  }
+                }}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] pl-2.5 pr-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  userMenuOpen && "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+                )}
+              >
+                <span className="max-w-[78px] truncate">{auth.user.display_name}</span>
+                <span
+                  className={cn(
+                    "hidden sm:inline-flex items-center rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium leading-none",
+                    roleUi.badgeClass,
+                  )}
+                >
+                  {roleUi.badge}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    "h-3 w-3 text-[var(--text-muted)] transition-transform duration-150",
+                    userMenuOpen && "rotate-180",
+                  )}
+                />
+              </button>
+            ) : (
+              <span
+                title="后端当前未开启强制鉴权（IND_OPS_AUTH_REQUIRED=false）"
+                className="hidden sm:inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)]"
+              >
+                <span>本地模式</span>
+                <span
+                  className={cn(
+                    "inline-flex items-center rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium leading-none",
+                    roleUi.badgeClass,
+                  )}
+                >
+                  {roleUi.badge}
+                </span>
+              </span>
+            )}
           </div>
         </div>
       </header>
+
+      {/* Portal User Account Dropdown Menu (Zero Top Bar Layout Shift) */}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {userMenuOpen && auth.user && userMenuCoords && (
+              <motion.div
+                ref={userMenuRef}
+                id={userMenuId}
+                role="menu"
+                aria-label="当前账户菜单"
+                data-user-menu-portal="true"
+                initial={{ opacity: 0, y: -4, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                transition={{ duration: 0.14, ease: VIEW_EASE }}
+                style={{
+                  position: "fixed",
+                  left: userMenuCoords.left,
+                  top: userMenuCoords.top,
+                  bottom: userMenuCoords.bottom,
+                  width: 264,
+                  maxHeight: userMenuCoords.maxHeight,
+                  transformOrigin: "top right",
+                }}
+                className="liquid-popover fixed z-50 rounded-2xl p-3.5"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                      {auth.user.display_name}
+                    </span>
+                    <span
+                      className={cn(
+                        "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                        roleUi.badgeClass,
+                      )}
+                    >
+                      {roleUi.badge}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                    @{auth.user.username}
+                  </div>
+                  <p className="m-0 pt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                    {roleUi.desc}
+                  </p>
+                </div>
+
+                <div className="mt-3 border-t border-[var(--glass-hairline)] pt-2.5">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={loggingOut}
+                    data-logout-btn="true"
+                    onClick={() => void handleLogout()}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
+                  </button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
 
       {/* Main Content Stage */}
       <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 pt-4 pb-24 sm:px-6 sm:pt-6 md:pb-12">
@@ -378,39 +889,75 @@ export function App() {
           >
             {activeTab === "home" && (
               <CollaborationView
+                userRole={effectiveRole}
                 initialDeviceId={collabDraft.deviceId}
                 initialQuery={collabDraft.query}
                 pendingApprovalCount={pendingApprovals}
                 onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
                 onJumpToApprovals={() => setActiveTab("approvals")}
-                onJumpToMonitor={() => setActiveTab("monitor")}
+                onJumpToMonitor={() => handleJumpToMonitor()}
                 onJumpToMcp={() => setActiveTab("mcp")}
               />
             )}
             {activeTab === "monitor" && (
               <DashboardView
+                userRole={effectiveRole}
+                initialLineFilter={monitorTarget.lineId}
+                initialDeviceId={monitorTarget.deviceId}
+                initialSelectSeq={monitorTarget.seq}
                 onJumpToCollaborate={handleJumpToDiagnose}
                 onJumpToMcp={() => setActiveTab("mcp")}
+                onJumpToAssets={() => setActiveTab("assets")}
               />
             )}
             {activeTab === "approvals" && (
-              <ApprovalsView onApprovalsChanged={() => void refreshGlobalStatus({ force: true })} />
+              <ApprovalsView
+                currentUser={auth.user}
+                userRole={effectiveRole}
+                onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
+              />
+            )}
+            {activeTab === "assets" && (
+              <AssetIngestView
+                userRole={effectiveRole}
+                onJumpToMonitor={handleJumpToMonitor}
+              />
             )}
             {activeTab === "mcp" && (
-              <McpServersView onStatusChanged={() => void refreshGlobalStatus({ force: true })} />
+              <McpServersView
+                userRole={effectiveRole}
+                onStatusChanged={() => void refreshGlobalStatus({ force: true })}
+              />
+            )}
+            {activeTab === "users" && effectiveRole === "admin" && (
+              <UsersView
+                currentUser={auth.user}
+                onCurrentUserUpdated={(updated) =>
+                  setAuth((prev) =>
+                    prev.user && prev.user.user_id === updated.user_id
+                      ? { ...prev, user: updated }
+                      : prev,
+                  )
+                }
+              />
             )}
           </motion.div>
         </AnimatePresence>
       </main>
 
-      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px) */}
+      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Responsive 5/6 Cols, Zero Overflow) */}
       <nav
         aria-label="移动端底部导航"
         role="tablist"
-        className="md:hidden fixed bottom-3 inset-x-3 z-40"
+        className="md:hidden fixed bottom-3 inset-x-2.5 z-40"
       >
-        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1.5 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl">
-          {NAV_ITEMS.map((item) => {
+        <div
+          className={cn(
+            "grid gap-0.5 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl",
+            visibleNavItems.length >= 6 ? "grid-cols-6" : "grid-cols-5",
+          )}
+        >
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
             return (
@@ -422,7 +969,7 @@ export function App() {
                 data-mobile-tab-id={item.id}
                 onClick={() => setActiveTab(item.id)}
                 className={cn(
-                  "relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   isActive
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)]",
@@ -443,7 +990,7 @@ export function App() {
                     </span>
                   )}
                 </span>
-                <span className="relative z-10">{item.mobileLabel}</span>
+                <span className="relative z-10 truncate">{item.mobileLabel}</span>
               </button>
             );
           })}

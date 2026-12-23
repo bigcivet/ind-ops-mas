@@ -27,12 +27,13 @@ import {
   type FloatingCoords,
 } from "../lib/floating";
 import { cn } from "../lib/utils";
-import type { McpServerName, McpServerStatusItem } from "../types/api";
+import type { McpServerName, McpServerStatusItem, UserRole } from "../types/api";
 import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 import { Switch } from "./ui/switch";
 
 interface McpServersViewProps {
+  userRole: UserRole;
   onStatusChanged: () => void;
 }
 
@@ -231,7 +232,8 @@ function formatStatSummary(stat?: InvocationStats): string {
   return `${stat.calls} 次调用 · 均值 ${avg.toFixed(1)} ms`;
 }
 
-export function McpServersView({ onStatusChanged }: McpServersViewProps) {
+export function McpServersView({ userRole, onStatusChanged }: McpServersViewProps) {
+  const canToggle = userRole === "admin";
   const [servers, setServers] = useState<McpServerStatusItem[]>([]);
   const [serverStats, setServerStats] = useState<Record<string, InvocationStats>>({});
   const [toolStats, setToolStats] = useState<Record<string, InvocationStats>>({});
@@ -479,6 +481,10 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
   };
 
   const handleToggle = async (server: McpServerStatusItem, nextEnabled: boolean) => {
+    if (!canToggle) {
+      toast.warning("需管理员权限操作 MCP 热插拔。");
+      return;
+    }
     const name = server.server_name;
     if (togglingServers[name]) return;
 
@@ -683,6 +689,16 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
         </div>
       </div>
 
+      {!canToggle && (
+        <div
+          data-mcp-readonly-notice="true"
+          className="flex items-center gap-2 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2.5 text-xs text-[var(--text-secondary)]"
+        >
+          <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span>需管理员权限操作 MCP 热插拔；当前角色可查阅全部 MCP 工具契约与真实调用统计。</span>
+        </div>
+      )}
+
       {errorMsg && (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
           <span>{errorMsg}</span>
@@ -770,7 +786,8 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
 
                   <Switch
                     checked={srv.enabled}
-                    disabled={isBusy}
+                    disabled={isBusy || !canToggle}
+                    data-mcp-switch={srv.server_name}
                     aria-label={`切换 ${srv.server_name} 热插拔状态`}
                     onCheckedChange={(checked) => void handleToggle(srv, checked)}
                   />

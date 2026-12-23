@@ -11,6 +11,9 @@ export type DeviceStatus =
   | "maintenance"
   | "offline";
 
+export type DeviceProtocol = "mqtt" | "http";
+export type UserRole = "admin" | "operator" | "viewer";
+
 export type AlertSeverity = "info" | "warning" | "critical";
 export type AlertStatus = "open" | "acknowledged" | "resolved";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -47,9 +50,14 @@ export interface DeviceItem {
   line_id: string;
   device_type: string;
   status: DeviceStatus;
+  protocol: DeviceProtocol;
+  mqtt_topic?: string | null;
+  simulator_enabled: boolean;
   temp_threshold: number;
   vibration_threshold: number;
   current_threshold: number;
+  rpm_min_threshold?: number | null;
+  rpm_max_threshold?: number | null;
   latest_health_score: number | null;
   updated_at: string;
 }
@@ -231,4 +239,196 @@ export interface McpServerToggleResponse {
   enabled: boolean;
   tools: string[];
   updated_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Extended Contracts: Auth/RBAC, Users, Production Lines, Devices & Ingest
+// ---------------------------------------------------------------------------
+
+export interface UserItem {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface LoginResponse {
+  token: string;
+  expires_at: string;
+  user: UserItem;
+  permissions: string[];
+}
+
+export interface LogoutResponse {
+  ok: true;
+  message: string;
+}
+
+export interface AuthMeResponse {
+  auth_required: boolean;
+  authenticated: boolean;
+  user: UserItem | null;
+  permissions: string[];
+}
+
+export interface UserListResponse {
+  users: UserItem[];
+  total: number;
+}
+
+export interface UserCreateRequest {
+  username: string;
+  display_name: string;
+  password: string;
+  role: UserRole;
+  is_active?: boolean;
+}
+
+export interface UserUpdateRequest {
+  display_name?: string | null;
+  role?: UserRole | null;
+  is_active?: boolean | null;
+  password?: string | null;
+}
+
+export interface UserDeleteResponse {
+  ok: true;
+  deleted_user_id: string;
+}
+
+export interface ProductionLineItem {
+  line_id: string;
+  name: string;
+  description: string;
+  location: string;
+  created_at: string;
+  device_count: number;
+  online_count: number;
+  alert_count: number;
+  fault_count: number;
+}
+
+export interface ProductionLineListResponse {
+  lines: ProductionLineItem[];
+  total: number;
+}
+
+export interface ProductionLineCreateRequest {
+  line_id: string;
+  name: string;
+  description?: string;
+  location?: string;
+}
+
+export interface ProductionLineDeleteResponse {
+  ok: true;
+  deleted_line_id: string;
+}
+
+export interface DeviceCreateRequest {
+  device_id: string;
+  name: string;
+  line_id: string;
+  device_type: string;
+  status?: DeviceStatus;
+  protocol: DeviceProtocol;
+  simulator_enabled: boolean;
+  mqtt_topic?: string | null;
+  temp_threshold?: number | null;
+  vibration_threshold?: number | null;
+  current_threshold?: number | null;
+  rpm_min_threshold?: number | null;
+  rpm_max_threshold?: number | null;
+}
+
+export interface DeviceUpdateRequest {
+  name?: string | null;
+  line_id?: string | null;
+  device_type?: string | null;
+  status?: DeviceStatus | null;
+  protocol?: DeviceProtocol | null;
+  simulator_enabled?: boolean | null;
+  mqtt_topic?: string | null;
+  temp_threshold?: number | null;
+  vibration_threshold?: number | null;
+  current_threshold?: number | null;
+  rpm_min_threshold?: number | null;
+  rpm_max_threshold?: number | null;
+}
+
+export interface DeviceConnectionResponse {
+  device_id: string;
+  line_id: string;
+  protocol: DeviceProtocol;
+  http_ingest_url: string;
+  ingest_token: string;
+  mqtt_host: string;
+  mqtt_port: number;
+  mqtt_topic: string;
+  curl_example: string;
+  python_http_example: string;
+  mqtt_example: string;
+}
+
+export interface DeviceCreatedResponse {
+  device: DeviceItem;
+  ingest_token: string;
+  connection: DeviceConnectionResponse;
+}
+
+export interface DeviceDeleteResponse {
+  ok: true;
+  deleted_device_id: string;
+}
+
+export interface DeviceTokenRotateResponse {
+  device_id: string;
+  ingest_token: string;
+  rotated_at: string;
+}
+
+export interface HttpTelemetryIngestRequest {
+  temperature: number;
+  vibration: number;
+  current: number;
+  rpm: number;
+  timestamp?: string | null;
+  status_hint?: DeviceStatus | null;
+  extra?: Record<string, unknown> | null;
+}
+
+export interface HttpTelemetryIngestResponse {
+  ok: true;
+  device_id: string;
+  line_id: string;
+  telemetry_record_id: number;
+  health_score: number;
+  is_anomaly: boolean;
+  alerts_created: string[];
+  alerts_updated: string[];
+  device_status: DeviceStatus;
+  ts: string;
+}
+
+export interface IngestStatusResponse {
+  broker_mode: "embedded" | "external" | "disabled";
+  mqtt_host: string;
+  mqtt_port: number;
+  mqtt_connected: boolean;
+  mqtt_subscriber_active: boolean;
+  live_stream_running: boolean;
+  mqtt_messages_ingested: number;
+  http_messages_ingested: number;
+  active_simulated_devices: number;
+  mqtt_devices: number;
+  http_devices: number;
+  last_mqtt_ingest_at?: string | null;
+  last_http_ingest_at?: string | null;
 }

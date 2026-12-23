@@ -9,16 +9,73 @@ import type {
   ApprovalDecisionResponse,
   ApprovalListResponse,
   ApprovalStatus,
+  AuthMeResponse,
   CollaborationRequest,
   CollaborationResponse,
+  DeviceConnectionResponse,
+  DeviceCreatedResponse,
+  DeviceCreateRequest,
+  DeviceDeleteResponse,
+  DeviceItem,
   DeviceListResponse,
   DeviceStatus,
   DeviceTelemetryResponse,
+  DeviceTokenRotateResponse,
+  DeviceUpdateRequest,
   HealthResponse,
+  HttpTelemetryIngestRequest,
+  HttpTelemetryIngestResponse,
+  IngestStatusResponse,
+  LoginRequest,
+  LoginResponse,
+  LogoutResponse,
   McpServerListResponse,
   McpServerName,
   McpServerToggleResponse,
+  ProductionLineCreateRequest,
+  ProductionLineDeleteResponse,
+  ProductionLineItem,
+  ProductionLineListResponse,
+  UserCreateRequest,
+  UserDeleteResponse,
+  UserItem,
+  UserListResponse,
+  UserUpdateRequest,
 } from "../types/api";
+
+export const AUTH_TOKEN_STORAGE_KEY = "ind_ops_auth_token";
+
+export function getAuthToken(): string | null {
+  try {
+    const raw = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string): void {
+  try {
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage quota/privacy mode failures cleanly
+  }
+}
+
+export function clearAuthToken(): void {
+  try {
+    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage access failures cleanly
+  }
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -43,13 +100,36 @@ export function isAbortError(err: unknown): boolean {
   );
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+interface RequestOptions extends RequestInit {
+  skipAuth?: boolean;
+  suppressUnauthorizedEvent?: boolean;
+}
+
+async function requestJson<T>(url: string, options?: RequestOptions): Promise<T> {
+  const { skipAuth = false, suppressUnauthorizedEvent = false, headers: customHeaders, ...init } =
+    options ?? {};
+
+  const mergedHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  if (!skipAuth) {
+    const token = getAuthToken();
+    if (token) {
+      mergedHeaders.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  if (customHeaders) {
+    const resolved = new Headers(customHeaders);
+    resolved.forEach((value, key) => {
+      mergedHeaders[key] = value;
+    });
+  }
+
   const response = await fetch(url, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    headers: mergedHeaders,
   });
 
   const text = await response.text();
@@ -63,6 +143,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !skipAuth && !suppressUnauthorizedEvent) {
+      clearAuthToken();
+      unauthorizedHandler?.();
+    }
+
     if (
       parsed &&
       typeof parsed === "object" &&
@@ -82,8 +167,92 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const apiClient = {
+  // -------------------------------------------------------------------------
+  // Auth & Session
+  // -------------------------------------------------------------------------
+  getAuthMe(options?: { signal?: AbortSignal }): Promise<AuthMeResponse> {
+    return requestJson<AuthMeResponse>("/api/auth/me", {
+      signal: options?.signal,
+      suppressUnauthorizedEvent: true,
+    });
+  },
+
+  login(payload: LoginRequest): Promise<LoginResponse> {
+    return requestJson<LoginResponse>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      skipAuth: true,
+      suppressUnauthorizedEvent: true,
+    });
+  },
+
+  logout(): Promise<LogoutResponse> {
+    return requestJson<LogoutResponse>("/api/auth/logout", {
+      method: "POST",
+      suppressUnauthorizedEvent: true,
+    });
+  },
+
+  // -------------------------------------------------------------------------
+  // User Management (Admin)
+  // -------------------------------------------------------------------------
+  listUsers(options?: { signal?: AbortSignal }): Promise<UserListResponse> {
+    return requestJson<UserListResponse>("/api/users", {
+      signal: options?.signal,
+    });
+  },
+
+  createUser(payload: UserCreateRequest): Promise<UserItem> {
+    return requestJson<UserItem>("/api/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateUser(userId: string, payload: UserUpdateRequest): Promise<UserItem> {
+    return requestJson<UserItem>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteUser(userId: string): Promise<UserDeleteResponse> {
+    return requestJson<UserDeleteResponse>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  // -------------------------------------------------------------------------
+  // Production Lines
+  // -------------------------------------------------------------------------
+  listLines(options?: { signal?: AbortSignal }): Promise<ProductionLineListResponse> {
+    return requestJson<ProductionLineListResponse>("/api/lines", {
+      signal: options?.signal,
+    });
+  },
+
+  createLine(payload: ProductionLineCreateRequest): Promise<ProductionLineItem> {
+    return requestJson<ProductionLineItem>("/api/lines", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteLine(lineId: string): Promise<ProductionLineDeleteResponse> {
+    return requestJson<ProductionLineDeleteResponse>(
+      `/api/lines/${encodeURIComponent(lineId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  // -------------------------------------------------------------------------
+  // Monitoring, Devices & Unified Protocol Ingestion
+  // -------------------------------------------------------------------------
   getHealth(options?: { signal?: AbortSignal }): Promise<HealthResponse> {
-    return requestJson<HealthResponse>("/api/health", { signal: options?.signal });
+    return requestJson<HealthResponse>("/api/health", {
+      signal: options?.signal,
+      suppressUnauthorizedEvent: true,
+    });
   },
 
   listDevices(params?: {
@@ -97,6 +266,72 @@ export const apiClient = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return requestJson<DeviceListResponse>(`/api/devices${suffix}`, {
       signal: params?.signal,
+    });
+  },
+
+  createDevice(payload: DeviceCreateRequest): Promise<DeviceCreatedResponse> {
+    return requestJson<DeviceCreatedResponse>("/api/devices", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateDevice(deviceId: string, payload: DeviceUpdateRequest): Promise<DeviceItem> {
+    return requestJson<DeviceItem>(`/api/devices/${encodeURIComponent(deviceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteDevice(deviceId: string): Promise<DeviceDeleteResponse> {
+    return requestJson<DeviceDeleteResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  rotateDeviceToken(
+    deviceId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceTokenRotateResponse> {
+    return requestJson<DeviceTokenRotateResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/rotate-token`,
+      { method: "POST", signal: options?.signal },
+    );
+  },
+
+  getDeviceConnection(
+    deviceId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceConnectionResponse> {
+    return requestJson<DeviceConnectionResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/connection`,
+      { signal: options?.signal },
+    );
+  },
+
+  ingestHttpTelemetry(
+    deviceId: string,
+    deviceToken: string,
+    payload: HttpTelemetryIngestRequest,
+  ): Promise<HttpTelemetryIngestResponse> {
+    return requestJson<HttpTelemetryIngestResponse>(
+      `/api/ingest/http/${encodeURIComponent(deviceId)}`,
+      {
+        method: "POST",
+        skipAuth: true,
+        suppressUnauthorizedEvent: true,
+        headers: {
+          "X-Device-Token": deviceToken,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  getIngestStatus(options?: { signal?: AbortSignal }): Promise<IngestStatusResponse> {
+    return requestJson<IngestStatusResponse>("/api/ingest/status", {
+      signal: options?.signal,
     });
   },
 
@@ -132,6 +367,9 @@ export const apiClient = {
     });
   },
 
+  // -------------------------------------------------------------------------
+  // Multi-Agent Collaboration
+  // -------------------------------------------------------------------------
   collaborate(payload: CollaborationRequest): Promise<CollaborationResponse> {
     return requestJson<CollaborationResponse>("/api/agents/collaborate", {
       method: "POST",
@@ -158,6 +396,9 @@ export const apiClient = {
     );
   },
 
+  // -------------------------------------------------------------------------
+  // Human-in-the-Loop Approvals
+  // -------------------------------------------------------------------------
   listApprovals(
     status?: ApprovalStatus,
     options?: { signal?: AbortSignal },
@@ -181,6 +422,9 @@ export const apiClient = {
     );
   },
 
+  // -------------------------------------------------------------------------
+  // MCP Control Plane
+  // -------------------------------------------------------------------------
   listMcpServers(options?: {
     signal?: AbortSignal;
   }): Promise<McpServerListResponse> {
