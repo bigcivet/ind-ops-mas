@@ -148,9 +148,13 @@ export const apiClient = {
     });
   },
 
-  getAgentRun(runId: string): Promise<AgentRunDetailResponse> {
+  getAgentRun(
+    runId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<AgentRunDetailResponse> {
     return requestJson<AgentRunDetailResponse>(
       `/api/agents/runs/${encodeURIComponent(runId)}`,
+      { signal: options?.signal },
     );
   },
 
@@ -177,8 +181,12 @@ export const apiClient = {
     );
   },
 
-  listMcpServers(): Promise<McpServerListResponse> {
-    return requestJson<McpServerListResponse>("/api/mcp/servers");
+  listMcpServers(options?: {
+    signal?: AbortSignal;
+  }): Promise<McpServerListResponse> {
+    return requestJson<McpServerListResponse>("/api/mcp/servers", {
+      signal: options?.signal,
+    });
   },
 
   toggleMcpServer(

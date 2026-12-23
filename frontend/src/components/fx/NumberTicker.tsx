@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useReducedMotion, useSpring } from "motion/react";
 import { cn } from "../../lib/utils";
 
@@ -7,6 +7,8 @@ interface NumberTickerProps {
   decimals?: number;
   prefix?: string;
   suffix?: string;
+  /** When this key changes (e.g., switching device or metric tab), jump immediately without sliding across unrelated units. */
+  resetKey?: string | number;
   className?: string;
 }
 
@@ -15,20 +17,32 @@ export function NumberTicker({
   decimals = 0,
   prefix = "",
   suffix = "",
+  resetKey,
   className,
 }: NumberTickerProps) {
   const safeValue = Number.isFinite(value) ? value : 0;
   const prefersReduced = useReducedMotion();
-  const spring = useSpring(safeValue, { stiffness: 150, damping: 24, mass: 0.6 });
+  // ~300ms gentle damped spring for live telemetry values without overshoot jitter
+  const spring = useSpring(safeValue, { stiffness: 260, damping: 28, mass: 0.55 });
   const [display, setDisplay] = useState<string>(() => safeValue.toFixed(decimals));
+  const lastResetKeyRef = useRef<string | number | undefined>(resetKey);
 
   useEffect(() => {
-    if (prefersReduced) {
+    const keyChanged = lastResetKeyRef.current !== resetKey;
+    lastResetKeyRef.current = resetKey;
+
+    if (prefersReduced || keyChanged) {
+      spring.jump(safeValue);
       setDisplay(safeValue.toFixed(decimals));
       return;
     }
+
+    const current = spring.get();
+    if (Math.abs(current - safeValue) < Math.pow(10, -(decimals + 2))) {
+      setDisplay(safeValue.toFixed(decimals));
+    }
     spring.set(safeValue);
-  }, [decimals, prefersReduced, safeValue, spring]);
+  }, [decimals, prefersReduced, resetKey, safeValue, spring]);
 
   useEffect(() => {
     if (prefersReduced) return;

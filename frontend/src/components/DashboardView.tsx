@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { useTheme } from "../context/ThemeContext";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AlertItem,
@@ -16,6 +17,7 @@ import type {
   TelemetryPoint,
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
+import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 
@@ -26,6 +28,7 @@ interface DashboardViewProps {
 
 const LIVE_POLL_INTERVAL_MS = 2500;
 const TELEMETRY_WINDOW_LIMIT = 30;
+const SPARKLINE_LIMIT = 16;
 
 const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
   running: { label: "运行中", dot: "bg-emerald-500/90" },
@@ -42,15 +45,170 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
   info: 2,
 };
 
+function sortTelemetryAsc(records: TelemetryPoint[]): TelemetryPoint[] {
+  return [...records].sort((a, b) => {
+    const diff = new Date(a.ts).getTime() - new Date(b.ts).getTime();
+    if (diff !== 0) return diff;
+    return (a.id ?? 0) - (b.id ?? 0);
+  });
+}
+
+function getHeaderAmbientGlow(status: DeviceStatus, theme: "dark" | "light"): string {
+  if (status === "fault") {
+    return theme === "dark"
+      ? "radial-gradient(64% 110% at 18% 0%, rgba(244,63,94,0.14) 0%, rgba(244,63,94,0.03) 52%, transparent 100%)"
+      : "radial-gradient(64% 110% at 18% 0%, rgba(225,29,72,0.065) 0%, rgba(225,29,72,0.015) 52%, transparent 100%)";
+  }
+  if (status === "warning") {
+    return theme === "dark"
+      ? "radial-gradient(64% 110% at 18% 0%, rgba(245,158,11,0.125) 0%, rgba(245,158,11,0.025) 52%, transparent 100%)"
+      : "radial-gradient(64% 110% at 18% 0%, rgba(217,119,6,0.06) 0%, rgba(217,119,6,0.014) 52%, transparent 100%)";
+  }
+  if (status === "idle" || status === "offline") {
+    return theme === "dark"
+      ? "radial-gradient(64% 110% at 18% 0%, rgba(161,161,170,0.08) 0%, rgba(161,161,170,0.015) 52%, transparent 100%)"
+      : "radial-gradient(64% 110% at 18% 0%, rgba(113,113,122,0.045) 0%, rgba(113,113,122,0.01) 52%, transparent 100%)";
+  }
+  return theme === "dark"
+    ? "radial-gradient(64% 110% at 18% 0%, rgba(56,189,248,0.115) 0%, rgba(56,189,248,0.025) 52%, transparent 100%)"
+    : "radial-gradient(64% 110% at 18% 0%, rgba(2,132,199,0.055) 0%, rgba(2,132,199,0.012) 52%, transparent 100%)";
+}
+
+function getHeaderRimHighlight(status: DeviceStatus, theme: "dark" | "light"): string {
+  if (status === "fault") {
+    return theme === "dark"
+      ? "linear-gradient(90deg, transparent 0%, rgba(248,113,113,0.42) 28%, rgba(248,113,113,0.08) 72%, transparent 100%)"
+      : "linear-gradient(90deg, transparent 0%, rgba(225,29,72,0.24) 28%, rgba(225,29,72,0.04) 72%, transparent 100%)";
+  }
+  if (status === "warning") {
+    return theme === "dark"
+      ? "linear-gradient(90deg, transparent 0%, rgba(251,191,36,0.38) 28%, rgba(251,191,36,0.07) 72%, transparent 100%)"
+      : "linear-gradient(90deg, transparent 0%, rgba(217,119,6,0.22) 28%, rgba(217,119,6,0.04) 72%, transparent 100%)";
+  }
+  if (status === "idle" || status === "offline") {
+    return theme === "dark"
+      ? "linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.16) 28%, rgba(255,255,255,0.04) 72%, transparent 100%)"
+      : "linear-gradient(90deg, transparent 0%, rgba(0,0,0,0.08) 28%, rgba(0,0,0,0.02) 72%, transparent 100%)";
+  }
+  return theme === "dark"
+    ? "linear-gradient(90deg, transparent 0%, rgba(56,189,248,0.36) 28%, rgba(56,189,248,0.06) 72%, transparent 100%)"
+    : "linear-gradient(90deg, transparent 0%, rgba(2,132,199,0.2) 28%, rgba(2,132,199,0.03) 72%, transparent 100%)";
+}
+
+interface MiniSparklineProps {
+  points: TelemetryPoint[];
+  threshold: number;
+  status: DeviceStatus;
+  theme: "dark" | "light";
+}
+
+function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps) {
+  const width = 48;
+  const height = 18;
+  const padX = 2;
+  const padY = 3;
+
+  const vals = points
+    .map((p) => p.temperature)
+    .filter((v) => Number.isFinite(v));
+
+  if (vals.length < 2) {
+    return (
+      <svg
+        width={width}
+        height={height}
+        viewBox={`0 0 ${width} ${height}`}
+        aria-hidden="true"
+        className="shrink-0 opacity-35"
+      >
+        <line
+          x1={padX}
+          y1={height / 2}
+          x2={width - padX}
+          y2={height / 2}
+          stroke="currentColor"
+          strokeWidth={1.1}
+          strokeDasharray="2 2"
+        />
+      </svg>
+    );
+  }
+
+  const latest = vals[vals.length - 1];
+  const minVal = Math.min(...vals);
+  const maxVal = Math.max(...vals);
+  const span = maxVal - minVal;
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+
+  const coords = vals.map((v, i) => {
+    const x = padX + (i / (vals.length - 1)) * innerW;
+    const norm = span < 0.05 ? 0.5 : (v - minVal) / span;
+    const y = padY + (1 - norm) * innerH;
+    return { x, y };
+  });
+
+  const polylinePoints = coords
+    .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+    .join(" ");
+  const lastCoord = coords[coords.length - 1];
+
+  const isOver = latest > threshold || status === "fault";
+  const isWarn = !isOver && status === "warning";
+  const isIdle = !isOver && !isWarn && (status === "idle" || status === "offline");
+
+  const stroke = isOver
+    ? theme === "dark"
+      ? "#f87171"
+      : "#e11d48"
+    : isWarn
+      ? theme === "dark"
+        ? "#fbbf24"
+        : "#d97706"
+      : isIdle
+        ? theme === "dark"
+          ? "#71717a"
+          : "#a1a1aa"
+        : theme === "dark"
+          ? "#38bdf8"
+          : "#0284c7";
+
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      aria-hidden="true"
+      data-device-sparkline="true"
+      className="shrink-0 overflow-visible"
+    >
+      <polyline
+        fill="none"
+        stroke={stroke}
+        strokeWidth={1.35}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeOpacity={0.85}
+        points={polylinePoints}
+      />
+      <circle cx={lastCoord.x} cy={lastCoord.y} r={1.65} fill={stroke} />
+    </svg>
+  );
+}
+
 export function DashboardView({
   onJumpToCollaborate,
   onJumpToMcp,
 }: DashboardViewProps) {
+  const { theme } = useTheme();
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [lineFilter, setLineFilter] = useState<string>("all");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
+  const [sparklinesByDevice, setSparklinesByDevice] = useState<
+    Record<string, TelemetryPoint[]>
+  >({});
   const [otherAlertsOpen, setOtherAlertsOpen] = useState<boolean>(false);
   const [loadingDevices, setLoadingDevices] = useState<boolean>(true);
   const [loadingTelemetry, setLoadingTelemetry] = useState<boolean>(false);
@@ -63,63 +221,115 @@ export function DashboardView({
   const selectedDeviceIdRef = useRef<string | null>(null);
   const silentInFlightRef = useRef<boolean>(false);
   const silentAbortRef = useRef<AbortController | null>(null);
+  const silentTickRef = useRef<number>(0);
 
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId;
   }, [selectedDeviceId]);
 
-  const fetchOverview = useCallback(async (manual = false, signal?: AbortSignal) => {
-    if (manual) {
-      setManualRefreshing(true);
-    } else {
-      setLoadingDevices(true);
-    }
-    setErrorBanner(null);
-    try {
-      const targetDeviceId = selectedDeviceIdRef.current;
-      const [devRes, alertRes, telRes] = await Promise.all([
-        apiClient.listDevices({ signal }),
-        apiClient.listAlerts({ signal }),
-        manual && targetDeviceId
-          ? apiClient.getDeviceTelemetry(targetDeviceId, {
-              limit: TELEMETRY_WINDOW_LIMIT,
-              signal,
-            })
-          : Promise.resolve(null),
-      ]);
+  const fetchSparklinesForDevices = useCallback(
+    async (
+      deviceList: DeviceItem[],
+      signal?: AbortSignal,
+      skipDeviceId?: string | null,
+    ) => {
+      const targets = deviceList.filter((d) => d.device_id !== skipDeviceId);
+      if (targets.length === 0) return;
+
+      const settled = await Promise.allSettled(
+        targets.map((dev) =>
+          apiClient.getDeviceTelemetry(dev.device_id, {
+            limit: SPARKLINE_LIMIT,
+            signal,
+          }),
+        ),
+      );
       if (signal?.aborted) return;
 
-      setDevices(devRes.devices);
-      setAlerts(alertRes.alerts);
-      if (telRes && targetDeviceId === selectedDeviceIdRef.current) {
-        setTelemetry(telRes.records);
-      }
-      setSelectedDeviceId((prev) => {
-        if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
-        const prioritized =
-          devRes.devices.find((d) => d.status === "fault" || d.status === "warning") ??
-          devRes.devices[0];
-        return prioritized ? prioritized.device_id : null;
-      });
-      if (manual) {
-        toast.success(`已同步 ${devRes.devices.length} 台设备台账与实时遥测`);
-      }
-    } catch (err) {
-      if (isAbortError(err)) return;
-      const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
-      const message = err instanceof Error ? err.message : "加载监控数据失败";
-      setErrorBanner({ code, message });
-      if (manual) toast.error(`[${code}] ${message}`);
-    } finally {
-      if (!signal?.aborted) {
-        if (manual) {
-          setManualRefreshing(false);
-        } else {
-          setLoadingDevices(false);
+      const patch: Record<string, TelemetryPoint[]> = {};
+      let updated = false;
+      for (const res of settled) {
+        if (res.status === "fulfilled") {
+          patch[res.value.device_id] = sortTelemetryAsc(res.value.records).slice(
+            -SPARKLINE_LIMIT,
+          );
+          updated = true;
         }
       }
-    }
-  }, []);
+      if (updated) {
+        setSparklinesByDevice((prev) => ({ ...prev, ...patch }));
+      }
+    },
+    [],
+  );
+
+  const fetchOverview = useCallback(
+    async (manual = false, signal?: AbortSignal) => {
+      if (manual) {
+        setManualRefreshing(true);
+      } else {
+        setLoadingDevices(true);
+      }
+      setErrorBanner(null);
+      try {
+        const targetDeviceId = selectedDeviceIdRef.current;
+        const [devRes, alertRes, telRes] = await Promise.all([
+          apiClient.listDevices({ signal }),
+          apiClient.listAlerts({ signal }),
+          manual && targetDeviceId
+            ? apiClient.getDeviceTelemetry(targetDeviceId, {
+                limit: TELEMETRY_WINDOW_LIMIT,
+                signal,
+              })
+            : Promise.resolve(null),
+        ]);
+        if (signal?.aborted) return;
+
+        setDevices(devRes.devices);
+        setAlerts(alertRes.alerts);
+        if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
+          setTelemetry(telRes.records);
+          setSparklinesByDevice((prev) => ({
+            ...prev,
+            [targetDeviceId]: sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT),
+          }));
+        }
+        setSelectedDeviceId((prev) => {
+          if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
+          const prioritized =
+            devRes.devices.find((d) => d.status === "fault" || d.status === "warning") ??
+            devRes.devices[0];
+          return prioritized ? prioritized.device_id : null;
+        });
+
+        // Populate sparklines for all devices without blocking the primary stage render
+        void fetchSparklinesForDevices(
+          devRes.devices,
+          signal,
+          telRes ? targetDeviceId : null,
+        );
+
+        if (manual) {
+          toast.success(`已同步 ${devRes.devices.length} 台设备台账与实时遥测`);
+        }
+      } catch (err) {
+        if (isAbortError(err)) return;
+        const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
+        const message = err instanceof Error ? err.message : "加载监控数据失败";
+        setErrorBanner({ code, message });
+        if (manual) toast.error(`[${code}] ${message}`);
+      } finally {
+        if (!signal?.aborted) {
+          if (manual) {
+            setManualRefreshing(false);
+          } else {
+            setLoadingDevices(false);
+          }
+        }
+      }
+    },
+    [fetchSparklinesForDevices],
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -144,6 +354,10 @@ export function DashboardView({
       .then((res) => {
         if (!controller.signal.aborted) {
           setTelemetry(res.records);
+          setSparklinesByDevice((prev) => ({
+            ...prev,
+            [selectedDeviceId]: sortTelemetryAsc(res.records).slice(-SPARKLINE_LIMIT),
+          }));
         }
       })
       .catch((err) => {
@@ -161,7 +375,7 @@ export function DashboardView({
     };
   }, [selectedDeviceId]);
 
-  // Silent background polling (2.5s cadence, concurrency-guarded, pauses when tab hidden)
+  // Silent background polling (2.5s cadence for primary stage + throttled 5s sparklines, pauses when hidden)
   useEffect(() => {
     if (!liveEnabled) {
       silentAbortRef.current?.abort();
@@ -182,6 +396,8 @@ export function DashboardView({
       }
 
       silentInFlightRef.current = true;
+      silentTickRef.current += 1;
+      const shouldSyncAllSparklines = silentTickRef.current % 2 === 0;
       const controller = new AbortController();
       silentAbortRef.current = controller;
       const targetDeviceId = selectedDeviceIdRef.current;
@@ -202,8 +418,12 @@ export function DashboardView({
 
         setDevices(devRes.devices);
         setAlerts(alertRes.alerts);
-        if (telRes && targetDeviceId === selectedDeviceIdRef.current) {
+        if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
           setTelemetry(telRes.records);
+          setSparklinesByDevice((prev) => ({
+            ...prev,
+            [targetDeviceId]: sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT),
+          }));
         }
         setSelectedDeviceId((prev) => {
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
@@ -212,7 +432,18 @@ export function DashboardView({
             devRes.devices[0];
           return prioritized ? prioritized.device_id : null;
         });
-        setErrorBanner(null);
+
+        if (shouldSyncAllSparklines) {
+          await fetchSparklinesForDevices(
+            devRes.devices,
+            controller.signal,
+            targetDeviceId,
+          );
+        }
+
+        if (!disposed && !controller.signal.aborted) {
+          setErrorBanner(null);
+        }
       } catch (err) {
         if (disposed || controller.signal.aborted || isAbortError(err)) return;
         const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
@@ -253,7 +484,7 @@ export function DashboardView({
       silentInFlightRef.current = false;
       current?.abort();
     };
-  }, [liveEnabled]);
+  }, [fetchSparklinesForDevices, liveEnabled]);
 
   const lines = useMemo(
     () => Array.from(new Set(devices.map((d) => d.line_id))).sort(),
@@ -316,7 +547,7 @@ export function DashboardView({
 
       {/* Linear / Apple Settings Master-Detail Layout */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        {/* LEFT MASTER SIDEBAR (4 Cols): Soft Surface, Neutral Tabular Scores, Crisp 6px Dot */}
+        {/* LEFT MASTER SIDEBAR (4 Cols): Sparklines + Live Primary Reading + Smooth Health Score */}
         <aside className="lg:col-span-4 space-y-3">
           <div className="flex items-center justify-between gap-2 px-1">
             <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
@@ -391,7 +622,7 @@ export function DashboardView({
             {loadingDevices && devices.length === 0 ? (
               <div className="space-y-1.5 p-1.5">
                 {[0, 1, 2, 3, 4, 5].map((i) => (
-                  <Skeleton key={i} className="h-[54px] rounded-xl" />
+                  <Skeleton key={i} className="h-[58px] rounded-xl" />
                 ))}
               </div>
             ) : filteredDevices.length === 0 ? (
@@ -404,6 +635,18 @@ export function DashboardView({
                   const isSelected = dev.device_id === selectedDeviceId;
                   const st = STATUS_DOT[dev.status];
                   const score = dev.latest_health_score;
+                  const sparkPoints = sparklinesByDevice[dev.device_id] ?? [];
+                  const latestPoint =
+                    sparkPoints.length > 0
+                      ? sparkPoints[sparkPoints.length - 1]
+                      : null;
+                  const latestTemp =
+                    latestPoint && Number.isFinite(latestPoint.temperature)
+                      ? latestPoint.temperature
+                      : null;
+                  const tempOver =
+                    latestTemp !== null && latestTemp > dev.temp_threshold;
+
                   return (
                     <div
                       key={dev.device_id}
@@ -417,18 +660,18 @@ export function DashboardView({
                         }
                       }}
                       className={cn(
-                        "flex items-center justify-between gap-3 rounded-xl px-3.5 py-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "flex items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                         isSelected
-                          ? "bg-black/[0.045] dark:bg-white/[0.06]"
+                          ? "bg-black/[0.048] dark:bg-white/[0.068]"
                           : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]",
                       )}
                     >
-                      <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
                         <span
                           title={st.label}
                           className={cn("h-1.5 w-1.5 shrink-0 rounded-full", st.dot)}
                         />
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <div
                             className={cn(
                               "truncate text-[13px] transition-colors",
@@ -439,23 +682,52 @@ export function DashboardView({
                           >
                             {dev.name}
                           </div>
-                          <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                            {dev.device_id}
+                          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                            <span className="truncate">{dev.device_id}</span>
+                            {latestTemp !== null && (
+                              <>
+                                <span className="opacity-50">·</span>
+                                <span
+                                  className={cn(
+                                    "shrink-0",
+                                    tempOver
+                                      ? "font-medium text-rose-600 dark:text-rose-400"
+                                      : "text-[var(--text-secondary)]",
+                                  )}
+                                >
+                                  {latestTemp.toFixed(1)}°C
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
 
-                      <div
-                        className={cn(
-                          "shrink-0 font-mono text-xs tabular-nums transition-colors",
-                          isSelected
-                            ? "font-medium text-zinc-900 dark:text-zinc-50"
-                            : "font-normal text-zinc-600 dark:text-zinc-400",
-                        )}
-                      >
-                        {score !== null && Number.isFinite(score)
-                          ? score.toFixed(1)
-                          : "—"}
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        <MiniSparkline
+                          points={sparkPoints}
+                          threshold={dev.temp_threshold}
+                          status={dev.status}
+                          theme={theme}
+                        />
+                        <div
+                          className={cn(
+                            "min-w-[34px] text-right font-mono text-xs tabular-nums transition-colors",
+                            isSelected
+                              ? "font-medium text-zinc-900 dark:text-zinc-50"
+                              : "font-normal text-zinc-600 dark:text-zinc-400",
+                          )}
+                        >
+                          {score !== null && Number.isFinite(score) ? (
+                            <NumberTicker
+                              value={score}
+                              decimals={1}
+                              resetKey={dev.device_id}
+                            />
+                          ) : (
+                            "—"
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -468,9 +740,26 @@ export function DashboardView({
         {/* RIGHT IMMERSIVE SINGLE-DEVICE STAGE (8 Cols) */}
         <section className="lg:col-span-8">
           {selectedDevice ? (
-            <div className="liquid-glass-elevated rounded-2xl p-5 sm:p-7 space-y-6">
+            <div className="liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-7 space-y-6">
+              {/* Restrained Semantic Top Ambient Wash + Whisper-Thin Top Edge Sheen */}
+              <div
+                aria-hidden="true"
+                data-device-ambient-glow={selectedDevice.status}
+                className="pointer-events-none absolute inset-x-0 top-0 h-44 transition-opacity duration-500"
+                style={{
+                  background: getHeaderAmbientGlow(selectedDevice.status, theme),
+                }}
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-6 top-0 h-px"
+                style={{
+                  background: getHeaderRimHighlight(selectedDevice.status, theme),
+                }}
+              />
+
               {/* Device Editorial Header + High-Contrast Diagnose CTA */}
-              <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
                     <span
@@ -506,14 +795,17 @@ export function DashboardView({
               </div>
 
               {/* Magazine-Grade KPI Strip + Clean Recharts Curve */}
-              <TelemetryChart
-                device={selectedDevice}
-                records={telemetry}
-                loading={loadingTelemetry}
-              />
+              <div className="relative z-10">
+                <TelemetryChart
+                  device={selectedDevice}
+                  records={telemetry}
+                  loading={loadingTelemetry}
+                  liveEnabled={liveEnabled}
+                />
+              </div>
 
               {/* Flattened Current Device Alerts (No Box-in-Box Nesting) */}
-              <div className="border-t border-[var(--glass-hairline)] pt-5 space-y-3">
+              <div className="relative z-10 border-t border-[var(--glass-hairline)] pt-5 space-y-3">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[var(--text-secondary)]">
                     当前设备告警 ({selectedDeviceAlerts.length})
