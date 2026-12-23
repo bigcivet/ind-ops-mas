@@ -355,7 +355,7 @@ class ApprovalRequest(Base):
     __table_args__ = (
         CheckConstraint(
             "action_type IN ('draft_workorder', 'request_status_change', "
-            "'request_shutdown_advice')",
+            "'request_shutdown_advice', 'external_mcp_write')",
             name="ck_approval_requests_action_type",
         ),
         CheckConstraint(
@@ -596,13 +596,161 @@ class SopChunk(Base):
     document: Mapped[SopDocument] = relationship(back_populates="chunks")
 
 
+class CustomMcpServer(Base):
+    """User-registered external MCP server with encrypted auth token and discovered tool cache."""
+
+    __tablename__ = "custom_mcp_servers"
+    __table_args__ = (
+        CheckConstraint(
+            "transport IN ('streamable_http', 'http_jsonrpc', 'sse')",
+            name="ck_custom_mcp_servers_transport",
+        ),
+        CheckConstraint(
+            "permission_mode IN ('read_only', 'hitl_write')",
+            name="ck_custom_mcp_servers_permission_mode",
+        ),
+        CheckConstraint(
+            "last_health_status IN ('unknown', 'online', 'error')",
+            name="ck_custom_mcp_servers_health_status",
+        ),
+    )
+
+    server_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    transport: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="streamable_http",
+        server_default="streamable_http",
+    )
+    endpoint_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    permission_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="read_only",
+        server_default="read_only",
+    )
+    auth_header_name: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="Authorization",
+        server_default="Authorization",
+    )
+    auth_token_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    auth_token_mask: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+        index=True,
+    )
+    discovered_tools_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="[]",
+        server_default="[]",
+    )
+    last_health_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="unknown",
+        server_default="unknown",
+    )
+    last_health_message: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    last_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_by: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="system",
+        server_default="system",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class LlmRuntimeConfig(Base):
+    """Runtime-configurable OpenAI-compatible LLM settings with encrypted API key."""
+
+    __tablename__ = "llm_runtime_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "provider IN ('deepseek', 'qwen', 'openai', 'siliconflow', 'ollama', 'custom')",
+            name="ck_llm_runtime_configs_provider",
+        ),
+        CheckConstraint(
+            "timeout_seconds >= 5.0 AND timeout_seconds <= 120.0",
+            name="ck_llm_runtime_configs_timeout",
+        ),
+    )
+
+    config_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    api_key_mask: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    timeout_seconds: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=30.0,
+        server_default="30.0",
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
+    updated_by: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="system",
+        server_default="system",
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
 __all__ = [
     "AgentRun",
     "Alert",
     "ApprovalRequest",
     "AuditLog",
     "Base",
+    "CustomMcpServer",
     "Device",
+    "LlmRuntimeConfig",
     "ProductionLine",
     "SopChunk",
     "SopDocument",

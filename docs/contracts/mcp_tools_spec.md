@@ -83,5 +83,11 @@
 1. **严格参数类型**：`max_limit` 必须为 `1..50` 的严格 `int`，显式拒绝 `bool`（防止 `max_limit=True` 绕过）。
 2. **词法与括号深度扫描**：单遍扫描并安全掩码单引号字符串字面量（正确处理 `''` 转义）及合法引号标识符，避免误杀合法运维查询字面量（如 `WHERE message LIKE '%limit%'`、`'%update%'`、`'%replace bearing%'`、`name = 'cnc--01'`、`name = 'a;b'`）；同时拦截任何未闭合引号/括号及带引号的 SQLite 系统元数据/PRAGMA 标识符。
 3. **禁止注释与多语句**：对非字面量部分严格拦截 `--`、`/*`、`*/` 注释；允许至多一个末尾分号并剥离，语句内部任何分号抛出 `SqlGuardrailError`。
-4. **白名单与扩展黑名单**：仅允许单条 `SELECT` 或 `WITH` 语句；拦截 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`REPLACE`、`ATTACH`、`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`TRIGGER`、`EXEC`、`EXECUTE`、`LOAD_EXTENSION`、`RECURSIVE`、`EXPLAIN`、`ANALYZE`、`SAVEPOINT`、`BEGIN`、`COMMIT`、`ROLLBACK`、`ZEROBLOB`、`RANDOMBLOB`，并拦截所有表值 PRAGMA 函数（`\bPRAGMA_[A-Z0-9_]+\b`）及 SQLite 元数据表（`\bSQLITE_(MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)\b`）。
+4. **白名单与扩展黑名单**：仅允许单条 `SELECT` 或 `WITH` 语句；拦截 `INSERT`、`UPDATE`、`DELETE`、`DROP`、`ALTER`、`CREATE`、`REPLACE`、`ATTACH`、`DETACH`、`PRAGMA`、`VACUUM`、`REINDEX`、`TRIGGER`、`EXEC`、`EXECUTE`、`LOAD_EXTENSION`、`RECURSIVE`、`EXPLAIN`、`ANALYZE`、`SAVEPOINT`、`BEGIN`、`COMMIT`、`ROLLBACK`、`ZEROBLOB`、`RANDOMBLOB`，拦截所有表值 PRAGMA 函数（`\bPRAGMA_[A-Z0-9_]+\b`）及 SQLite 元数据表（`\bSQLITE_(MASTER|SCHEMA|TEMP_MASTER|TEMP_SCHEMA)\b`），并在词法层与 SQLite `set_authorizer` 双层封禁全部凭据与配置敏感表/列（`users`、`user_sessions`、`llm_runtime_configs`、`custom_mcp_servers`、`devices.ingest_token`、`api_key_encrypted`、`auth_token_encrypted`、`api_key_mask`、`auth_token_mask`）。
 5. **括号深度 0 层外层 `LIMIT` 校验**：仅允许括号深度 0 层的纯正整数字面量 `LIMIT n [OFFSET k]`；拒绝 `LIMIT (100)`、`LIMIT 80 OFFSET (0)`、`LIMIT 1, 100`、`LIMIT -1`、`LIMIT 0` 及表达式/多外层 `LIMIT`；无外层 `LIMIT` 时自动追加 `LIMIT {max_limit}`，超出 `max_limit` 时强制收紧为 `LIMIT {max_limit}`（保留合法整数 `OFFSET k`）。
+
+## 4. 外部 MCP Server 代理与 HITL 安全边界（PR #15）
+
+- `McpToolGateway` 统一管理 3 个内置标准服务（`telemetry-mcp`、`knowledge-mcp`、`workorder-mcp`）与数据库中注册的外部自定义 MCP Server（`custom_mcp_servers`）。
+- 外部 MCP Server 通过 JSON-RPC 2.0（支持 Streamable HTTP / HTTP JSON-RPC / SSE 响应帧）执行 `initialize` + `tools/list` 探活与工具发现，以及 `tools/call` 代理调用；全部出站请求均受 SSRF 防护、禁止重定向、超时上限（`<= 10s`）与响应体上限（`<= 1 MB`）保护。
+- 当外部 MCP Server 的 `permission_mode="hitl_write"` 时，`McpToolGateway.call_external_tool(...)` 严格拦截直连执行，强制写入 `approval_requests`（`action_type="external_mcp_write"`）并返回冻结的 `PendingApprovalResult(status="pending_approval", requires_human_approval=True)`；只有经人工在审批工作台批准后方可执行并记录完整 `audit_logs`。

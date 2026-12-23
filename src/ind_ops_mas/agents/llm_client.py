@@ -19,6 +19,13 @@ from typing import Any, Final
 
 from ind_ops_mas.config import Settings, get_settings
 from ind_ops_mas.contracts.agents import RunMode
+from ind_ops_mas.security import (
+    ResponseTooLargeError,
+    SsrfValidationError,
+    _NoRedirectHandler,
+    read_bounded_bytes,
+    validate_safe_http_url,
+)
 
 _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$",
@@ -84,13 +91,18 @@ class LlmCompletionResult:
     total_tokens: int = 0
 
 
+_MAX_LLM_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB
+
+
 def _default_urllib_transport(
     request: urllib.request.Request,
     timeout: float,
 ) -> tuple[int, str]:
-    with urllib.request.urlopen(request, timeout=timeout) as resp:
+    validate_safe_http_url(request.full_url, resolve_dns=True)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    with opener.open(request, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
-        body = resp.read().decode("utf-8")
+        body = read_bounded_bytes(resp, max_bytes=_MAX_LLM_RESPONSE_BYTES).decode("utf-8")
         return int(status), body
 
 
@@ -394,6 +406,8 @@ class OpenAICompatibleLlmClient:
                     )
                 else:
                     raise last_error
+            except (SsrfValidationError, ResponseTooLargeError) as exc:
+                raise LlmRequestError(str(exc)) from exc
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 if exc.fp is not None:

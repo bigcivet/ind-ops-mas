@@ -212,3 +212,37 @@
 - 绑定不存在的 `device_id` 或 `line_id`：返回 `404 RESOURCE_NOT_FOUND`；
 - 尝试修改或删除内置手册（`builtin:*`）：返回 `409 CONFLICT`；
 - `viewer` 调用上传/撰写/编辑/删除，或 `operator` 调用删除：返回 `403 FORBIDDEN`。
+
+---
+
+## 6. 开放扩展中心：外部 MCP Server 与大模型热配置接口规范（PR #15）
+
+> 严格向后兼容既有 3 个内置 MCP Server（`telemetry-mcp`、`knowledge-mcp`、`workorder-mcp`）与全部 11 个核心接口。敏感凭证（LLM `api_key`、自定义 MCP `auth_token`）均采用本地零依赖加密落库（Encrypt-then-MAC），**HTTP 响应与 `audit_logs` 绝不回传或记录明文凭证**；外部 URL 强制经过 SSRF 防护与无重定向/超时/1 MB 响应上限校验。
+
+### 6.1 自定义外部 MCP Server 接口总表
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 服务列表 | `GET` | `/api/mcp/servers` | 全角色 | — → `McpServerListResponse`（统一列出 3 个内置服务 + 全部自定义外部 MCP，脱敏仅返回 `auth_token_mask`） |
+| 热插拔开关 | `POST` | `/api/mcp/servers/{server_name}/toggle` | `admin` | `McpServerToggleRequest` → `McpServerToggleResponse`（内置服务内存切换，自定义服务持久化落库并写审计） |
+| 注册外部 MCP | `POST` | `/api/mcp/servers` | `admin` | `CustomMcpServerCreateRequest` → `McpServerStatusItem` (`201`，重名/内置冲突返 `409`，SSRF 返 `422`) |
+| 编辑外部 MCP | `PATCH` | `/api/mcp/servers/{server_name}` | `admin` | `CustomMcpServerUpdateRequest` → `McpServerStatusItem`（内置服务返 `409`，`auth_token` 留空且 `clear_auth_token=false` 保留原加密凭证） |
+| 删除外部 MCP | `DELETE` | `/api/mcp/servers/{server_name}` | `admin` | — → `CustomMcpServerDeleteResponse`（内置服务返 `409`） |
+| 连通探活与工具发现 | `POST` | `/api/mcp/servers/{server_name}/test` | `admin` | — → `McpServerTestResponse`（发起 `initialize` + `tools/list` JSON-RPC 探测并缓存发现的工具，失败返回友好中文诊断且绝不抛 `500`） |
+
+### 6.2 自定义在线大模型 0 秒热配置接口总表
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 查询配置与预设 | `GET` | `/api/llm/config` | `admin` | — → `LlmConfigResponse`（含生效来源 `custom`/`env`/`offline`、脱敏 `api_key_mask` 与 DeepSeek/通义千问/OpenAI/硅基流动/Ollama/自定义预设） |
+| 保存并 0 秒热生效 | `PUT` | `/api/llm/config` | `admin` | `LlmConfigUpdateRequest` → `LlmConfigResponse`（`api_key` 留空且 `clear_api_key=false` 保留原加密密钥；SSRF 返 `422`） |
+| 重置回退 `.env` | `POST` | `/api/llm/config/reset` | `admin` | — → `LlmConfigResponse`（清除数据库自定义覆盖，平滑回退 `.env` 或离线兜底） |
+| 一键连通探活 | `POST` | `/api/llm/config/test` | `admin` | 可选 `LlmConfigTestRequest` → `LlmConfigTestResponse`（支持测试未保存表单或已保存配置，超时 `<= 10s`，失败返回中文诊断不抛 `500`） |
+
+> `GET /api/health` 同步扩展可选字段 `llm_provider`、`llm_model`、`llm_source`，并实时反映热配置后的 `offline_fallback` 状态，绝不泄露任何密钥。
+
+### 6.3 安全红线与错误处理约定
+
+- **SSRF 防护（422）**：仅允许 `http://` / `https://`，拒绝 `file://`、`gopher://`、`ftp://`、内嵌凭证 `user:pass@host`、控制字符、云元数据地址（`169.254.169.254`、`169.254.0.0/16`、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal`）及 `0.0.0.0`；禁止自动跟随 HTTP 重定向，强制超时 `<= 10s` 与响应体 `<= 1 MB`。允许本机环回（`127.0.0.1`/`localhost`/`::1`）与工业局域网私网以便对接本地 Ollama 或私有 MCP 服务。
+- **RBAC 硬隔离**：`viewer` 与 `operator` 调用 `/api/llm/config*` 或 `/api/mcp/servers` 写/测/删接口一律返回 `403 FORBIDDEN`；未登录（开启鉴权时）或无效 Token 一律返回 `401 UNAUTHORIZED`。
+- **HITL 写保护**：标记为 `permission_mode="hitl_write"` 的外部 MCP 服务通过 `McpToolGateway.call_external_tool` 调用时，严禁直接触达远端，必须写入 `approval_requests`（`action_type="external_mcp_write"`）并返回冻结的 `PendingApprovalResult`，仅经人工在 `/api/approvals/{approval_id}/decision` 批准后执行。

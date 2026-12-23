@@ -103,6 +103,97 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
         for trigger_ddl in _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS:
             conn.execute(text(trigger_ddl))
 
+        # Upgrade legacy approval_requests CHECK constraint to include 'external_mcp_write'
+        appr_ddl_row = conn.execute(
+            text(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'approval_requests'"
+            )
+        ).first()
+        appr_ddl = str(appr_ddl_row[0]) if appr_ddl_row and appr_ddl_row[0] else ""
+        if appr_ddl and "external_mcp_write" not in appr_ddl:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE approval_requests_migrated (
+                        approval_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                        run_id VARCHAR(64),
+                        action_type VARCHAR(64) NOT NULL,
+                        target_id VARCHAR(64) NOT NULL,
+                        caller_agent VARCHAR(64) NOT NULL,
+                        tool_name VARCHAR(64) NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        reviewer VARCHAR(64),
+                        review_comment TEXT,
+                        created_at DATETIME NOT NULL,
+                        decided_at DATETIME,
+                        CONSTRAINT ck_approval_requests_action_type CHECK (
+                            action_type IN (
+                                'draft_workorder',
+                                'request_status_change',
+                                'request_shutdown_advice',
+                                'external_mcp_write'
+                            )
+                        ),
+                        CONSTRAINT ck_approval_requests_status CHECK (
+                            status IN ('pending', 'approved', 'rejected')
+                        ),
+                        CONSTRAINT ck_approval_requests_decision_consistency CHECK (
+                            (status = 'pending' AND reviewer IS NULL AND decided_at IS NULL)
+                            OR (
+                                status IN ('approved', 'rejected')
+                                AND reviewer IS NOT NULL
+                                AND length(trim(reviewer)) > 0
+                                AND decided_at IS NOT NULL
+                            )
+                        ),
+                        FOREIGN KEY(run_id) REFERENCES agent_runs (run_id) ON DELETE SET NULL
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO approval_requests_migrated ("
+                    "approval_id, run_id, action_type, target_id, caller_agent, tool_name, "
+                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at"
+                    ") SELECT "
+                    "approval_id, run_id, action_type, target_id, caller_agent, tool_name, "
+                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at "
+                    "FROM approval_requests"
+                )
+            )
+            conn.execute(text("DROP TABLE approval_requests"))
+            conn.execute(
+                text("ALTER TABLE approval_requests_migrated RENAME TO approval_requests")
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_run_id "
+                    "ON approval_requests (run_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_target_id "
+                    "ON approval_requests (target_id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_status "
+                    "ON approval_requests (status)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_created_at "
+                    "ON approval_requests (created_at)"
+                )
+            )
+
 
 def _configure_sqlite_connection(
     dbapi_connection: Any,

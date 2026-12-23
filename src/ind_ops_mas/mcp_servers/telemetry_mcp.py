@@ -52,10 +52,14 @@ _FORBIDDEN_TABLES: Final[frozenset[str]] = frozenset(
     {
         "users",
         "user_sessions",
+        "llm_runtime_configs",
+        "custom_mcp_servers",
     }
 )
 _FORBIDDEN_COLUMNS: Final[dict[str, frozenset[str]]] = {
     "devices": frozenset({"ingest_token"}),
+    "llm_runtime_configs": frozenset({"api_key_encrypted", "api_key_mask"}),
+    "custom_mcp_servers": frozenset({"auth_token_encrypted", "auth_token_mask"}),
 }
 _MAX_PROGRESS_STEPS: Final[int] = 200  # 200 * 1000 = 200,000 SQLite VM opcodes
 

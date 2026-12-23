@@ -64,6 +64,7 @@ from ind_ops_mas.db.models import (
 )
 from ind_ops_mas.db.seed import seed_default_users, seed_sample_devices
 from ind_ops_mas.db.session import get_session_factory, init_db
+from ind_ops_mas.llm.runtime_config import LlmRuntimeConfigService
 from ind_ops_mas.mqtt.live_stream import IngestStats
 
 logger = logging.getLogger(__name__)
@@ -327,11 +328,17 @@ class Stage3OrchestratorAdapter:
         tool_gateway: Any,
         session_factory: sessionmaker[Session],
         settings: Settings,
+        llm_config_service: LlmRuntimeConfigService | None = None,
     ) -> None:
         self._orch_cls = orch_cls
         self._tool_gateway = tool_gateway
         self._session_factory = session_factory
         self._settings = settings
+        self._llm_config_service = llm_config_service
+        try:
+            self._accepts_llm_client = "llm_client" in inspect.signature(orch_cls.__init__).parameters
+        except (TypeError, ValueError):
+            self._accepts_llm_client = False
 
     @property
     def orchestrator_cls(self) -> type[Any]:
@@ -345,10 +352,15 @@ class Stage3OrchestratorAdapter:
 
     def run(self, request: CollaborationRequest) -> Any:
         with self._session_factory() as session:
+            kwargs: dict[str, Any] = {
+                "session": session,
+                "settings": self._settings,
+            }
+            if self._accepts_llm_client and self._llm_config_service is not None:
+                kwargs["llm_client"] = self._llm_config_service.build_client()
             orchestrator = self._orch_cls(
                 self._tool_gateway,
-                session=session,
-                settings=self._settings,
+                **kwargs,
             )
             if hasattr(orchestrator, "run") and callable(orchestrator.run):
                 return orchestrator.run(request)
@@ -1293,6 +1305,7 @@ class ApiRuntime:
         settings: Settings,
         mcp_manager: McpManagerProtocol,
         orchestrator: Any,
+        llm_config_service: LlmRuntimeConfigService | None = None,
         mqtt_connected: bool = False,
         live_stream: Any | None = None,
         ingest_stats: IngestStats | None = None,
@@ -1304,6 +1317,10 @@ class ApiRuntime:
         self.settings = settings
         self.mcp_manager = mcp_manager
         self.orchestrator = orchestrator
+        self.llm_config_service = llm_config_service or LlmRuntimeConfigService(
+            session_factory=session_factory,
+            settings=settings,
+        )
         self.mqtt_connected = mqtt_connected
         self.live_stream = live_stream
         self.ingest_stats = ingest_stats or IngestStats(
@@ -1613,6 +1630,8 @@ def _try_build_stage3_mcp_manager(
             gateway = gateway_cls(
                 session_factory=session_factory,
                 enabled_servers=settings.mcp_server_flags,
+                secret_key=settings.secret_key,
+                local_key_path=settings.local_key_path,
             )
             return ExternalMcpManagerAdapter(gateway, fallback_settings=settings)
     except (ImportError, AttributeError, TypeError) as exc:
@@ -1624,6 +1643,7 @@ def _try_build_stage3_orchestrator(
     session_factory: sessionmaker[Session],
     mcp_manager: McpManagerProtocol,
     settings: Settings,
+    llm_config_service: LlmRuntimeConfigService | None = None,
 ) -> Any:
     """Use Stage 2B ``MultiAgentOrchestrator`` if merged and constructible, else local fallback."""
     try:
@@ -1643,6 +1663,7 @@ def _try_build_stage3_orchestrator(
                     tool_gateway=raw_gateway,
                     session_factory=session_factory,
                     settings=settings,
+                    llm_config_service=llm_config_service,
                 )
             return orch_cls(
                 session_factory=session_factory,
@@ -1674,6 +1695,10 @@ def build_runtime(
     resolved_db_url = db_url or cfg.database_url
     engine = init_db(resolved_db_url)
     session_factory = get_session_factory(engine)
+    llm_config_service = LlmRuntimeConfigService(
+        session_factory=session_factory,
+        settings=cfg,
+    )
 
     with session_factory() as session:
         if seed_demo_data:
@@ -1692,7 +1717,12 @@ def build_runtime(
     resolved_orch = (
         orchestrator
         if orchestrator is not None
-        else _try_build_stage3_orchestrator(session_factory, resolved_mcp, cfg)
+        else _try_build_stage3_orchestrator(
+            session_factory,
+            resolved_mcp,
+            cfg,
+            llm_config_service=llm_config_service,
+        )
     )
 
     return ApiRuntime(
@@ -1701,6 +1731,7 @@ def build_runtime(
         settings=cfg,
         mcp_manager=resolved_mcp,
         orchestrator=resolved_orch,
+        llm_config_service=llm_config_service,
         mqtt_connected=cfg.mqtt_enabled,
     )
 

@@ -75,6 +75,7 @@ class ApprovalActionType(str, Enum):
     DRAFT_WORKORDER = "draft_workorder"
     REQUEST_STATUS_CHANGE = "request_status_change"
     REQUEST_SHUTDOWN_ADVICE = "request_shutdown_advice"
+    EXTERNAL_MCP_WRITE = "external_mcp_write"
 
 
 __all__ = [

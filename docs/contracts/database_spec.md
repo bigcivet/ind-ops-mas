@@ -228,3 +228,44 @@ with SessionLocal() as session:
 | `content` | `TEXT` | NOT NULL | 切片正文内容 |
 | `keywords` | `TEXT` | NOT NULL, DEFAULT `''` | 逗号分隔的故障码与中英文关键词 |
 | `char_count` | `INTEGER` | NOT NULL, CHECK `>= 0` | 切片字符长度 |
+
+---
+
+## 7. 开放扩展中心加密配置表（PR #15）
+
+> `init_db()` 幂等创建 `custom_mcp_servers` 与 `llm_runtime_configs` 两张表，并无损升级既有 SQLite 库中 `approval_requests` 的 `action_type` CHECK 约束以支持 `external_mcp_write`。两张敏感配置表及其凭证列均已被 `validate_readonly_sql` 与 SQLite `set_authorizer` 双层封禁，严禁通过只读 SQL 通道拖库。
+
+### 7.1 `custom_mcp_servers`（自定义外部 MCP Server 注册表）
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `server_name` | `VARCHAR(64)` | PK | 服务唯一标识（正则 `^[a-z0-9][a-z0-9_-]{1,63}$`，禁止与内置 3 个服务重名） |
+| `display_name` | `VARCHAR(120)` | NOT NULL | 展示名称（2..120 字符） |
+| `description` | `TEXT` | NOT NULL, DEFAULT `''` | 服务职责描述 |
+| `transport` | `VARCHAR(32)` | NOT NULL, CHECK | `streamable_http` / `http_jsonrpc` / `sse` |
+| `endpoint_url` | `VARCHAR(2048)` | NOT NULL | 经 SSRF 校验的外部 MCP 端点 URL |
+| `permission_mode` | `VARCHAR(32)` | NOT NULL, CHECK | `read_only` / `hitl_write`（标注 `hitl_write` 强制走人工审批） |
+| `auth_header_name` | `VARCHAR(64)` | NOT NULL, DEFAULT `'Authorization'` | 鉴权请求头名称 |
+| `auth_token_encrypted` | `TEXT` | NULLABLE | 本地 Encrypt-then-MAC 加密存储的鉴权 Token（绝不存明文） |
+| `auth_token_mask` | `VARCHAR(64)` | NOT NULL, DEFAULT `''` | 展示掩码（如 `••••9a1c`） |
+| `enabled` | `BOOLEAN` | NOT NULL, DEFAULT `1`, INDEX | 热插拔启停状态 |
+| `discovered_tools_json` | `TEXT` | NOT NULL, DEFAULT `'[]'` | 最近一次 `tools/list` 发现的工具列表 JSON 缓存 |
+| `last_health_status` | `VARCHAR(32)` | NOT NULL, CHECK | `unknown` / `online` / `error` |
+| `last_health_message` | `TEXT` | NOT NULL, DEFAULT `''` | 最近一次探活诊断消息 |
+| `last_checked_at` | `UTCDateTime` | NULLABLE | 最近一次探活时间（UTC） |
+| `created_by` | `VARCHAR(64)` | NOT NULL | 注册人用户名 |
+| `created_at` / `updated_at` | `UTCDateTime` | NOT NULL | 创建与更新时间（UTC） |
+
+### 7.2 `llm_runtime_configs`（大模型运行时热配置表）
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `config_id` | `VARCHAR(32)` | PK | 固定单行标识 `"default"` |
+| `provider` | `VARCHAR(32)` | NOT NULL, CHECK | `deepseek` / `qwen` / `openai` / `siliconflow` / `ollama` / `custom` |
+| `base_url` | `VARCHAR(2048)` | NOT NULL | 经 SSRF 校验的 OpenAI 兼容 Base URL |
+| `model` | `VARCHAR(128)` | NOT NULL | 模型标识 |
+| `api_key_encrypted` | `TEXT` | NULLABLE | 本地 Encrypt-then-MAC 加密存储的 API Key（密钥源自 `IND_OPS_SECRET_KEY` 或自动生成的 `data/.local_key`，绝不入库） |
+| `api_key_mask` | `VARCHAR(64)` | NOT NULL, DEFAULT `''` | 脱敏展示掩码（如 `sk-••••7f9a`） |
+| `timeout_seconds` | `FLOAT` | NOT NULL, CHECK `[5.0, 120.0]` | 推理请求超时时间（秒） |
+| `enabled` | `BOOLEAN` | NOT NULL, DEFAULT `1` | 启用状态（`False` 强制切换离线确定性规则模式） |
+| `updated_by` / `updated_at` | `VARCHAR(64)` / `UTCDateTime` | NOT NULL | 最近更新人及时间（UTC） |
