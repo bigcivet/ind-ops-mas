@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  BookOpen,
   Check,
   ChevronDown,
   Copy,
@@ -52,6 +53,7 @@ import { Switch } from "./ui/switch";
 interface AssetIngestViewProps {
   userRole: UserRole;
   onJumpToMonitor: (lineId?: string, deviceId?: string) => void;
+  onJumpToKnowledge?: (deviceId: string) => void;
 }
 
 const LINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
@@ -92,6 +94,7 @@ function parseOptionalNumber(raw: string): number | null {
 export function AssetIngestView({
   userRole,
   onJumpToMonitor,
+  onJumpToKnowledge,
 }: AssetIngestViewProps) {
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
@@ -1228,6 +1231,18 @@ export function AssetIngestView({
                       </div>
 
                       <div className="flex items-center gap-1.5">
+                        {onJumpToKnowledge && (
+                          <RippleButton
+                            variant="glass"
+                            size="xs"
+                            data-device-kb-btn={dev.device_id}
+                            title={`查看或管理 ${dev.device_id} 专属维修手册`}
+                            onClick={() => onJumpToKnowledge(dev.device_id)}
+                          >
+                            <BookOpen className="h-3 w-3" />
+                            <span>手册</span>
+                          </RippleButton>
+                        )}
                         {canWrite && (
                           <>
                             <RippleButton

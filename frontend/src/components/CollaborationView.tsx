@@ -81,6 +81,26 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
   info: 2,
 };
 
+const CITATION_SCOPE_STYLE: Record<string, string> = {
+  device:
+    "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+  line: "border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+  device_type:
+    "border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+  global:
+    "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  builtin:
+    "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)]",
+};
+
+function getOwn<T>(
+  map: Record<string, T>,
+  key: string | null | undefined,
+): T | undefined {
+  if (!key) return undefined;
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
 const PRESET_PROMPTS = [
   {
     label: "CNC 主轴过温排查 + 起草工单",
@@ -1171,19 +1191,39 @@ export function CollaborationView({
                   <span>SOP 知识库依据 ({activeRun.citations.length})</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {activeRun.citations.map((c, idx) => (
-                    <div
-                      key={`${c.doc_name}-${idx}`}
-                      className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
-                    >
-                      <span className="font-medium text-[var(--text-primary)]">
-                        《{c.doc_name} — {c.section}》
-                      </span>
-                      <span className="ml-2 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                        {Math.min(100, Math.max(0, Math.round(c.score * 100)))}%
-                      </span>
-                    </div>
-                  ))}
+                  {activeRun.citations.map((c, idx) => {
+                    const scopeKey = c.is_builtin
+                      ? "builtin"
+                      : (c.scope_type ?? "global");
+                    const scopeClass =
+                      getOwn(CITATION_SCOPE_STYLE, scopeKey) ??
+                      CITATION_SCOPE_STYLE.builtin;
+                    return (
+                      <div
+                        key={`${c.doc_id ?? c.doc_name}-${idx}`}
+                        data-sop-citation-item={idx}
+                        className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
+                      >
+                        <span className="font-medium text-[var(--text-primary)]">
+                          《{c.doc_name} — {c.section}》
+                        </span>
+                        {c.scope_label && (
+                          <span
+                            data-sop-citation-scope={idx}
+                            className={cn(
+                              "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none whitespace-nowrap",
+                              scopeClass,
+                            )}
+                          >
+                            {c.scope_label}
+                          </span>
+                        )}
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                          {Math.min(100, Math.max(0, Math.round(c.score * 100)))}%
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

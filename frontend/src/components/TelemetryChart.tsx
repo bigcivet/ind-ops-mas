@@ -569,15 +569,18 @@ export function TelemetryChart({
 
       {/* Magazine-Grade 4-Column KPI Strip (Smooth NumberTicker + Subtle Trend Indicator) */}
       {stats ? (
-        <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 border-y border-[var(--glass-hairline)] py-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
-          <div className="pr-3 sm:pr-4">
-            <div className="flex min-h-[22px] flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-              <span>最新读数</span>
+        <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-[minmax(0,1.42fr)_repeat(3,minmax(0,1fr))] border-y border-[var(--glass-hairline)] py-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
+          <div className="min-w-0 pr-2 sm:pr-3">
+            <div
+              data-kpi-latest-header="true"
+              className="flex min-h-[22px] flex-nowrap items-center gap-1 whitespace-nowrap text-[11px] text-[var(--text-muted)]"
+            >
+              <span className="shrink-0">最新读数</span>
               <span
                 title={trendTitle}
                 data-trend-indicator={stats.trendDirection}
                 className={cn(
-                  "inline-flex items-center font-mono text-[11px] leading-none font-medium select-none",
+                  "inline-flex shrink-0 items-center font-mono text-[11px] leading-none font-medium select-none",
                   stats.trendDirection === "up"
                     ? stats.isOver
                       ? "text-rose-600 dark:text-rose-400"
@@ -592,7 +595,10 @@ export function TelemetryChart({
                 {trendBadgeText}
               </span>
               {stats.isOver && stats.delta !== null && (
-                <span className="inline-flex items-center rounded-full border border-rose-500/20 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] leading-none font-medium tabular-nums text-rose-600 dark:text-rose-400/90">
+                <span
+                  data-kpi-over-threshold-pill="true"
+                  className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-rose-500/20 bg-rose-500/10 px-1.5 py-[2px] font-mono text-[9.5px] leading-none font-medium tabular-nums text-rose-600 dark:text-rose-400/90"
+                >
                   超阈值 +{stats.delta.toFixed(activeConfig.decimals)}
                   {activeConfig.unit}
                 </span>

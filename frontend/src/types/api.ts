@@ -124,11 +124,18 @@ export interface AgentStepTrace {
   latency_ms: number;
 }
 
+export type KnowledgeFileFormat = "pdf" | "docx" | "md" | "txt";
+export type KnowledgeScopeType = "device" | "device_type" | "line" | "global";
+
 export interface SopDocChunk {
   doc_name: string;
   section: string;
   score: number;
   excerpt: string;
+  doc_id?: string | null;
+  scope_type?: KnowledgeScopeType | null;
+  scope_label?: string | null;
+  is_builtin?: boolean | null;
 }
 
 export interface PendingApprovalResult {
@@ -431,4 +438,100 @@ export interface IngestStatusResponse {
   http_devices: number;
   last_mqtt_ingest_at?: string | null;
   last_http_ingest_at?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic SOP Knowledge Base Contracts (PR #13 / #14)
+// ---------------------------------------------------------------------------
+
+export interface KnowledgeChunk {
+  chunk_id: string;
+  chunk_index: number;
+  section_title: string;
+  content: string;
+  keywords: string[];
+  char_count: number;
+}
+
+export interface KnowledgeDocSummary {
+  doc_id: string;
+  title: string;
+  filename: string;
+  file_format: KnowledgeFileFormat;
+  scope_type: KnowledgeScopeType;
+  device_id?: string | null;
+  device_type?: string | null;
+  line_id?: string | null;
+  scope_label: string;
+  description: string;
+  chunk_count: number;
+  char_count: number;
+  is_active: boolean;
+  is_builtin: boolean;
+  uploaded_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeDocListResponse {
+  total: number;
+  builtin_count: number;
+  custom_count: number;
+  active_chunks: number;
+  items: KnowledgeDocSummary[];
+}
+
+export interface KnowledgeDocDetail extends KnowledgeDocSummary {
+  content_text: string;
+  chunks: KnowledgeChunk[];
+}
+
+export interface KnowledgeUploadRequest {
+  file: File;
+  title?: string;
+  scope_type: KnowledgeScopeType;
+  device_id?: string | null;
+  device_type?: string | null;
+  line_id?: string | null;
+  description?: string;
+}
+
+export interface KnowledgeTextCreateRequest {
+  title: string;
+  content: string;
+  file_format: "md" | "txt";
+  scope_type: KnowledgeScopeType;
+  device_id?: string | null;
+  device_type?: string | null;
+  line_id?: string | null;
+  description?: string;
+}
+
+export interface KnowledgeDocUpdateRequest {
+  title?: string | null;
+  description?: string | null;
+  scope_type?: KnowledgeScopeType | null;
+  device_id?: string | null;
+  device_type?: string | null;
+  line_id?: string | null;
+  is_active?: boolean | null;
+}
+
+export interface KnowledgeDocDeleteResponse {
+  ok: true;
+  deleted_doc_id: string;
+}
+
+export interface KnowledgeSearchRequest {
+  query: string;
+  device_id?: string | null;
+  device_type?: string | null;
+  line_id?: string | null;
+  top_k?: number;
+}
+
+export interface KnowledgeSearchResult {
+  query: string;
+  results: SopDocChunk[];
+  total: number;
 }

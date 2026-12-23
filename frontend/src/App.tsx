@@ -12,6 +12,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   Blocks,
+  BookOpen,
   ChevronDown,
   Cpu,
   LogOut,
@@ -34,6 +35,7 @@ import { ApprovalsView } from "./components/ApprovalsView";
 import { AssetIngestView } from "./components/AssetIngestView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
+import { KnowledgeView } from "./components/KnowledgeView";
 import { LoginView } from "./components/LoginView";
 import { McpServersView } from "./components/McpServersView";
 import { UsersView } from "./components/UsersView";
@@ -49,7 +51,14 @@ import {
 import { cn } from "./lib/utils";
 import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
-type TabId = "home" | "monitor" | "approvals" | "assets" | "mcp" | "users";
+type TabId =
+  | "home"
+  | "monitor"
+  | "approvals"
+  | "assets"
+  | "knowledge"
+  | "mcp"
+  | "users";
 
 interface NavItemSpec {
   id: TabId;
@@ -64,6 +73,7 @@ const ALL_NAV_ITEMS: NavItemSpec[] = [
   { id: "monitor", label: "设备监控", mobileLabel: "监控", icon: Activity },
   { id: "approvals", label: "人工审批", mobileLabel: "审批", icon: ShieldCheck },
   { id: "assets", label: "设备接入", mobileLabel: "接入", icon: Cpu },
+  { id: "knowledge", label: "知识库", mobileLabel: "知识库", icon: BookOpen },
   { id: "mcp", label: "MCP", mobileLabel: "MCP", icon: Blocks },
   { id: "users", label: "用户管理", mobileLabel: "用户", icon: Users, adminOnly: true },
 ];
@@ -131,6 +141,10 @@ export function App() {
     deviceId: string | null;
     seq: number;
   }>({ lineId: null, deviceId: null, seq: 0 });
+  const [knowledgeTarget, setKnowledgeTarget] = useState<{
+    deviceId: string | null;
+    seq: number;
+  }>({ deviceId: null, seq: 0 });
 
   // User Portal Menu state (0px layout shift)
   const [userMenuOpen, setUserMenuOpen] = useState<boolean>(false);
@@ -469,6 +483,7 @@ export function App() {
       setPendingApprovals(0);
       setCollabDraft({ deviceId: "cnc-01", query: "" });
       setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
+      setKnowledgeTarget({ deviceId: null, seq: 0 });
       setActiveTab("home");
       setAuth((prev) => ({
         ...prev,
@@ -494,6 +509,16 @@ export function App() {
       }));
     }
     setActiveTab("monitor");
+  };
+
+  const handleJumpToKnowledge = (deviceId?: string) => {
+    if (deviceId) {
+      setKnowledgeTarget((prev) => ({
+        deviceId,
+        seq: prev.seq + 1,
+      }));
+    }
+    setActiveTab("knowledge");
   };
 
   const toasterNode = (
@@ -610,7 +635,7 @@ export function App() {
           <nav
             aria-label="主导航"
             role="tablist"
-            className="hidden md:flex justify-self-center items-center gap-5 lg:gap-6"
+            className="hidden md:flex justify-self-center items-center gap-4 lg:gap-5"
           >
             {visibleNavItems.map((item) => {
               const isActive = activeTab === item.id;
@@ -921,6 +946,28 @@ export function App() {
               <AssetIngestView
                 userRole={effectiveRole}
                 onJumpToMonitor={handleJumpToMonitor}
+                onJumpToKnowledge={handleJumpToKnowledge}
+              />
+            )}
+            {activeTab === "knowledge" && (
+              <KnowledgeView
+                userRole={effectiveRole}
+                knowledgeMcpEnabled={
+                  health
+                    ? Object.prototype.hasOwnProperty.call(
+                        health.mcp_servers_enabled,
+                        "knowledge-mcp",
+                      )
+                      ? Boolean(health.mcp_servers_enabled["knowledge-mcp"])
+                      : true
+                    : true
+                }
+                initialDeviceId={knowledgeTarget.deviceId}
+                initialFilterSeq={knowledgeTarget.seq}
+                onClearInitialDevice={() =>
+                  setKnowledgeTarget((prev) => ({ ...prev, deviceId: null }))
+                }
+                onJumpToMcp={() => setActiveTab("mcp")}
               />
             )}
             {activeTab === "mcp" && (
@@ -945,16 +992,16 @@ export function App() {
         </AnimatePresence>
       </main>
 
-      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Responsive 5/6 Cols, Zero Overflow) */}
+      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Responsive 6/7 Cols, Zero Overflow) */}
       <nav
         aria-label="移动端底部导航"
         role="tablist"
-        className="md:hidden fixed bottom-3 inset-x-2.5 z-40"
+        className="md:hidden fixed bottom-3 inset-x-2 z-40"
       >
         <div
           className={cn(
             "grid gap-0.5 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl",
-            visibleNavItems.length >= 6 ? "grid-cols-6" : "grid-cols-5",
+            visibleNavItems.length >= 7 ? "grid-cols-7" : "grid-cols-6",
           )}
         >
           {visibleNavItems.map((item) => {

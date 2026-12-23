@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   ChevronDown,
+  Lock,
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -924,23 +925,34 @@ export function DashboardView({
                   </h2>
                 </div>
 
-                <RippleButton
-                  variant="apple"
-                  size="sm"
-                  disabled={!canDiagnose}
-                  data-monitor-diagnose-btn="true"
-                  title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
-                  onClick={() => {
-                    if (!canDiagnose) return;
-                    onJumpToCollaborate(
-                      selectedDevice.device_id,
-                      `${selectedDevice.device_id}（${selectedDevice.name}）实时状态与遥测异常排查，请检索 SOP 规程并给出处置或工单建议`,
-                    );
-                  }}
-                >
-                  <span>诊断此设备</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </RippleButton>
+                <div className="flex flex-col items-end gap-1.5">
+                  <RippleButton
+                    variant="apple"
+                    size="sm"
+                    disabled={!canDiagnose}
+                    data-monitor-diagnose-btn="true"
+                    title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
+                    onClick={() => {
+                      if (!canDiagnose) return;
+                      onJumpToCollaborate(
+                        selectedDevice.device_id,
+                        `${selectedDevice.device_id}（${selectedDevice.name}）实时状态与遥测异常排查，请检索 SOP 规程并给出处置或工单建议`,
+                      );
+                    }}
+                  >
+                    <span>诊断此设备</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </RippleButton>
+                  {!canDiagnose && (
+                    <span
+                      data-monitor-viewer-hint="true"
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]"
+                    >
+                      <Lock className="h-2.5 w-2.5 shrink-0" />
+                      <span>只读巡检视角 · 需运维/管理员发起诊断</span>
+                    </span>
+                  )}
+                </div>
               </div>
 
               {/* Magazine-Grade KPI Strip + Clean Recharts Curve */}
