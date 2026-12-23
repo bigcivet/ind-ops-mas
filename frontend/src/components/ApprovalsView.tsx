@@ -69,6 +69,14 @@ const ACTION_META: Record<
     dbWriteEffect: "批准后将 devices.status 切换为 maintenance 并记录只追加审计日志",
     highRisk: true,
   },
+  external_mcp_write: {
+    short: "外部 MCP 受控写操作",
+    impactApprove:
+      "高风险动作：批准后将通过 SSRF 校验网关向外部 MCP 服务发起受控写工具调用（tools/call），并写入不可篡改审计日志。",
+    impactReject: "拒绝后拦截该外部 MCP 写请求，不会调用远程外部工具。",
+    dbWriteEffect: "批准后执行外部 MCP 远程写工具调用并记录只追加审计日志",
+    highRisk: true,
+  },
 };
 
 const STATUS_META: Record<
@@ -162,6 +170,9 @@ function readPositiveNumber(
 interface PayloadPreviewData {
   workorderTitle: string | null;
   deviceId: string | null;
+  externalServerName: string | null;
+  externalToolName: string | null;
+  externalArgsPreview: string | null;
   priorityLabel: string | null;
   targetStatusLabel: string | null;
   severityLabel: string | null;
@@ -178,6 +189,27 @@ function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
   const deviceId =
     rawDeviceId ??
     (item.action_type === "request_shutdown_advice" ? item.target_id : null);
+
+  const isExternalWrite = item.action_type === "external_mcp_write";
+  const externalServerName = isExternalWrite
+    ? readNonEmptyString(payload, "server_name")
+    : null;
+  const externalToolName = isExternalWrite
+    ? (readNonEmptyString(payload, "tool_name") ?? item.tool_name)
+    : null;
+  let externalArgsPreview: string | null = null;
+  if (isExternalWrite && Object.prototype.hasOwnProperty.call(payload, "arguments")) {
+    const rawArgs = payload.arguments;
+    if (isPlainRecord(rawArgs) && Object.keys(rawArgs).length > 0) {
+      const pairs = Object.entries(rawArgs)
+        .slice(0, 6)
+        .map(([k, v]) => {
+          const valStr = typeof v === "string" ? v : JSON.stringify(v);
+          return `${k}=${valStr}`;
+        });
+      externalArgsPreview = pairs.join(" · ");
+    }
+  }
 
   const rawPriority = readNonEmptyString(payload, "priority")?.trim().toLowerCase();
   const mappedPriority = getOwn(PRIORITY_MAP, rawPriority);
@@ -209,6 +241,9 @@ function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
   return {
     workorderTitle,
     deviceId,
+    externalServerName,
+    externalToolName,
+    externalArgsPreview,
     priorityLabel,
     targetStatusLabel,
     severityLabel,
@@ -299,6 +334,7 @@ function getLeftAccentTone(
   }
   if (
     item.action_type === "request_shutdown_advice" ||
+    item.action_type === "external_mcp_write" ||
     priority?.key === "urgent"
   ) {
     return {
@@ -725,6 +761,11 @@ export function ApprovalsView({
                           {priority.label}
                         </span>
                       )}
+                      {item.action_type === "external_mcp_write" && (
+                        <span className="inline-flex items-center rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium leading-tight text-amber-700 dark:text-amber-300">
+                          外部 MCP 写保护
+                        </span>
+                      )}
                       {actionInfo.highRisk && (
                         <span className="inline-flex items-center rounded-full border border-rose-500/20 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium leading-tight text-rose-600 dark:text-rose-400">
                           高风险
@@ -795,6 +836,22 @@ export function ApprovalsView({
                     className="relative z-10 mt-3 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-3 space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+                      {preview.externalServerName && (
+                        <div className="shrink-0">
+                          <span className="text-[11px] text-[var(--text-muted)]">外部服务：</span>
+                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                            {preview.externalServerName}
+                          </span>
+                        </div>
+                      )}
+                      {preview.externalToolName && (
+                        <div className="shrink-0">
+                          <span className="text-[11px] text-[var(--text-muted)]">远程工具：</span>
+                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                            {preview.externalToolName}
+                          </span>
+                        </div>
+                      )}
                       {preview.workorderTitle && (
                         <div className="min-w-0">
                           <span className="text-[11px] text-[var(--text-muted)]">工单标题：</span>
@@ -852,6 +909,13 @@ export function ApprovalsView({
                         </div>
                       )}
                     </div>
+
+                    {preview.externalArgsPreview && (
+                      <div className="rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        <span className="mr-1.5 text-[var(--text-muted)]">调用参数：</span>
+                        <span>{preview.externalArgsPreview}</span>
+                      </div>
+                    )}
 
                     {preview.detailText && (
                       <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">

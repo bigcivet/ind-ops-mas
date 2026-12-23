@@ -50,6 +50,7 @@ import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
 import { GhostSelect, type GhostSelectOption } from "./ui/ghost-select";
+import { MarkdownReport } from "./ui/markdown-report";
 import { Skeleton } from "./ui/skeleton";
 
 interface CollaborationViewProps {
@@ -134,98 +135,6 @@ const EASE = [0.22, 1, 0.36, 1] as const;
 function formatMs(ms: number | null | undefined, decimals = 1): string {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
   return `${ms.toFixed(decimals)} ms`;
-}
-
-function renderFormattedLine(line: string) {
-  const parts = line.split(/(\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return (
-        <strong key={idx} className="font-semibold text-[var(--text-primary)]">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    return <span key={idx}>{part}</span>;
-  });
-}
-
-/**
- * Notion / Linear document-style renderer for structured backend diagnosis text.
- * Preserves 100% of the real backend text with calm editorial rhythm (line-height 1.7).
- */
-function FormattedFinalAnswer({ text }: { text: string }) {
-  const lines = text.split(/\r?\n/);
-  return (
-    <div className="space-y-2 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
-      {lines.map((raw, idx) => {
-        const trimmed = raw.trim();
-        if (!trimmed) return <div key={idx} className="h-1" />;
-
-        // Document-level header banner e.g. [工业运维协同结论 | 对象: cnc-01]
-        if (
-          (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
-          (trimmed.startsWith("【工业运维协同结论") && trimmed.endsWith("】"))
-        ) {
-          const inner = trimmed.slice(1, -1).trim();
-          return (
-            <div
-              key={idx}
-              className="flex items-center gap-2 pb-2 border-b border-[var(--glass-hairline)] font-mono text-[11px] font-medium tracking-wide text-[var(--text-muted)]"
-            >
-              <span>{inner}</span>
-            </div>
-          );
-        }
-
-        // Section headings e.g. 【设备遥测与告警概况】
-        if (trimmed.startsWith("【") && trimmed.includes("】")) {
-          const endIdx = trimmed.indexOf("】");
-          const heading = trimmed.slice(1, endIdx);
-          const rest = trimmed.slice(endIdx + 1).trim();
-          return (
-            <div key={idx} className="pt-3 first:pt-0">
-              <h4 className="m-0 text-xs font-semibold tracking-wide text-[var(--text-primary)]">
-                {heading}
-              </h4>
-              {rest && <p className="mt-1 mb-0">{renderFormattedLine(rest)}</p>}
-            </div>
-          );
-        }
-
-        // Bullet items e.g. "- 目标设备: ..."
-        if (trimmed.startsWith("- ")) {
-          const body = trimmed.slice(2);
-          const colonIdx = body.search(/[:：]/);
-          if (colonIdx > 0 && colonIdx <= 12) {
-            const keyPart = body.slice(0, colonIdx);
-            const valPart = body.slice(colonIdx + 1).trim();
-            return (
-              <div key={idx} className="flex items-start gap-2.5 pl-1">
-                <span className="mt-[10px] h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
-                <div className="min-w-0 flex-1">
-                  <span className="font-medium text-[var(--text-primary)]">{keyPart}：</span>
-                  <span>{renderFormattedLine(valPart)}</span>
-                </div>
-              </div>
-            );
-          }
-          return (
-            <div key={idx} className="flex items-start gap-2.5 pl-1">
-              <span className="mt-[10px] h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
-              <div className="min-w-0 flex-1">{renderFormattedLine(body)}</div>
-            </div>
-          );
-        }
-
-        return (
-          <p key={idx} className="m-0">
-            {renderFormattedLine(trimmed)}
-          </p>
-        );
-      })}
-    </div>
-  );
 }
 
 export function CollaborationView({
@@ -1158,18 +1067,28 @@ export function CollaborationView({
             )}
 
             <div className="mt-4">
-              <div
-                className={cn(
-                  !expandAnswer && activeRun.final_answer.length > 520
-                    ? "max-h-[260px] overflow-y-auto pr-1"
-                    : "",
+              <div className="relative">
+                <div
+                  className={cn(
+                    !expandAnswer && activeRun.final_answer.length > 520
+                      ? "max-h-[280px] overflow-y-auto pr-1 pb-7"
+                      : "",
+                  )}
+                >
+                  <MarkdownReport text={activeRun.final_answer} />
+                </div>
+                {!expandAnswer && activeRun.final_answer.length > 520 && (
+                  <div
+                    aria-hidden="true"
+                    data-markdown-fade-mask="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-white via-white/85 to-transparent dark:from-[#151519] dark:via-[#151519]/85 dark:to-transparent"
+                  />
                 )}
-              >
-                <FormattedFinalAnswer text={activeRun.final_answer} />
               </div>
               {activeRun.final_answer.length > 520 && (
                 <button
                   type="button"
+                  data-expand-answer-btn="true"
                   onClick={() => setExpandAnswer((v) => !v)}
                   className="mt-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >

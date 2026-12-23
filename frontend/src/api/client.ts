@@ -12,6 +12,9 @@ import type {
   AuthMeResponse,
   CollaborationRequest,
   CollaborationResponse,
+  CustomMcpServerCreateRequest,
+  CustomMcpServerDeleteResponse,
+  CustomMcpServerUpdateRequest,
   DeviceConnectionResponse,
   DeviceCreatedResponse,
   DeviceCreateRequest,
@@ -36,11 +39,16 @@ import type {
   KnowledgeSearchResult,
   KnowledgeTextCreateRequest,
   KnowledgeUploadRequest,
+  LlmConfigResponse,
+  LlmConfigTestRequest,
+  LlmConfigTestResponse,
+  LlmConfigUpdateRequest,
   LoginRequest,
   LoginResponse,
   LogoutResponse,
   McpServerListResponse,
-  McpServerName,
+  McpServerStatusItem,
+  McpServerTestResponse,
   McpServerToggleResponse,
   ProductionLineCreateRequest,
   ProductionLineDeleteResponse,
@@ -440,7 +448,7 @@ export const apiClient = {
   },
 
   // -------------------------------------------------------------------------
-  // MCP Control Plane
+  // MCP Control Plane (Built-in + Custom External MCP)
   // -------------------------------------------------------------------------
   listMcpServers(options?: {
     signal?: AbortSignal;
@@ -451,16 +459,108 @@ export const apiClient = {
   },
 
   toggleMcpServer(
-    serverName: McpServerName,
+    serverName: string,
     enabled: boolean,
+    options?: { signal?: AbortSignal },
   ): Promise<McpServerToggleResponse> {
     return requestJson<McpServerToggleResponse>(
       `/api/mcp/servers/${encodeURIComponent(serverName)}/toggle`,
       {
         method: "POST",
         body: JSON.stringify({ enabled }),
+        signal: options?.signal,
       },
     );
+  },
+
+  createCustomMcpServer(
+    payload: CustomMcpServerCreateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<McpServerStatusItem> {
+    return requestJson<McpServerStatusItem>("/api/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    });
+  },
+
+  updateCustomMcpServer(
+    serverName: string,
+    payload: CustomMcpServerUpdateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<McpServerStatusItem> {
+    return requestJson<McpServerStatusItem>(
+      `/api/mcp/servers/${encodeURIComponent(serverName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+    );
+  },
+
+  deleteCustomMcpServer(
+    serverName: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<CustomMcpServerDeleteResponse> {
+    return requestJson<CustomMcpServerDeleteResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverName)}`,
+      {
+        method: "DELETE",
+        signal: options?.signal,
+      },
+    );
+  },
+
+  testMcpServer(
+    serverName: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<McpServerTestResponse> {
+    return requestJson<McpServerTestResponse>(
+      `/api/mcp/servers/${encodeURIComponent(serverName)}/test`,
+      {
+        method: "POST",
+        signal: options?.signal,
+      },
+    );
+  },
+
+  // -------------------------------------------------------------------------
+  // Runtime LLM Configuration (0-Second Hot Reload, Admin Only)
+  // -------------------------------------------------------------------------
+  getLlmConfig(options?: { signal?: AbortSignal }): Promise<LlmConfigResponse> {
+    return requestJson<LlmConfigResponse>("/api/llm/config", {
+      signal: options?.signal,
+    });
+  },
+
+  updateLlmConfig(
+    payload: LlmConfigUpdateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<LlmConfigResponse> {
+    return requestJson<LlmConfigResponse>("/api/llm/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    });
+  },
+
+  resetLlmConfig(options?: { signal?: AbortSignal }): Promise<LlmConfigResponse> {
+    return requestJson<LlmConfigResponse>("/api/llm/config/reset", {
+      method: "POST",
+      signal: options?.signal,
+    });
+  },
+
+  testLlmConfig(
+    payload?: LlmConfigTestRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<LlmConfigTestResponse> {
+    return requestJson<LlmConfigTestResponse>("/api/llm/config/test", {
+      method: "POST",
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal: options?.signal,
+    });
   },
 
   // -------------------------------------------------------------------------
