@@ -82,6 +82,29 @@ try {
         $env:IND_OPS_OFFLINE_FALLBACK = "true"
     }
 
+    # Enable continuous live telemetry stream by default for local interactive demos
+    if (-not $env:IND_OPS_LIVE_TELEMETRY) {
+        $env:IND_OPS_LIVE_TELEMETRY = "1"
+    }
+
+    # Stop any stale ind-ops-mas uvicorn process still holding the target port
+    try {
+        $ExistingConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($ExistingConns) {
+            $ListenerPids = $ExistingConns | Select-Object -ExpandProperty OwningProcess -Unique
+            foreach ($ProcId in $ListenerPids) {
+                $ProcInfo = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcId" -ErrorAction SilentlyContinue
+                if ($ProcInfo -and $ProcInfo.CommandLine -and $ProcInfo.CommandLine -match "ind_ops_mas\.api\.app") {
+                    Write-Host "[0/4] Stopping stale ind-ops-mas server on port $Port (PID $ProcId)..." -ForegroundColor Yellow
+                    Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
+                    Start-Sleep -Milliseconds 400
+                }
+            }
+        }
+    } catch {
+        # Ignore permission/cmdlet errors on restricted environments
+    }
+
     # 2. Seed reproducible MQTT fault-injection demo data
     Write-Host "[2/4] Initializing SQLite demo database with MQTT fault simulator..." -ForegroundColor Green
     $SeedArgs = @("scripts\seed_demo_data.py")
@@ -93,11 +116,24 @@ try {
         throw "Failed to seed demo database (exit code $LASTEXITCODE)."
     }
 
-    # 3. Check / build frontend static bundle
+    # 3. Check / build frontend static bundle (auto-rebuilds if frontend/src is newer than dist)
     $FrontendDir = Join-Path $RepoRoot "frontend"
     $FrontendDist = Join-Path $FrontendDir "dist\index.html"
     if (-not $SkipFrontendBuild) {
-        if (-not (Test-Path $FrontendDist)) {
+        $NeedsBuild = -not (Test-Path $FrontendDist)
+        if (-not $NeedsBuild) {
+            $DistTime = (Get-Item $FrontendDist).LastWriteTimeUtc
+            $SrcDir = Join-Path $FrontendDir "src"
+            if (Test-Path $SrcDir) {
+                $LatestSrc = Get-ChildItem -Path $SrcDir -Recurse -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTimeUtc -Descending |
+                    Select-Object -First 1
+                if ($LatestSrc -and $LatestSrc.LastWriteTimeUtc -gt $DistTime) {
+                    $NeedsBuild = $true
+                }
+            }
+        }
+        if ($NeedsBuild) {
             $NpmCmd = Get-Command npm -ErrorAction SilentlyContinue
             if ($null -ne $NpmCmd -and (Test-Path (Join-Path $FrontendDir "package.json"))) {
                 Write-Host "[3/4] Building React Web UI (frontend/dist)..." -ForegroundColor Green
@@ -116,7 +152,7 @@ try {
                 Write-Host "[3/4] npm not found; skipping frontend build (API-only mode)." -ForegroundColor Yellow
             }
         } else {
-            Write-Host "[3/4] Frontend bundle found: frontend/dist/index.html" -ForegroundColor Green
+            Write-Host "[3/4] Frontend bundle up to date: frontend/dist/index.html" -ForegroundColor Green
         }
     } else {
         Write-Host "[3/4] Skipped frontend build (-SkipFrontendBuild)." -ForegroundColor Yellow
@@ -129,6 +165,13 @@ try {
     Write-Host "  Web Console : $BaseUrl/" -ForegroundColor Cyan
     Write-Host "  Health Check: $BaseUrl/api/health" -ForegroundColor Cyan
     Write-Host "  OpenAPI Docs: $BaseUrl/docs" -ForegroundColor Cyan
+    $LiveInterval = if ($env:IND_OPS_LIVE_TELEMETRY_INTERVAL_SECONDS) { $env:IND_OPS_LIVE_TELEMETRY_INTERVAL_SECONDS } else { "2.5" }
+    $LiveCap = if ($env:IND_OPS_LIVE_TELEMETRY_MAX_RECORDS_PER_DEVICE) { $env:IND_OPS_LIVE_TELEMETRY_MAX_RECORDS_PER_DEVICE } else { "240" }
+    if ($env:IND_OPS_LIVE_TELEMETRY -match "^(1|true|yes|on)$") {
+        Write-Host "  Live Stream : ENABLED (${LiveInterval}s cadence, rolling cap ${LiveCap}/device, MQTT-first + local fallback)" -ForegroundColor Green
+    } else {
+        Write-Host "  Live Stream : DISABLED (IND_OPS_LIVE_TELEMETRY=$($env:IND_OPS_LIVE_TELEMETRY))" -ForegroundColor DarkGray
+    }
     if ($env:IND_OPS_LLM_API_KEY) {
         $LlmHost = "configured"
         if ($env:IND_OPS_LLM_API_BASE) {

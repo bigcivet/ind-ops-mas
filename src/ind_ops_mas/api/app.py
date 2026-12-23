@@ -22,6 +22,7 @@ from ind_ops_mas.api.runtime import ApiServiceError, build_runtime
 from ind_ops_mas.config import Settings
 from ind_ops_mas.contracts.agents import MaxStepsExceededError
 from ind_ops_mas.contracts.api import ApiErrorResponse
+from ind_ops_mas.mqtt.live_stream import LiveTelemetryStream
 
 _LOCAL_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:5173",
@@ -94,9 +95,30 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        stream: LiveTelemetryStream | None = None
+        if runtime.settings.live_telemetry:
+            stream = LiveTelemetryStream(
+                runtime.session_factory,
+                interval_seconds=runtime.settings.live_telemetry_interval_seconds,
+                max_records_per_device=runtime.settings.live_telemetry_max_records_per_device,
+                topic_prefix=runtime.settings.mqtt_topic_prefix,
+                mqtt_host=runtime.settings.mqtt_host,
+                mqtt_port=runtime.settings.mqtt_port,
+                mqtt_client_id=f"{runtime.settings.mqtt_client_id}-live",
+                mqtt_username=runtime.settings.mqtt_username,
+                mqtt_password=runtime.settings.mqtt_password,
+                on_mqtt_status_change=lambda connected: setattr(
+                    runtime, "mqtt_connected", connected
+                ),
+            )
+            runtime.live_stream = stream
+            stream.start()
         try:
             yield
         finally:
+            if stream is not None:
+                stream.stop()
+                runtime.live_stream = None
             runtime.engine.dispose()
 
     application = FastAPI(

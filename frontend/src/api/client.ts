@@ -36,6 +36,13 @@ export class ApiClientError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     headers: {
@@ -75,24 +82,27 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const apiClient = {
-  getHealth(): Promise<HealthResponse> {
-    return requestJson<HealthResponse>("/api/health");
+  getHealth(options?: { signal?: AbortSignal }): Promise<HealthResponse> {
+    return requestJson<HealthResponse>("/api/health", { signal: options?.signal });
   },
 
   listDevices(params?: {
     line_id?: string;
     status?: DeviceStatus;
+    signal?: AbortSignal;
   }): Promise<DeviceListResponse> {
     const qs = new URLSearchParams();
     if (params?.line_id) qs.set("line_id", params.line_id);
     if (params?.status) qs.set("status", params.status);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<DeviceListResponse>(`/api/devices${suffix}`);
+    return requestJson<DeviceListResponse>(`/api/devices${suffix}`, {
+      signal: params?.signal,
+    });
   },
 
   getDeviceTelemetry(
     deviceId: string,
-    params?: { limit?: number; only_anomalies?: boolean },
+    params?: { limit?: number; only_anomalies?: boolean; signal?: AbortSignal },
   ): Promise<DeviceTelemetryResponse> {
     const qs = new URLSearchParams();
     if (params?.limit) qs.set("limit", String(params.limit));
@@ -100,6 +110,7 @@ export const apiClient = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return requestJson<DeviceTelemetryResponse>(
       `/api/devices/${encodeURIComponent(deviceId)}/telemetry${suffix}`,
+      { signal: params?.signal },
     );
   },
 
@@ -108,6 +119,7 @@ export const apiClient = {
     line_id?: string;
     severity?: AlertSeverity;
     status?: AlertStatus;
+    signal?: AbortSignal;
   }): Promise<AlertListResponse> {
     const qs = new URLSearchParams();
     if (params?.device_id) qs.set("device_id", params.device_id);
@@ -115,7 +127,9 @@ export const apiClient = {
     if (params?.severity) qs.set("severity", params.severity);
     if (params?.status) qs.set("status", params.status);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<AlertListResponse>(`/api/alerts${suffix}`);
+    return requestJson<AlertListResponse>(`/api/alerts${suffix}`, {
+      signal: params?.signal,
+    });
   },
 
   collaborate(payload: CollaborationRequest): Promise<CollaborationResponse> {
@@ -125,8 +139,13 @@ export const apiClient = {
     });
   },
 
-  listAgentRuns(limit = 20): Promise<AgentRunListResponse> {
-    return requestJson<AgentRunListResponse>(`/api/agents/runs?limit=${limit}`);
+  listAgentRuns(
+    limit = 20,
+    options?: { signal?: AbortSignal },
+  ): Promise<AgentRunListResponse> {
+    return requestJson<AgentRunListResponse>(`/api/agents/runs?limit=${limit}`, {
+      signal: options?.signal,
+    });
   },
 
   getAgentRun(runId: string): Promise<AgentRunDetailResponse> {
@@ -135,9 +154,14 @@ export const apiClient = {
     );
   },
 
-  listApprovals(status?: ApprovalStatus): Promise<ApprovalListResponse> {
+  listApprovals(
+    status?: ApprovalStatus,
+    options?: { signal?: AbortSignal },
+  ): Promise<ApprovalListResponse> {
     const suffix = status ? `?status=${encodeURIComponent(status)}` : "";
-    return requestJson<ApprovalListResponse>(`/api/approvals${suffix}`);
+    return requestJson<ApprovalListResponse>(`/api/approvals${suffix}`, {
+      signal: options?.signal,
+    });
   },
 
   decideApproval(

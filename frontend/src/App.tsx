@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
@@ -9,7 +9,7 @@ import {
   Sun,
 } from "lucide-react";
 import { Toaster } from "sonner";
-import { apiClient } from "./api/client";
+import { apiClient, isAbortError } from "./api/client";
 import { ApprovalsView } from "./components/ApprovalsView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
@@ -48,26 +48,78 @@ export function App() {
     query: string;
   }>({ deviceId: "cnc-01", query: "" });
 
-  const refreshGlobalStatus = useCallback(async () => {
-    const [healthRes, approvalsRes] = await Promise.allSettled([
-      apiClient.getHealth(),
-      apiClient.listApprovals("pending"),
-    ]);
+  const globalSyncInFlightRef = useRef<boolean>(false);
 
-    if (healthRes.status === "fulfilled") {
-      setHealth(healthRes.value);
-      setHealthError(false);
-    } else {
-      setHealthError(true);
-    }
+  const refreshGlobalStatus = useCallback(async (signal?: AbortSignal) => {
+    if (globalSyncInFlightRef.current) return;
+    globalSyncInFlightRef.current = true;
+    try {
+      const [healthRes, approvalsRes] = await Promise.allSettled([
+        apiClient.getHealth({ signal }),
+        apiClient.listApprovals("pending", { signal }),
+      ]);
 
-    if (approvalsRes.status === "fulfilled") {
-      setPendingApprovals(approvalsRes.value.total);
+      if (signal?.aborted) return;
+
+      if (healthRes.status === "fulfilled") {
+        setHealth(healthRes.value);
+        setHealthError(false);
+      } else if (!isAbortError(healthRes.reason)) {
+        setHealthError(true);
+      }
+
+      if (approvalsRes.status === "fulfilled") {
+        setPendingApprovals(approvalsRes.value.total);
+      }
+    } finally {
+      globalSyncInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    void refreshGlobalStatus();
+    let disposed = false;
+    let activeController: AbortController | null = null;
+
+    const triggerSync = () => {
+      if (
+        disposed ||
+        globalSyncInFlightRef.current ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      const controller = new AbortController();
+      activeController = controller;
+      void refreshGlobalStatus(controller.signal).finally(() => {
+        if (activeController === controller) {
+          activeController = null;
+        }
+      });
+    };
+
+    // Initial mount fetch (runs immediately regardless of visibility)
+    const initController = new AbortController();
+    activeController = initController;
+    void refreshGlobalStatus(initController.signal).finally(() => {
+      if (activeController === initController) {
+        activeController = null;
+      }
+    });
+
+    const timerId = window.setInterval(triggerSync, 4500);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerSync();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      activeController?.abort();
+    };
   }, [refreshGlobalStatus]);
 
   const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {

@@ -27,7 +27,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ApiClientError, apiClient } from "../api/client";
+import { ApiClientError, apiClient, isAbortError } from "../api/client";
 import {
   computeFloatingCoords,
   isTriggerOutsideViewport,
@@ -248,13 +248,14 @@ export function CollaborationView({
     if (initialQuery) setQuery(initialQuery.slice(0, MAX_QUERY_LEN));
   }, [initialDeviceId, initialQuery]);
 
-  const loadWorkspaceData = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async (signal?: AbortSignal) => {
     setLoadingSummary(true);
     const [devRes, alertRes, runsRes] = await Promise.allSettled([
-      apiClient.listDevices(),
-      apiClient.listAlerts(),
-      apiClient.listAgentRuns(12),
+      apiClient.listDevices({ signal }),
+      apiClient.listAlerts({ signal }),
+      apiClient.listAgentRuns(12, { signal }),
     ]);
+    if (signal?.aborted) return;
     if (devRes.status === "fulfilled") setDevices(devRes.value.devices);
     if (alertRes.status === "fulfilled") setAlerts(alertRes.value.alerts);
     if (runsRes.status === "fulfilled") setRuns(runsRes.value.runs);
@@ -262,23 +263,90 @@ export function CollaborationView({
   }, []);
 
   useEffect(() => {
-    void loadWorkspaceData();
+    const controller = new AbortController();
+    void loadWorkspaceData(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [loadWorkspaceData]);
+
+  // Lightweight silent sync (4.5s) for bottom 3 live status summaries without disturbing composer/popovers
+  useEffect(() => {
+    let disposed = false;
+    let inFlight = false;
+    let activeController: AbortController | null = null;
+
+    const syncSummarySilently = async () => {
+      if (
+        disposed ||
+        inFlight ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      inFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const [devRes, alertRes] = await Promise.allSettled([
+          apiClient.listDevices({ signal: controller.signal }),
+          apiClient.listAlerts({ signal: controller.signal }),
+        ]);
+        if (disposed || controller.signal.aborted) return;
+        if (devRes.status === "fulfilled") setDevices(devRes.value.devices);
+        if (alertRes.status === "fulfilled") setAlerts(alertRes.value.alerts);
+      } catch (err) {
+        if (!isAbortError(err)) {
+          // Keep last known summary silently without interrupting user input
+        }
+      } finally {
+        if (activeController === controller) activeController = null;
+        inFlight = false;
+      }
+    };
+
+    const timerId = window.setInterval(() => {
+      void syncSummarySilently();
+    }, 4500);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void syncSummarySilently();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      activeController?.abort();
+    };
+  }, []);
+
+  // Stabilize GhostSelect options reference across live health-score updates
+  const deviceIdentityKey = useMemo(
+    () => devices.map((d) => `${d.device_id}\0${d.name}`).join("\n"),
+    [devices],
+  );
 
   const deviceOptions: GhostSelectOption[] = useMemo(() => {
     const base: GhostSelectOption[] = [{ value: "", label: "自动识别", sublabel: "全厂巡检" }];
-    if (devices.length === 0) {
+    if (!deviceIdentityKey) {
       return [...base, { value: "cnc-01", label: "cnc-01" }];
     }
     return [
       ...base,
-      ...devices.map((d) => ({
-        value: d.device_id,
-        label: d.device_id,
-        sublabel: d.name,
-      })),
+      ...deviceIdentityKey.split("\n").map((entry) => {
+        const [id, name] = entry.split("\0");
+        return {
+          value: id,
+          label: id,
+          sublabel: name,
+        };
+      }),
     ];
-  }, [devices]);
+  }, [deviceIdentityKey]);
 
   const modeOptions: GhostSelectOption[] = useMemo(
     () => [
