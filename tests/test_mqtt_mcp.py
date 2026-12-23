@@ -347,7 +347,7 @@ def test_telemetry_mcp_tools_and_isolation_anomaly_detection(tmp_path: Path) -> 
 
         # 4. Statistical / isolation-style outlier detection even below hard threshold
         with session_factory() as session:
-            base = datetime(2026, 12, 22, 15, 0, 0, tzinfo=timezone.utc)
+            base = datetime.now(timezone.utc) + timedelta(minutes=10)
             # Clear motor-01 records and insert 8 tight baseline points + 1 sharp sub-threshold jump
             for idx in range(8):
                 session.add(
