@@ -30,6 +30,11 @@ from ind_ops_mas.contracts.mcp_tools import (
     SopDocChunk,
     TelemetryPoint,
 )
+from ind_ops_mas.security import UserRole
+
+USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
+MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
+DeviceProtocol = Literal["mqtt", "http"]
 
 # Frozen REST endpoint map shared between backend FastAPI and frontend Web UI.
 API_ROUTES: Final[dict[str, tuple[str, str]]] = {
@@ -84,7 +89,7 @@ class HealthResponse(BaseModel):
 
 
 class DeviceItem(BaseModel):
-    """Device record returned by ``GET /api/devices``."""
+    """Device record returned by ``GET /api/devices`` (never leaks ``ingest_token``)."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -93,9 +98,14 @@ class DeviceItem(BaseModel):
     line_id: str = Field(pattern=LINE_ID_PATTERN)
     device_type: str
     status: DeviceStatus
+    protocol: DeviceProtocol = "mqtt"
+    mqtt_topic: str | None = None
+    simulator_enabled: bool = True
     temp_threshold: float
     vibration_threshold: float
     current_threshold: float
+    rpm_min_threshold: float | None = None
+    rpm_max_threshold: float | None = None
     latest_health_score: float | None = Field(default=None, ge=0.0, le=100.0)
     updated_at: datetime
 
@@ -322,8 +332,315 @@ class McpServerToggleResponse(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+# ---------------------------------------------------------------------------
+# Extended Contracts: Auth/RBAC, Production Lines, Custom Devices & Unified Ingest
+# ---------------------------------------------------------------------------
+
+
+class UserItem(BaseModel):
+    """Public user account view (never exposes ``password_hash``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=3, max_length=64)
+    username: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=1, max_length=128)
+    role: UserRole
+    is_active: bool = True
+    created_at: datetime
+
+
+class LoginRequest(BaseModel):
+    """Request body for ``POST /api/auth/login``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class LoginResponse(BaseModel):
+    """Response body for ``POST /api/auth/login``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=16, max_length=256)
+    expires_at: datetime
+    user: UserItem
+    permissions: list[str] = Field(default_factory=list)
+
+
+class LogoutResponse(BaseModel):
+    """Response body for ``POST /api/auth/logout``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    message: str = "Logged out."
+
+
+class AuthMeResponse(BaseModel):
+    """Response body for ``GET /api/auth/me``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    auth_required: bool
+    authenticated: bool
+    user: UserItem | None = None
+    permissions: list[str] = Field(default_factory=list)
+
+
+class UserListResponse(BaseModel):
+    """Response body for ``GET /api/users``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    users: list[UserItem] = Field(default_factory=list)
+    total: int = Field(ge=0)
+
+
+class UserCreateRequest(BaseModel):
+    """Request body for ``POST /api/users``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    username: str = Field(pattern=USERNAME_PATTERN)
+    display_name: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=6, max_length=128)
+    role: UserRole = UserRole.VIEWER
+    is_active: bool = True
+
+
+class UserUpdateRequest(BaseModel):
+    """Request body for ``PATCH /api/users/{user_id}``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    role: UserRole | None = None
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=6, max_length=128)
+
+
+class UserDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/users/{user_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    deleted_user_id: str
+
+
+class ProductionLineItem(BaseModel):
+    """Production line summary returned by ``GET /api/lines``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    line_id: str = Field(pattern=LINE_ID_PATTERN)
+    name: str = Field(min_length=1, max_length=128)
+    description: str = ""
+    location: str = ""
+    created_at: datetime
+    device_count: int = Field(default=0, ge=0)
+    online_count: int = Field(default=0, ge=0)
+    alert_count: int = Field(default=0, ge=0)
+    fault_count: int = Field(default=0, ge=0)
+
+
+class ProductionLineListResponse(BaseModel):
+    """Response body for ``GET /api/lines``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lines: list[ProductionLineItem] = Field(default_factory=list)
+    total: int = Field(ge=0)
+
+
+class ProductionLineCreateRequest(BaseModel):
+    """Request body for ``POST /api/lines``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    line_id: str = Field(pattern=LINE_ID_PATTERN)
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(default="", max_length=1000)
+    location: str = Field(default="", max_length=128)
+
+
+class ProductionLineDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/lines/{line_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    deleted_line_id: str
+
+
+class DeviceCreateRequest(BaseModel):
+    """Request body for ``POST /api/devices``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    name: str = Field(min_length=1, max_length=128)
+    line_id: str = Field(pattern=LINE_ID_PATTERN)
+    device_type: str = Field(min_length=1, max_length=64)
+    status: DeviceStatus = DeviceStatus.RUNNING
+    protocol: DeviceProtocol = "mqtt"
+    simulator_enabled: bool = True
+    mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
+    temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
+    vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
+    current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
+    rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
+    rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+
+    @model_validator(mode="after")
+    def _validate_rpm_range_and_topic(self) -> DeviceCreateRequest:
+        if (
+            self.rpm_min_threshold is not None
+            and self.rpm_max_threshold is not None
+            and self.rpm_min_threshold >= self.rpm_max_threshold
+        ):
+            raise ValueError("rpm_min_threshold must be strictly less than rpm_max_threshold.")
+        if self.mqtt_topic is not None and ("+" in self.mqtt_topic or "#" in self.mqtt_topic):
+            raise ValueError("mqtt_topic must not contain MQTT wildcards '+' or '#'.")
+        return self
+
+
+class DeviceUpdateRequest(BaseModel):
+    """Request body for ``PATCH /api/devices/{device_id}``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    line_id: str | None = Field(default=None, pattern=LINE_ID_PATTERN)
+    device_type: str | None = Field(default=None, min_length=1, max_length=64)
+    status: DeviceStatus | None = None
+    protocol: DeviceProtocol | None = None
+    simulator_enabled: bool | None = None
+    mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
+    temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
+    vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
+    current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
+    rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
+    rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+
+    @model_validator(mode="after")
+    def _validate_topic_and_range(self) -> DeviceUpdateRequest:
+        if (
+            self.rpm_min_threshold is not None
+            and self.rpm_max_threshold is not None
+            and self.rpm_min_threshold >= self.rpm_max_threshold
+        ):
+            raise ValueError("rpm_min_threshold must be strictly less than rpm_max_threshold.")
+        if self.mqtt_topic is not None and ("+" in self.mqtt_topic or "#" in self.mqtt_topic):
+            raise ValueError("mqtt_topic must not contain MQTT wildcards '+' or '#'.")
+        return self
+
+
+class DeviceConnectionResponse(BaseModel):
+    """Protocol connection credentials & ready-to-run push examples for a device."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    line_id: str = Field(pattern=LINE_ID_PATTERN)
+    protocol: DeviceProtocol
+    http_ingest_url: str
+    ingest_token: str
+    mqtt_host: str
+    mqtt_port: int
+    mqtt_topic: str
+    curl_example: str
+    python_http_example: str
+    mqtt_example: str
+
+
+class DeviceCreatedResponse(BaseModel):
+    """Response body for ``POST /api/devices``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device: DeviceItem
+    ingest_token: str
+    connection: DeviceConnectionResponse
+
+
+class DeviceDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/devices/{device_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    deleted_device_id: str
+
+
+class DeviceTokenRotateResponse(BaseModel):
+    """Response body for ``POST /api/devices/{device_id}/rotate-token``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    ingest_token: str
+    rotated_at: datetime = Field(default_factory=utc_now)
+
+
+class HttpTelemetryIngestRequest(BaseModel):
+    """Request body for ``POST /api/ingest/http/{device_id}``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    temperature: float = Field(ge=-40.0, le=250.0)
+    vibration: float = Field(ge=0.0, le=100.0)
+    current: float = Field(ge=0.0, le=500.0)
+    rpm: float = Field(ge=0.0, le=30000.0)
+    timestamp: datetime | None = None
+    status_hint: DeviceStatus | None = None
+    extra: dict[str, Any] | None = None
+
+
+class HttpTelemetryIngestResponse(BaseModel):
+    """Response body for ``POST /api/ingest/http/{device_id}``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    ok: Literal[True] = True
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    line_id: str = Field(pattern=LINE_ID_PATTERN)
+    telemetry_record_id: int
+    health_score: float = Field(ge=0.0, le=100.0)
+    is_anomaly: bool
+    alerts_created: list[str] = Field(default_factory=list)
+    alerts_updated: list[str] = Field(default_factory=list)
+    device_status: DeviceStatus
+    ts: datetime
+
+
+class IngestStatusResponse(BaseModel):
+    """Response body for ``GET /api/ingest/status``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    broker_mode: Literal["embedded", "external", "disabled"]
+    mqtt_host: str
+    mqtt_port: int
+    mqtt_connected: bool
+    mqtt_subscriber_active: bool
+    live_stream_running: bool
+    mqtt_messages_ingested: int = Field(ge=0)
+    http_messages_ingested: int = Field(ge=0)
+    active_simulated_devices: int = Field(ge=0)
+    mqtt_devices: int = Field(ge=0)
+    http_devices: int = Field(ge=0)
+    last_mqtt_ingest_at: datetime | None = None
+    last_http_ingest_at: datetime | None = None
+
+
 __all__ = [
     "API_ROUTES",
+    "MQTT_TOPIC_PATTERN",
+    "USERNAME_PATTERN",
     "AgentRunDetailResponse",
     "AgentRunListResponse",
     "AgentRunSummary",
@@ -334,14 +651,38 @@ __all__ = [
     "ApprovalDecisionResponse",
     "ApprovalItem",
     "ApprovalListResponse",
+    "AuthMeResponse",
     "CollaborationRequest",
     "CollaborationResponse",
+    "DeviceConnectionResponse",
+    "DeviceCreateRequest",
+    "DeviceCreatedResponse",
+    "DeviceDeleteResponse",
     "DeviceItem",
     "DeviceListResponse",
+    "DeviceProtocol",
     "DeviceTelemetryResponse",
+    "DeviceTokenRotateResponse",
+    "DeviceUpdateRequest",
     "HealthResponse",
+    "HttpTelemetryIngestRequest",
+    "HttpTelemetryIngestResponse",
+    "IngestStatusResponse",
+    "LoginRequest",
+    "LoginResponse",
+    "LogoutResponse",
     "McpServerListResponse",
     "McpServerStatusItem",
     "McpServerToggleRequest",
     "McpServerToggleResponse",
+    "ProductionLineCreateRequest",
+    "ProductionLineDeleteResponse",
+    "ProductionLineItem",
+    "ProductionLineListResponse",
+    "UserCreateRequest",
+    "UserDeleteResponse",
+    "UserItem",
+    "UserListResponse",
+    "UserRole",
+    "UserUpdateRequest",
 ]

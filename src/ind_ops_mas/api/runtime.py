@@ -62,8 +62,9 @@ from ind_ops_mas.db.models import (
     TelemetryRecord,
     Workorder,
 )
-from ind_ops_mas.db.seed import seed_sample_devices
+from ind_ops_mas.db.seed import seed_default_users, seed_sample_devices
 from ind_ops_mas.db.session import get_session_factory, init_db
+from ind_ops_mas.mqtt.live_stream import IngestStats
 
 logger = logging.getLogger(__name__)
 
@@ -1294,6 +1295,9 @@ class ApiRuntime:
         orchestrator: Any,
         mqtt_connected: bool = False,
         live_stream: Any | None = None,
+        ingest_stats: IngestStats | None = None,
+        embedded_broker: Any | None = None,
+        mqtt_subscriber: Any | None = None,
     ) -> None:
         self.engine = engine
         self.session_factory = session_factory
@@ -1302,6 +1306,13 @@ class ApiRuntime:
         self.orchestrator = orchestrator
         self.mqtt_connected = mqtt_connected
         self.live_stream = live_stream
+        self.ingest_stats = ingest_stats or IngestStats(
+            broker_mode="disabled",
+            mqtt_host=settings.mqtt_host,
+            mqtt_port=settings.mqtt_port,
+        )
+        self.embedded_broker = embedded_broker
+        self.mqtt_subscriber = mqtt_subscriber
 
     def check_db_ok(self) -> bool:
         try:
@@ -1669,6 +1680,7 @@ def build_runtime(
             seed_initial_demo_data(session)
         else:
             seed_sample_devices(session)
+        seed_default_users(session, settings=cfg)
 
     if mcp_manager is None:
         resolved_mcp: McpManagerProtocol = _try_build_stage3_mcp_manager(session_factory, cfg)

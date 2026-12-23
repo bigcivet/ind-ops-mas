@@ -1,20 +1,26 @@
-"""Continuous background industrial telemetry stream with MQTT-first + local fallback.
+"""Unified protocol background telemetry stream (MQTT 3.1.1 + HTTP Push) & rolling pruning.
 
 Generates smooth, physics-inspired sensor micro-fluctuations (temperature, vibration,
-current, RPM) for all registered devices on a steady cadence, routes through a local
-MQTT broker when available (automatically falling back to the identical in-process
-SQLite ingestion pipeline when no broker is running), deduplicates active alerts, and
-enforces a bounded per-device rolling window on ``telemetry_records``.
+current, RPM) for devices with ``simulator_enabled=True`` on a steady cadence,
+dispatches each simulated device through its configured real transport protocol
+(standard MQTT 3.1.1 PUBLISH or authenticated HTTP POST ``/api/ingest/http/{device_id}``),
+deduplicates active alerts, and enforces a bounded per-device rolling window on
+``telemetry_records``.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 import random
 import socket
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -31,6 +37,7 @@ from ind_ops_mas.contracts.mqtt import (
     build_mqtt_topic,
 )
 from ind_ops_mas.db.models import Device, TelemetryRecord
+from ind_ops_mas.mqtt.broker import SimpleMqttClient
 from ind_ops_mas.mqtt.ingestor import (
     MqttTelemetryIngestor,
     compute_health_and_anomaly,
@@ -47,6 +54,7 @@ DEFAULT_LIVE_INTERVAL_SECONDS: Final[float] = 2.5
 DEFAULT_MAX_RECORDS_PER_DEVICE: Final[int] = 240
 _BROKER_PROBE_TIMEOUT_SECONDS: Final[float] = 0.25
 _BROKER_REPROBE_INTERVAL_SECONDS: Final[float] = 60.0
+_HTTP_PROBE_RECHECK_SECONDS: Final[float] = 15.0
 
 DEFAULT_LIVE_FAULT_SCENARIOS: Final[dict[str, FaultScenario]] = {
     "cnc-01": FaultScenario.OVERHEAT,
@@ -68,6 +76,8 @@ class LiveTickReport:
     alerts_created: int
     alerts_updated: int
     records_pruned: int
+    mqtt_published: int = 0
+    http_pushed: int = 0
 
 
 @dataclass
@@ -80,6 +90,160 @@ class _DeviceLiveState:
     rpm: float
     phase: float
     omega: float
+
+
+class IngestStats:
+    """Thread-safe counters and status metadata for the unified HTTP/MQTT data plane."""
+
+    def __init__(
+        self,
+        *,
+        broker_mode: str = "disabled",
+        mqtt_host: str = "127.0.0.1",
+        mqtt_port: int = 1883,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._broker_mode = broker_mode
+        self._mqtt_host = mqtt_host
+        self._mqtt_port = int(mqtt_port)
+        self._mqtt_connected = False
+        self._mqtt_subscriber_active = False
+        self._mqtt_messages_ingested = 0
+        self._http_messages_ingested = 0
+        self._last_mqtt_ingest_at: datetime | None = None
+        self._last_http_ingest_at: datetime | None = None
+
+    def set_broker_info(
+        self,
+        *,
+        broker_mode: str,
+        mqtt_host: str | None = None,
+        mqtt_port: int | None = None,
+    ) -> None:
+        with self._lock:
+            self._broker_mode = broker_mode
+            if mqtt_host is not None:
+                self._mqtt_host = mqtt_host
+            if mqtt_port is not None:
+                self._mqtt_port = int(mqtt_port)
+
+    def set_mqtt_status(self, *, connected: bool, subscriber_active: bool | None = None) -> None:
+        with self._lock:
+            self._mqtt_connected = bool(connected)
+            if subscriber_active is not None:
+                self._mqtt_subscriber_active = bool(subscriber_active)
+
+    def record_mqtt_ingest(self, count: int = 1) -> None:
+        with self._lock:
+            self._mqtt_messages_ingested += count
+            self._last_mqtt_ingest_at = utc_now()
+
+    def record_http_ingest(self, count: int = 1) -> None:
+        with self._lock:
+            self._http_messages_ingested += count
+            self._last_http_ingest_at = utc_now()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "broker_mode": self._broker_mode,
+                "mqtt_host": self._mqtt_host,
+                "mqtt_port": self._mqtt_port,
+                "mqtt_connected": self._mqtt_connected,
+                "mqtt_subscriber_active": self._mqtt_subscriber_active,
+                "mqtt_messages_ingested": self._mqtt_messages_ingested,
+                "http_messages_ingested": self._http_messages_ingested,
+                "last_mqtt_ingest_at": self._last_mqtt_ingest_at,
+                "last_http_ingest_at": self._last_http_ingest_at,
+            }
+
+
+class MqttBrokerIngestSubscriber:
+    """Persistent pure-Python MQTT 3.1.1 subscriber feeding all incoming messages into SQLite."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        host: str = "127.0.0.1",
+        port: int = 1883,
+        topic_prefix: str = MQTT_TOPIC_PREFIX,
+        client_id: str = "ind-ops-mas-ingestor-sub",
+        username: str = "",
+        password: str = "",
+        max_records_per_device: int = DEFAULT_MAX_RECORDS_PER_DEVICE,
+        ingest_stats: IngestStats | None = None,
+        on_status_change: Callable[[bool], None] | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._host = host
+        self._port = int(port)
+        self._topic_prefix = topic_prefix
+        self._max_records_per_device = max(1, int(max_records_per_device))
+        self._ingest_stats = ingest_stats
+        self._on_status_change = on_status_change
+        self._ingestor = MqttTelemetryIngestor(session_factory, topic_prefix=topic_prefix)
+        self._ingest_lock = threading.Lock()
+        self._client = SimpleMqttClient(
+            client_id=client_id,
+            username=username,
+            password=password,
+            on_message=self._handle_message,
+        )
+
+    @property
+    def is_connected(self) -> bool:
+        return self._client.is_connected
+
+    def _handle_message(self, topic: str, payload: bytes) -> None:
+        try:
+            with self._ingest_lock:
+                res = self._ingestor.ingest_to_db(topic, payload)
+                with self._session_factory() as session:
+                    prune_telemetry_history(
+                        session,
+                        [res.device_id],
+                        max_records_per_device=self._max_records_per_device,
+                    )
+                    session.commit()
+                if self._ingest_stats is not None:
+                    self._ingest_stats.record_mqtt_ingest(1)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MQTT ingest subscriber rejected message on %s: %s", topic, exc)
+
+    def start(self, *, timeout: float = 3.0) -> bool:
+        try:
+            self._client.connect(self._host, self._port, timeout=timeout)
+            self._client.subscribe("#", qos=1, timeout=timeout)
+            if self._ingest_stats is not None:
+                self._ingest_stats.set_mqtt_status(connected=True, subscriber_active=True)
+            if self._on_status_change is not None:
+                self._on_status_change(True)
+            logger.info(
+                "MqttBrokerIngestSubscriber connected to %s:%d (subscribed to '#').",
+                self._host,
+                self._port,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "MqttBrokerIngestSubscriber failed to connect to %s:%d: %s",
+                self._host,
+                self._port,
+                exc,
+            )
+            self.stop()
+            return False
+
+    def stop(self) -> None:
+        self._client.disconnect()
+        if self._ingest_stats is not None:
+            self._ingest_stats.set_mqtt_status(connected=False, subscriber_active=False)
+        if self._on_status_change is not None:
+            try:
+                self._on_status_change(False)
+            except Exception:
+                logger.debug("Ignoring on_status_change error during subscriber stop", exc_info=True)
 
 
 def prune_telemetry_history(
@@ -131,7 +295,7 @@ def _probe_tcp_broker(host: str, port: int, timeout: float = _BROKER_PROBE_TIMEO
 
 
 class LiveTelemetryStream:
-    """Background live telemetry generator & ingestor with MQTT-first local fallback."""
+    """Background live telemetry generator & unified protocol publisher (MQTT + HTTP)."""
 
     def __init__(
         self,
@@ -148,6 +312,11 @@ class LiveTelemetryStream:
         fault_scenarios: Mapping[str, FaultScenario | str] | None = None,
         seed: int | None = None,
         on_mqtt_status_change: Callable[[bool], None] | None = None,
+        http_base_url: str | None = None,
+        http_sender: Callable[[str, str, dict[str, Any]], bool] | None = None,
+        asgi_app: Any | None = None,
+        ingest_stats: IngestStats | None = None,
+        manage_mqtt_subscriber: bool = True,
     ) -> None:
         if not math.isfinite(interval_seconds) or interval_seconds <= 0:
             raise ValueError("interval_seconds must be a finite number > 0.")
@@ -164,6 +333,11 @@ class LiveTelemetryStream:
         self._mqtt_username = mqtt_username
         self._mqtt_password = mqtt_password
         self._on_mqtt_status_change = on_mqtt_status_change
+        self._http_base_url = http_base_url.rstrip("/") if http_base_url else None
+        self._http_sender = http_sender
+        self._asgi_app = asgi_app
+        self._ingest_stats = ingest_stats
+        self._manage_mqtt_subscriber = manage_mqtt_subscriber
 
         raw_faults = (
             DEFAULT_LIVE_FAULT_SCENARIOS if fault_scenarios is None else fault_scenarios
@@ -189,8 +363,12 @@ class LiveTelemetryStream:
         self._mqtt_connected = False
         self._pub_client: Any = None
         self._sub_client: Any = None
+        self._simple_pub: SimpleMqttClient | None = None
+        self._simple_sub: MqttBrokerIngestSubscriber | None = None
         self._last_broker_probe_monotonic: float | None = None
         self._broker_ingested_lock = threading.Lock()
+        self._http_tcp_available: bool | None = None
+        self._last_http_probe_monotonic: float | None = None
 
     @property
     def is_running(self) -> bool:
@@ -199,7 +377,7 @@ class LiveTelemetryStream:
 
     @property
     def mqtt_connected(self) -> bool:
-        """Return True when publishing/subscribing through an external MQTT broker."""
+        """Return True when publishing/subscribing through an MQTT broker."""
         return self._mqtt_connected
 
     @property
@@ -248,12 +426,23 @@ class LiveTelemetryStream:
             client = getattr(self, attr, None)
             setattr(self, attr, None)
             self._close_mqtt_client(client)
+        if self._simple_pub is not None:
+            self._simple_pub.disconnect()
+            self._simple_pub = None
+        if self._simple_sub is not None:
+            self._simple_sub.stop()
+            self._simple_sub = None
         self._set_mqtt_connected(False)
 
     def _try_connect_mqtt_broker(self, *, force: bool = False) -> bool:
-        """Attempt to establish persistent pub/sub clients if a local MQTT broker is up."""
-        if self._mqtt_connected and self._pub_client is not None and self._sub_client is not None:
-            return True
+        """Attempt to establish persistent MQTT client(s) when a broker is reachable."""
+        if self._mqtt_connected:
+            if self._pub_client is not None and (
+                not self._manage_mqtt_subscriber or self._sub_client is not None
+            ):
+                return True
+            if self._simple_pub is not None and self._simple_pub.is_connected:
+                return True
 
         now_mono = time.monotonic()
         if (
@@ -264,71 +453,208 @@ class LiveTelemetryStream:
             return False
         self._last_broker_probe_monotonic = now_mono
 
-        try:
-            import paho.mqtt.client as mqtt_client  # type: ignore[import-not-found]
-        except ImportError:
-            self._set_mqtt_connected(False)
-            return False
-
         if not _probe_tcp_broker(self._mqtt_host, self._mqtt_port):
             self._set_mqtt_connected(False)
             return False
 
-        self._disconnect_mqtt_clients()
-        sub: Any = None
-        pub: Any = None
+        # Prefer paho-mqtt when installed (also preserves existing unit test monkeypatches)
+        paho_mod: Any = None
         try:
-            sub = self._build_mqtt_client(mqtt_client, f"{self._mqtt_client_id}-sub")
-            pub = self._build_mqtt_client(mqtt_client, f"{self._mqtt_client_id}-pub")
-            if self._mqtt_username:
-                sub.username_pw_set(self._mqtt_username, self._mqtt_password)
-                pub.username_pw_set(self._mqtt_username, self._mqtt_password)
+            import paho.mqtt.client as mqtt_client  # type: ignore[import-not-found]
 
-            def _on_message(_client: Any, _userdata: Any, msg: Any) -> None:
-                try:
-                    with self._broker_ingested_lock:
-                        res = self._ingestor.ingest_to_db(msg.topic, msg.payload)
-                        with self._session_factory() as session:
-                            prune_telemetry_history(
-                                session,
-                                [res.device_id],
-                                max_records_per_device=self._max_records_per_device,
-                            )
-                            session.commit()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("MQTT subscriber failed to ingest %s: %s", msg.topic, exc)
+            paho_mod = mqtt_client
+        except ImportError:
+            paho_mod = None
 
-            sub.on_message = _on_message
-            sub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
-            sub.subscribe(f"{self._topic_prefix}/+/device/+/+")
-            sub.loop_start()
-            self._sub_client = sub
+        if paho_mod is not None:
+            self._disconnect_mqtt_clients()
+            sub: Any = None
+            pub: Any = None
+            try:
+                if self._manage_mqtt_subscriber:
+                    sub = self._build_mqtt_client(paho_mod, f"{self._mqtt_client_id}-sub")
+                    if self._mqtt_username:
+                        sub.username_pw_set(self._mqtt_username, self._mqtt_password)
 
-            pub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
-            pub.loop_start()
-            self._pub_client = pub
+                    def _on_message(_client: Any, _userdata: Any, msg: Any) -> None:
+                        try:
+                            with self._broker_ingested_lock:
+                                res = self._ingestor.ingest_to_db(msg.topic, msg.payload)
+                                with self._session_factory() as session:
+                                    prune_telemetry_history(
+                                        session,
+                                        [res.device_id],
+                                        max_records_per_device=self._max_records_per_device,
+                                    )
+                                    session.commit()
+                                if self._ingest_stats is not None:
+                                    self._ingest_stats.record_mqtt_ingest(1)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("MQTT subscriber failed to ingest %s: %s", msg.topic, exc)
 
+                    sub.on_message = _on_message
+                    sub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
+                    sub.subscribe("#")
+                    sub.loop_start()
+                    self._sub_client = sub
+
+                pub = self._build_mqtt_client(paho_mod, f"{self._mqtt_client_id}-pub")
+                if self._mqtt_username:
+                    pub.username_pw_set(self._mqtt_username, self._mqtt_password)
+                pub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
+                pub.loop_start()
+                self._pub_client = pub
+
+                self._set_mqtt_connected(True)
+                logger.info(
+                    "LiveTelemetryStream connected to MQTT broker %s:%d via paho-mqtt.",
+                    self._mqtt_host,
+                    self._mqtt_port,
+                )
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.info(
+                    "MQTT broker %s:%d unavailable via paho-mqtt (%s).",
+                    self._mqtt_host,
+                    self._mqtt_port,
+                    exc,
+                )
+                if self._sub_client is not sub:
+                    self._close_mqtt_client(sub)
+                if self._pub_client is not pub:
+                    self._close_mqtt_client(pub)
+                self._disconnect_mqtt_clients()
+                return False
+
+        # Pure-Python MQTT 3.1.1 client path (zero third-party dependencies)
+        self._disconnect_mqtt_clients()
+        simple_sub: MqttBrokerIngestSubscriber | None = None
+        simple_pub: SimpleMqttClient | None = None
+        try:
+            if self._manage_mqtt_subscriber:
+                simple_sub = MqttBrokerIngestSubscriber(
+                    self._session_factory,
+                    host=self._mqtt_host,
+                    port=self._mqtt_port,
+                    topic_prefix=self._topic_prefix,
+                    client_id=f"{self._mqtt_client_id}-sub",
+                    username=self._mqtt_username,
+                    password=self._mqtt_password,
+                    max_records_per_device=self._max_records_per_device,
+                    ingest_stats=self._ingest_stats,
+                )
+                if not simple_sub.start(timeout=2.5):
+                    raise ConnectionError("Simple MQTT subscriber failed to connect.")
+                self._simple_sub = simple_sub
+
+            simple_pub = SimpleMqttClient(
+                client_id=f"{self._mqtt_client_id}-pub",
+                username=self._mqtt_username,
+                password=self._mqtt_password,
+            )
+            simple_pub.connect(self._mqtt_host, self._mqtt_port, timeout=2.5)
+            self._simple_pub = simple_pub
             self._set_mqtt_connected(True)
             logger.info(
-                "LiveTelemetryStream connected to MQTT broker %s:%d (topic prefix=%s).",
+                "LiveTelemetryStream connected to MQTT broker %s:%d via pure-Python MQTT 3.1.1.",
                 self._mqtt_host,
                 self._mqtt_port,
-                self._topic_prefix,
             )
             return True
         except Exception as exc:  # noqa: BLE001
             logger.info(
-                "MQTT broker %s:%d unavailable (%s); using local direct ingestion fallback.",
+                "MQTT broker %s:%d unavailable (%s); falling back when needed.",
                 self._mqtt_host,
                 self._mqtt_port,
                 exc,
             )
-            if self._sub_client is not sub:
-                self._close_mqtt_client(sub)
-            if self._pub_client is not pub:
-                self._close_mqtt_client(pub)
+            if simple_sub is not None:
+                simple_sub.stop()
+            if simple_pub is not None:
+                simple_pub.disconnect()
             self._disconnect_mqtt_clients()
             return False
+
+    def _publish_mqtt_message(self, topic: str, payload_json: str) -> None:
+        if self._pub_client is not None:
+            info: Any = self._pub_client.publish(topic, payload_json, qos=1)
+            info.wait_for_publish(timeout=1.5)
+            return
+        if self._simple_pub is not None and self._simple_pub.is_connected:
+            self._simple_pub.publish(topic, payload_json, qos=1, timeout=1.5)
+            return
+        raise ConnectionError("No active MQTT publisher client.")
+
+    def _is_http_base_reachable(self) -> bool:
+        if not self._http_base_url:
+            return False
+        now_mono = time.monotonic()
+        if (
+            self._http_tcp_available is not None
+            and self._last_http_probe_monotonic is not None
+            and (now_mono - self._last_http_probe_monotonic) < _HTTP_PROBE_RECHECK_SECONDS
+        ):
+            return self._http_tcp_available
+        self._last_http_probe_monotonic = now_mono
+        parsed = urllib.parse.urlparse(self._http_base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._http_tcp_available = _probe_tcp_broker(host, port, timeout=0.2)
+        return self._http_tcp_available
+
+    def _send_http_telemetry(
+        self,
+        device_id: str,
+        ingest_token: str,
+        body: dict[str, Any],
+    ) -> bool:
+        """Push telemetry via real HTTP POST ``/api/ingest/http/{device_id}``."""
+        if self._http_sender is not None:
+            return bool(self._http_sender(device_id, ingest_token, body))
+
+        if self._http_base_url and self._is_http_base_reachable():
+            url = f"{self._http_base_url}/api/ingest/http/{urllib.parse.quote(device_id, safe='')}"
+            encoded = json.dumps(body).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=encoded,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Device-Token": ingest_token,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    return 200 <= int(resp.status) < 300
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                logger.warning("HTTP telemetry push failed for %s (%s).", device_id, exc)
+                self._http_tcp_available = False
+
+        if self._asgi_app is not None:
+            try:
+                import httpx
+
+                async def _post_asgi() -> int:
+                    transport = httpx.ASGITransport(app=self._asgi_app)
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://127.0.0.1",
+                    ) as client:
+                        resp = await client.post(
+                            f"/api/ingest/http/{device_id}",
+                            json=body,
+                            headers={"X-Device-Token": ingest_token},
+                        )
+                        return resp.status_code
+
+                status_code = asyncio.run(_post_asgi())
+                return 200 <= status_code < 300
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("In-process ASGI HTTP push failed for %s: %s", device_id, exc)
+                return False
+
+        return False
 
     def _ensure_device_state(
         self,
@@ -398,7 +724,6 @@ class LiveTelemetryStream:
         scenario = self._fault_scenarios.get(device.device_id, FaultScenario.NORMAL)
 
         if scenario == FaultScenario.OVERHEAT:
-            # Oscillates realistically in thermal stress zone above temp_threshold
             temp_t = profile.temp_threshold * (1.11 + 0.045 * wave + 0.025 * slow_wave)
             vib_t = profile.vibration_threshold * (0.96 + 0.11 * wave + 0.05 * slow_wave)
             curr_t = profile.current_threshold * (0.91 + 0.05 * wave)
@@ -406,7 +731,6 @@ class LiveTelemetryStream:
             return temp_t, vib_t, curr_t, rpm_t, DeviceStatus.RUNNING
 
         if scenario == FaultScenario.BEARING_VIBRATION:
-            # Elevated bearing vibration wave above vibration_threshold + mild thermal rise
             temp_t = profile.temp_threshold * (0.93 + 0.04 * slow_wave + 0.02 * wave)
             vib_t = profile.vibration_threshold * (1.22 + 0.16 * wave + 0.07 * slow_wave)
             curr_t = profile.current_threshold * (0.82 + 0.05 * wave)
@@ -414,7 +738,6 @@ class LiveTelemetryStream:
             return temp_t, vib_t, curr_t, rpm_t, DeviceStatus.RUNNING
 
         if scenario == FaultScenario.OVERCURRENT:
-            # Drive motor overload current wave above current_threshold + warm winding + slight drag
             temp_t = profile.temp_threshold * (0.95 + 0.04 * slow_wave + 0.015 * wave)
             vib_t = profile.vibration_threshold * (0.72 + 0.09 * wave)
             curr_t = profile.current_threshold * (1.14 + 0.08 * wave + 0.04 * slow_wave)
@@ -422,22 +745,26 @@ class LiveTelemetryStream:
             return temp_t, vib_t, curr_t, rpm_t, DeviceStatus.RUNNING
 
         if scenario == FaultScenario.RPM_DROP:
-            # Conveyor slip / stall oscillation below 55% nominal RPM + elevated torque current
             temp_t = profile.temp_threshold * (0.84 + 0.04 * slow_wave)
             vib_t = profile.vibration_threshold * (0.93 + 0.09 * wave)
             curr_t = profile.current_threshold * (1.02 + 0.06 * wave + 0.03 * slow_wave)
             rpm_t = profile.nominal_rpm * (0.36 + 0.09 * wave + 0.04 * slow_wave)
             return temp_t, vib_t, curr_t, rpm_t, DeviceStatus.RUNNING
 
-        # Normal healthy devices: smooth gentle drift well inside safe rated envelope
         if status == DeviceStatus.IDLE:
             temp_t = min(profile.temp_threshold * 0.72, profile.nominal_temp + wave * 1.1)
-            vib_t = min(profile.vibration_threshold * 0.45, profile.nominal_vibration + abs(wave) * 0.15)
+            vib_t = min(
+                profile.vibration_threshold * 0.45,
+                profile.nominal_vibration + abs(wave) * 0.15,
+            )
             curr_t = min(profile.current_threshold * 0.50, profile.nominal_current + wave * 0.5)
             rpm_t = 0.0
             return temp_t, vib_t, curr_t, rpm_t, DeviceStatus.IDLE
 
-        temp_t = min(profile.temp_threshold * 0.84, profile.nominal_temp + wave * 1.8 + slow_wave * 0.9)
+        temp_t = min(
+            profile.temp_threshold * 0.84,
+            profile.nominal_temp + wave * 1.8 + slow_wave * 0.9,
+        )
         vib_t = min(
             profile.vibration_threshold * 0.72,
             profile.nominal_vibration + wave * 0.30 + slow_wave * 0.15,
@@ -454,7 +781,7 @@ class LiveTelemetryStream:
         session: Session,
         device: Device,
         ts: datetime,
-    ) -> tuple[str, TelemetryPayload] | None:
+    ) -> tuple[str, str, str, TelemetryPayload] | None:
         if device.status == DeviceStatus.OFFLINE.value:
             return None
 
@@ -469,15 +796,20 @@ class LiveTelemetryStream:
             device, profile, wave, slow_wave
         )
 
-        # Ornstein-Uhlenbeck smooth step toward physical target + small sensor noise
         alpha = 0.34
         is_normal = (
             self._fault_scenarios.get(device.device_id, FaultScenario.NORMAL) == FaultScenario.NORMAL
             and eval_status != DeviceStatus.MAINTENANCE
         )
-        next_temp = state.temperature + alpha * (temp_t - state.temperature) + self._rng.gauss(0.0, 0.35)
-        next_vib = state.vibration + alpha * (vib_t - state.vibration) + self._rng.gauss(0.0, 0.08)
-        next_curr = state.current + alpha * (curr_t - state.current) + self._rng.gauss(0.0, 0.28)
+        next_temp = (
+            state.temperature + alpha * (temp_t - state.temperature) + self._rng.gauss(0.0, 0.35)
+        )
+        next_vib = (
+            state.vibration + alpha * (vib_t - state.vibration) + self._rng.gauss(0.0, 0.08)
+        )
+        next_curr = (
+            state.current + alpha * (curr_t - state.current) + self._rng.gauss(0.0, 0.28)
+        )
         if rpm_t <= 0.0 and eval_status in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE):
             next_rpm = max(0.0, state.rpm * 0.45)
             if next_rpm < 5.0:
@@ -485,15 +817,20 @@ class LiveTelemetryStream:
         else:
             next_rpm = state.rpm + alpha * (rpm_t - state.rpm) + self._rng.gauss(0.0, 8.0)
 
-        # Keep healthy devices cleanly inside rated limits so noise never creates false alarms
         if is_normal:
             next_temp = min(next_temp, device.temp_threshold * 0.88)
             next_vib = min(next_vib, device.vibration_threshold * 0.80)
             next_curr = min(next_curr, device.current_threshold * 0.85)
             if eval_status == DeviceStatus.RUNNING:
-                next_rpm = max(next_rpm, profile.nominal_rpm * 0.78)
+                min_safe = (
+                    max(float(device.rpm_min_threshold) * 1.15, profile.nominal_rpm * 0.78)
+                    if device.rpm_min_threshold is not None
+                    else profile.nominal_rpm * 0.78
+                )
+                next_rpm = max(next_rpm, min_safe)
+                if device.rpm_max_threshold is not None:
+                    next_rpm = min(next_rpm, float(device.rpm_max_threshold) * 0.92)
 
-        # Clamp strictly within frozen TelemetryPayload physical bounds
         next_temp = round(max(-40.0, min(250.0, next_temp)), 2)
         next_vib = round(max(0.0, min(100.0, next_vib)), 3)
         next_curr = round(max(0.0, min(500.0, next_curr)), 2)
@@ -513,6 +850,8 @@ class LiveTelemetryStream:
             vibration_threshold=device.vibration_threshold,
             current_threshold=device.current_threshold,
             nominal_rpm=profile.nominal_rpm,
+            rpm_min_threshold=device.rpm_min_threshold,
+            rpm_max_threshold=device.rpm_max_threshold,
             device_status=eval_status,
         )
 
@@ -527,16 +866,21 @@ class LiveTelemetryStream:
             health_score=assessment.health_score,
             is_anomaly=assessment.is_anomaly,
         )
-        topic = build_mqtt_topic(
-            device.line_id,
-            device.device_id,
-            MqttChannel.TELEMETRY,
-            prefix=self._topic_prefix,
+        topic = (
+            device.mqtt_topic.strip()
+            if isinstance(device.mqtt_topic, str) and device.mqtt_topic.strip()
+            else build_mqtt_topic(
+                device.line_id,
+                device.device_id,
+                MqttChannel.TELEMETRY,
+                prefix=self._topic_prefix,
+            )
         )
-        return topic, payload
+        protocol = (device.protocol or "mqtt").strip().lower()
+        return protocol, device.ingest_token or "", topic, payload
 
     def run_tick(self, *, now: datetime | None = None) -> LiveTickReport:
-        """Generate and ingest one full cycle of live telemetry for all devices."""
+        """Generate and dispatch one full cycle of live telemetry for simulator-enabled devices."""
         with self._state_lock:
             ts = now or utc_now()
             if self._last_tick_ts is not None and ts <= self._last_tick_ts:
@@ -545,15 +889,21 @@ class LiveTelemetryStream:
             self._tick_count += 1
             tick_index = self._tick_count
 
-            messages: list[tuple[str, TelemetryPayload]] = []
+            emitted_items: list[tuple[str, str, str, TelemetryPayload]] = []
             with self._session_factory() as session:
-                devices = list(session.scalars(select(Device).order_by(Device.device_id)).all())
+                devices = list(
+                    session.scalars(
+                        select(Device)
+                        .where(Device.simulator_enabled.is_(True))
+                        .order_by(Device.device_id)
+                    ).all()
+                )
                 for device in devices:
                     emitted = self._evolve_device_payload(session, device, ts)
                     if emitted is not None:
-                        messages.append(emitted)
+                        emitted_items.append(emitted)
 
-            if not messages:
+            if not emitted_items:
                 return LiveTickReport(
                     tick_index=tick_index,
                     timestamp=ts,
@@ -565,66 +915,108 @@ class LiveTelemetryStream:
                     records_pruned=0,
                 )
 
-            # MQTT-first path when broker is reachable and paho-mqtt is installed
-            if self._try_connect_mqtt_broker():
-                try:
-                    published = 0
-                    for topic, payload in messages:
-                        info: Any = self._pub_client.publish(
-                            topic, payload.model_dump_json(), qos=1
-                        )
-                        info.wait_for_publish(timeout=1.5)
-                        published += 1
-                    return LiveTickReport(
-                        tick_index=tick_index,
-                        timestamp=ts,
-                        mode="mqtt_broker",
-                        devices_processed=len(messages),
-                        telemetry_inserted=published,
-                        alerts_created=0,
-                        alerts_updated=0,
-                        records_pruned=0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "MQTT publish failed on tick #%d (%s); falling back to local direct DB ingest.",
-                        tick_index,
-                        exc,
-                    )
-                    self._disconnect_mqtt_clients()
+            http_items = [item for item in emitted_items if item[0] == "http"]
+            mqtt_items = [item for item in emitted_items if item[0] != "http"]
 
-            # Zero-dependency local direct ingestion using identical MqttTelemetryIngestor pipeline
-            telemetry_inserted = 0
+            http_transport_configured = (
+                self._http_sender is not None
+                or self._http_base_url is not None
+                or self._asgi_app is not None
+            )
+
+            http_pushed = 0
+            mqtt_published = 0
+            fallback_items: list[tuple[str, TelemetryPayload]] = []
+
+            # 1. Dispatch HTTP-protocol simulated devices via real HTTP POST /api/ingest/http/{id}
+            if http_items:
+                if http_transport_configured:
+                    for _proto, token, topic, payload in http_items:
+                        body = {
+                            "temperature": payload.temperature,
+                            "vibration": payload.vibration,
+                            "current": payload.current,
+                            "rpm": payload.rpm,
+                            "timestamp": payload.ts.isoformat(),
+                        }
+                        if self._send_http_telemetry(payload.device_id, token, body):
+                            http_pushed += 1
+                        else:
+                            fallback_items.append((topic, payload))
+                else:
+                    for _proto, _token, topic, payload in http_items:
+                        fallback_items.append((topic, payload))
+
+            # 2. Dispatch MQTT-protocol simulated devices via real MQTT 3.1.1 PUBLISH
+            if mqtt_items:
+                if self._try_connect_mqtt_broker():
+                    try:
+                        for _proto, _token, topic, payload in mqtt_items:
+                            self._publish_mqtt_message(topic, payload.model_dump_json())
+                            mqtt_published += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "MQTT publish failed on tick #%d (%s); disconnecting client.",
+                            tick_index,
+                            exc,
+                        )
+                        self._disconnect_mqtt_clients()
+                        # Queue remaining unpublished MQTT items for graceful fallback
+                        for _proto, _token, topic, payload in mqtt_items[mqtt_published:]:
+                            fallback_items.append((topic, payload))
+                else:
+                    for _proto, _token, topic, payload in mqtt_items:
+                        fallback_items.append((topic, payload))
+
+            # 3. Fallback local direct ingestion ONLY when transport/broker unavailable
+            direct_inserted = 0
             alerts_created = 0
             alerts_updated = 0
             pruned = 0
 
-            with self._session_factory() as session:
-                device_ids: list[str] = []
-                for topic, payload in messages:
-                    res = self._ingestor.ingest_message(session, topic, payload)
-                    device_ids.append(payload.device_id)
-                    if res.telemetry_record_id is not None:
-                        telemetry_inserted += 1
-                    alerts_created += len(res.alerts_created)
-                    alerts_updated += len(res.alerts_updated)
+            if fallback_items:
+                with self._session_factory() as session:
+                    device_ids: list[str] = []
+                    for topic, payload in fallback_items:
+                        res = self._ingestor.ingest_message(
+                            session,
+                            topic,
+                            payload,
+                            allow_cross_protocol=True,
+                        )
+                        device_ids.append(payload.device_id)
+                        if res.telemetry_record_id is not None:
+                            direct_inserted += 1
+                        alerts_created += len(res.alerts_created)
+                        alerts_updated += len(res.alerts_updated)
 
-                pruned = prune_telemetry_history(
-                    session,
-                    device_ids,
-                    max_records_per_device=self._max_records_per_device,
-                )
-                session.commit()
+                    pruned = prune_telemetry_history(
+                        session,
+                        device_ids,
+                        max_records_per_device=self._max_records_per_device,
+                    )
+                    session.commit()
+
+            if http_pushed > 0 and mqtt_published > 0:
+                mode = "unified_protocol"
+            elif http_pushed > 0:
+                mode = "http_push" if not fallback_items else "unified_protocol"
+            elif mqtt_published > 0 and not fallback_items:
+                mode = "mqtt_broker"
+            else:
+                mode = "local_direct"
 
             return LiveTickReport(
                 tick_index=tick_index,
                 timestamp=ts,
-                mode="local_direct",
-                devices_processed=len(messages),
-                telemetry_inserted=telemetry_inserted,
+                mode=mode,
+                devices_processed=len(emitted_items),
+                telemetry_inserted=http_pushed + mqtt_published + direct_inserted,
                 alerts_created=alerts_created,
                 alerts_updated=alerts_updated,
                 records_pruned=pruned,
+                mqtt_published=mqtt_published,
+                http_pushed=http_pushed,
             )
 
     def _run_loop(self) -> None:
@@ -633,7 +1025,6 @@ class LiveTelemetryStream:
             self._interval_seconds,
             self._max_records_per_device,
         )
-        # Probe broker once at startup (fast 250ms timeout)
         self._try_connect_mqtt_broker(force=True)
 
         while not self._stop_event.is_set():
@@ -677,7 +1068,9 @@ __all__ = [
     "DEFAULT_LIVE_FAULT_SCENARIOS",
     "DEFAULT_LIVE_INTERVAL_SECONDS",
     "DEFAULT_MAX_RECORDS_PER_DEVICE",
+    "IngestStats",
     "LiveTelemetryStream",
     "LiveTickReport",
+    "MqttBrokerIngestSubscriber",
     "prune_telemetry_history",
 ]

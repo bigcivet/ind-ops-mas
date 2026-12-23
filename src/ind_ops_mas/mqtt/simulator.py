@@ -662,7 +662,12 @@ def simulate_batch_to_db(
         alerts_updated = 0
 
         for msg in messages:
-            res = ingestor.ingest_message(session, msg.topic, msg.payload_json)
+            res = ingestor.ingest_message(
+                session,
+                msg.topic,
+                msg.payload_json,
+                allow_cross_protocol=True,
+            )
             if res.telemetry_record_id is not None:
                 telemetry_inserted += 1
             if res.device_status_updated:

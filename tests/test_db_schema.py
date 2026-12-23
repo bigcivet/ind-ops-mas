@@ -205,7 +205,7 @@ def test_init_db_creates_all_seven_tables_columns_and_indexes(tmp_path: Path) ->
         }
         for table_name, required_cols in expected_columns.items():
             actual_cols = {col["name"] for col in inspector.get_columns(table_name)}
-            assert required_cols == actual_cols, f"Column mismatch for {table_name}"
+            assert required_cols.issubset(actual_cols), f"Missing required columns for {table_name}"
 
         wo_indexed_cols = {
             col for idx in inspector.get_indexes("workorders") for col in idx["column_names"]

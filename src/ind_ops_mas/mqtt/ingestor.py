@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -13,6 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ind_ops_mas.contracts.common import (
+    DEVICE_ID_PATTERN,
+    LINE_ID_PATTERN,
     AlertSeverity,
     AlertStatus,
     DeviceStatus,
@@ -23,10 +27,13 @@ from ind_ops_mas.contracts.mqtt import (
     AlertEventPayload,
     DeviceStatusPayload,
     MqttChannel,
+    ParsedMqttTopic,
     TelemetryPayload,
     parse_mqtt_topic,
 )
 from ind_ops_mas.db.models import Alert, Device, TelemetryRecord
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_NOMINAL_RPM_BY_TYPE: Final[dict[str, float]] = {
     "cnc_machine": 3200.0,
@@ -36,6 +43,24 @@ DEFAULT_NOMINAL_RPM_BY_TYPE: Final[dict[str, float]] = {
     "welding_robot": 900.0,
     "conveyor_drive": 1200.0,
 }
+
+DEFAULT_THRESHOLDS_BY_TYPE: Final[dict[str, tuple[float, float, float]]] = {
+    "cnc_machine": (75.0, 6.0, 38.0),
+    "hydraulic_pump": (70.0, 7.5, 32.0),
+    "induction_motor": (85.0, 5.5, 45.0),
+    "air_compressor": (90.0, 8.0, 55.0),
+    "welding_robot": (65.0, 4.5, 28.0),
+    "conveyor_drive": (68.0, 6.5, 24.0),
+}
+
+_FALLBACK_THRESHOLDS: Final[tuple[float, float, float]] = (80.0, 7.5, 45.0)
+_LINE_ID_RE = re.compile(LINE_ID_PATTERN)
+_DEVICE_ID_RE = re.compile(DEVICE_ID_PATTERN)
+
+
+def default_thresholds_for_device_type(device_type: str) -> tuple[float, float, float]:
+    """Return ``(temp_threshold, vibration_threshold, current_threshold)`` defaults."""
+    return DEFAULT_THRESHOLDS_BY_TYPE.get(device_type, _FALLBACK_THRESHOLDS)
 
 _SEVERITY_RANK: Final[dict[str, int]] = {
     AlertSeverity.INFO.value: 1,
@@ -68,7 +93,7 @@ class HealthAssessment:
 
 @dataclass
 class MqttIngestResult:
-    """Outcome summary returned after ingesting a single MQTT message."""
+    """Outcome summary returned after ingesting a single MQTT or HTTP telemetry message."""
 
     channel: MqttChannel
     device_id: str
@@ -77,6 +102,8 @@ class MqttIngestResult:
     alerts_created: list[str] = field(default_factory=list)
     alerts_updated: list[str] = field(default_factory=list)
     device_status_updated: bool = False
+    health_score: float | None = None
+    is_anomaly: bool = False
 
 
 def compute_health_and_anomaly(
@@ -89,6 +116,8 @@ def compute_health_and_anomaly(
     vibration_threshold: float,
     current_threshold: float,
     nominal_rpm: float | None = None,
+    rpm_min_threshold: float | None = None,
+    rpm_max_threshold: float | None = None,
     device_status: DeviceStatus | str = DeviceStatus.RUNNING,
 ) -> HealthAssessment:
     """Evaluate telemetry metrics against rated device thresholds to score health.
@@ -171,27 +200,55 @@ def compute_health_and_anomaly(
         elif curr_ratio > 0.85:
             penalty += (curr_ratio - 0.85) * 35.0
 
-    # RPM drop / stall check (only when equipment is expected to be rotating)
-    if (
-        nominal_rpm is not None
-        and nominal_rpm > 0
-        and status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE)
-    ):
-        min_rpm = nominal_rpm * 0.55
-        if rpm < min_rpm:
-            rpm_ratio = rpm / nominal_rpm
-            sev = AlertSeverity.CRITICAL if rpm_ratio < 0.35 else AlertSeverity.WARNING
-            penalty += min(42.0, 20.0 + (0.55 - rpm_ratio) * 65.0)
+    # RPM drop / stall check (device-level rpm_min_threshold overrides type nominal default)
+    if status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE):
+        effective_min_rpm: float | None = None
+        if rpm_min_threshold is not None and rpm_min_threshold > 0:
+            effective_min_rpm = float(rpm_min_threshold)
+        elif nominal_rpm is not None and nominal_rpm > 0:
+            effective_min_rpm = nominal_rpm * 0.55
+
+        if effective_min_rpm is not None and rpm < effective_min_rpm:
+            denom = (
+                nominal_rpm
+                if (nominal_rpm is not None and nominal_rpm > 0)
+                else effective_min_rpm / 0.55
+            )
+            rpm_ratio = rpm / max(denom, 1.0)
+            sev = (
+                AlertSeverity.CRITICAL
+                if (rpm < effective_min_rpm * 0.65 or rpm_ratio < 0.35)
+                else AlertSeverity.WARNING
+            )
+            penalty += min(42.0, 20.0 + max(0.0, 0.55 - rpm_ratio) * 65.0)
             breaches.append(
                 ThresholdBreach(
                     category="rpm_drop",
                     metric_name="rpm",
                     metric_value=round(rpm, 1),
-                    threshold_value=round(min_rpm, 1),
+                    threshold_value=round(effective_min_rpm, 1),
                     severity=sev,
                     message=(
-                        f"设备转速跌落至 {rpm:.0f} RPM（额定 {nominal_rpm:.0f} RPM，"
-                        f"下限 {min_rpm:.0f} RPM），疑似失速或传动打滑。"
+                        f"设备转速跌落至 {rpm:.0f} RPM（下限 {effective_min_rpm:.0f} RPM），"
+                        "疑似失速或传动打滑。"
+                    ),
+                )
+            )
+
+        if rpm_max_threshold is not None and rpm_max_threshold > 0 and rpm > rpm_max_threshold:
+            over_ratio = rpm / rpm_max_threshold
+            sev = AlertSeverity.CRITICAL if over_ratio >= 1.15 else AlertSeverity.WARNING
+            penalty += min(42.0, 20.0 + (over_ratio - 1.0) * 95.0)
+            breaches.append(
+                ThresholdBreach(
+                    category="overspeed",
+                    metric_name="rpm",
+                    metric_value=round(rpm, 1),
+                    threshold_value=round(rpm_max_threshold, 1),
+                    severity=sev,
+                    message=(
+                        f"设备转速 {rpm:.0f} RPM 超过额定上限 {rpm_max_threshold:.0f} RPM "
+                        f"({over_ratio * 100:.0f}%)，存在超速风险。"
                     ),
                 )
             )
@@ -256,6 +313,8 @@ class MqttTelemetryIngestor:
         | TelemetryPayload
         | DeviceStatusPayload
         | AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         """Open a managed session from ``session_factory`` and ingest a single MQTT message."""
         if self._session_factory is None:
@@ -264,9 +323,94 @@ class MqttTelemetryIngestor:
                 "call ingest_message(session, ...) instead."
             )
         with self._session_factory() as session:
-            result = self.ingest_message(session, topic, payload)
+            result = self.ingest_message(
+                session,
+                topic,
+                payload,
+                allow_cross_protocol=allow_cross_protocol,
+            )
             session.commit()
             return result
+
+    def _resolve_topic(self, session: Session, topic: str) -> ParsedMqttTopic:
+        """Resolve canonical 5-segment, shorthand 4-segment, or custom device mqtt_topic."""
+        try:
+            return parse_mqtt_topic(topic, prefix=self._topic_prefix)
+        except ValueError:
+            pass
+
+        if isinstance(topic, str) and topic and "+" not in topic and "#" not in topic:
+            parts = topic.split("/")
+            if len(parts) == 4 and parts[0] == self._topic_prefix:
+                _, line_id, device_id, channel_raw = parts
+                if _LINE_ID_RE.fullmatch(line_id) and _DEVICE_ID_RE.fullmatch(device_id):
+                    try:
+                        channel = MqttChannel(channel_raw)
+                        return ParsedMqttTopic(
+                            prefix=self._topic_prefix,
+                            line_id=line_id,
+                            device_id=device_id,
+                            channel=channel,
+                        )
+                    except ValueError:
+                        pass
+
+            custom_dev = session.scalar(select(Device).where(Device.mqtt_topic == topic))
+            if custom_dev is not None:
+                return ParsedMqttTopic(
+                    prefix=self._topic_prefix,
+                    line_id=custom_dev.line_id,
+                    device_id=custom_dev.device_id,
+                    channel=MqttChannel.TELEMETRY,
+                )
+
+        # Re-raise canonical parse error for invalid topics
+        return parse_mqtt_topic(topic, prefix=self._topic_prefix)
+
+    @staticmethod
+    def _normalize_telemetry_dict(
+        raw: dict[str, Any],
+        *,
+        topic_line_id: str,
+        topic_device_id: str,
+    ) -> dict[str, Any]:
+        """Allow external devices to omit device_id/line_id/health_score/ts in JSON."""
+        data = dict(raw)
+        if "timestamp" in data and "ts" not in data:
+            data["ts"] = data.pop("timestamp")
+        else:
+            data.pop("timestamp", None)
+        data.pop("status_hint", None)
+        data.pop("extra", None)
+        data.setdefault("device_id", topic_device_id)
+        data.setdefault("line_id", topic_line_id)
+        data.setdefault("health_score", 100.0)
+        return data
+
+    def ingest_http_telemetry(
+        self,
+        session: Session,
+        device: Device,
+        *,
+        temperature: float,
+        vibration: float,
+        current: float,
+        rpm: float,
+        ts: datetime | None = None,
+    ) -> MqttIngestResult:
+        """Ingest HTTP-pushed telemetry through the exact same pipeline as MQTT telemetry."""
+        payload = TelemetryPayload(
+            device_id=device.device_id,
+            line_id=device.line_id,
+            ts=ts or utc_now(),
+            temperature=temperature,
+            vibration=vibration,
+            current=current,
+            rpm=rpm,
+            health_score=100.0,
+            is_anomaly=False,
+        )
+        return self._ingest_telemetry(session, payload, allow_cross_protocol=True)
 
     def ingest_message(
         self,
@@ -278,21 +422,34 @@ class MqttTelemetryIngestor:
         | TelemetryPayload
         | DeviceStatusPayload
         | AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
-        """Validate topic and payload against frozen contracts and persist into ``session``.
+        """Validate topic and payload against contracts and persist into ``session``.
 
-        Caller controls transaction commit/rollback (flushes changes to session so IDs are ready).
+        Supports canonical 5-segment (``factory/{line}/device/{dev}/{channel}``),
+        shorthand 4-segment (``factory/{line}/{dev}/{channel}``), and custom
+        registered ``devices.mqtt_topic`` bindings.
         """
-        parsed_topic = parse_mqtt_topic(topic, prefix=self._topic_prefix)
+        parsed_topic = self._resolve_topic(session, topic)
 
         if parsed_topic.channel == MqttChannel.TELEMETRY:
-            model = (
-                payload
-                if isinstance(payload, TelemetryPayload)
-                else TelemetryPayload.model_validate(_decode_raw_payload(payload))
-            )
+            if isinstance(payload, TelemetryPayload):
+                model = payload
+            else:
+                decoded = _decode_raw_payload(payload)
+                normalized = self._normalize_telemetry_dict(
+                    decoded,
+                    topic_line_id=parsed_topic.line_id,
+                    topic_device_id=parsed_topic.device_id,
+                )
+                model = TelemetryPayload.model_validate(normalized)
             self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-            return self._ingest_telemetry(session, model)
+            return self._ingest_telemetry(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+            )
 
         if parsed_topic.channel == MqttChannel.STATUS:
             model = (
@@ -301,7 +458,11 @@ class MqttTelemetryIngestor:
                 else DeviceStatusPayload.model_validate(_decode_raw_payload(payload))
             )
             self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-            return self._ingest_status(session, model)
+            return self._ingest_status(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+            )
 
         model = (
             payload
@@ -309,7 +470,11 @@ class MqttTelemetryIngestor:
             else AlertEventPayload.model_validate(_decode_raw_payload(payload))
         )
         self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-        return self._ingest_alert(session, model)
+        return self._ingest_alert(
+            session,
+            model,
+            allow_cross_protocol=allow_cross_protocol,
+        )
 
     @staticmethod
     def _verify_topic_payload_alignment(
@@ -396,23 +561,58 @@ class MqttTelemetryIngestor:
         session.flush()
         return alert.alert_id, True
 
+    @staticmethod
+    def _enforce_mqtt_protocol(device: Device, *, channel: MqttChannel) -> None:
+        if (device.protocol or "mqtt").strip().lower() == "http":
+            logger.warning(
+                "Rejected MQTT %s message for HTTP-only device %r (cross-protocol isolation).",
+                channel.value,
+                device.device_id,
+            )
+            raise PermissionError(
+                f"Device {device.device_id!r} is configured for HTTP ingestion "
+                f"(protocol='http') and rejects unauthenticated MQTT {channel.value} writes."
+            )
+
     def _ingest_telemetry(
         self,
         session: Session,
         payload: TelemetryPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.TELEMETRY)
         nominal_rpm = DEFAULT_NOMINAL_RPM_BY_TYPE.get(device.device_type)
+        default_temp, default_vib, default_curr = default_thresholds_for_device_type(
+            device.device_type
+        )
+        eff_temp = (
+            float(device.temp_threshold) if device.temp_threshold is not None else default_temp
+        )
+        eff_vib = (
+            float(device.vibration_threshold)
+            if device.vibration_threshold is not None
+            else default_vib
+        )
+        eff_curr = (
+            float(device.current_threshold)
+            if device.current_threshold is not None
+            else default_curr
+        )
 
         assessment = compute_health_and_anomaly(
             temperature=payload.temperature,
             vibration=payload.vibration,
             current=payload.current,
             rpm=payload.rpm,
-            temp_threshold=device.temp_threshold,
-            vibration_threshold=device.vibration_threshold,
-            current_threshold=device.current_threshold,
+            temp_threshold=eff_temp,
+            vibration_threshold=eff_vib,
+            current_threshold=eff_curr,
             nominal_rpm=nominal_rpm,
+            rpm_min_threshold=device.rpm_min_threshold,
+            rpm_max_threshold=device.rpm_max_threshold,
             device_status=device.status,
         )
 
@@ -442,6 +642,8 @@ class MqttTelemetryIngestor:
             device_id=device.device_id,
             line_id=device.line_id,
             telemetry_record_id=record.id,
+            health_score=effective_health,
+            is_anomaly=effective_anomaly,
         )
 
         if assessment.breaches:
@@ -477,13 +679,32 @@ class MqttTelemetryIngestor:
         self,
         session: Session,
         payload: DeviceStatusPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.STATUS)
         result = MqttIngestResult(
             channel=MqttChannel.STATUS,
             device_id=device.device_id,
             line_id=device.line_id,
         )
+
+        # HITL maintenance lock: MQTT status updates cannot override operator-approved maintenance
+        if (
+            device.status == DeviceStatus.MAINTENANCE.value
+            and payload.status != DeviceStatus.MAINTENANCE
+        ):
+            logger.info(
+                "Ignoring MQTT status transition %r -> %r for device %r locked in maintenance.",
+                device.status,
+                payload.status.value,
+                device.device_id,
+            )
+            device.updated_at = payload.ts
+            session.flush()
+            return result
 
         if device.status != payload.status.value:
             device.status = payload.status.value
@@ -512,8 +733,19 @@ class MqttTelemetryIngestor:
         self,
         session: Session,
         payload: AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if payload.alert_id:
+            existing = session.scalar(select(Alert).where(Alert.alert_id == payload.alert_id))
+            if existing is not None and existing.device_id != device.device_id:
+                raise ValueError(
+                    f"Alert {payload.alert_id!r} belongs to device {existing.device_id!r}; "
+                    f"refusing cross-device overwrite from {device.device_id!r}."
+                )
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.ALERT)
         result = MqttIngestResult(
             channel=MqttChannel.ALERT,
             device_id=device.device_id,
@@ -620,9 +852,11 @@ class MqttTelemetryIngestor:
 
 __all__ = [
     "DEFAULT_NOMINAL_RPM_BY_TYPE",
+    "DEFAULT_THRESHOLDS_BY_TYPE",
     "HealthAssessment",
     "MqttIngestResult",
     "MqttTelemetryIngestor",
     "ThresholdBreach",
     "compute_health_and_anomaly",
+    "default_thresholds_for_device_type",
 ]

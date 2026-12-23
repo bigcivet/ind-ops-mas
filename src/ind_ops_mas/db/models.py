@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 declarative schema for the 7 core ind-ops-mas tables."""
+"""SQLAlchemy 2.0 declarative schema for core ind-ops-mas tables, lines, and RBAC auth."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from ind_ops_mas.contracts.common import (
     WorkorderStatus,
     utc_now,
 )
+from ind_ops_mas.security import generate_ingest_token
 
 
 class UTCDateTime(TypeDecorator[datetime]):
@@ -63,14 +64,34 @@ class Base(DeclarativeBase):
     """Declarative base for all ORM models."""
 
 
+class ProductionLine(Base):
+    """Production line metadata registry grouping industrial devices."""
+
+    __tablename__ = "production_lines"
+
+    line_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    location: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+
+
 class Device(Base):
-    """Industrial equipment registry and per-device anomaly thresholds."""
+    """Industrial equipment registry, protocol config, and per-device anomaly thresholds."""
 
     __tablename__ = "devices"
     __table_args__ = (
         CheckConstraint(
             "status IN ('running', 'idle', 'warning', 'fault', 'maintenance', 'offline')",
             name="ck_devices_status",
+        ),
+        CheckConstraint(
+            "protocol IN ('mqtt', 'http')",
+            name="ck_devices_protocol",
         ),
     )
 
@@ -83,9 +104,35 @@ class Device(Base):
         nullable=False,
         default=DeviceStatus.RUNNING.value,
     )
+    protocol: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="mqtt",
+        server_default="mqtt",
+    )
+    ingest_token: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        default=generate_ingest_token,
+        server_default="",
+    )
+    mqtt_topic: Mapped[str] = mapped_column(
+        String(256),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    simulator_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
     temp_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=80.0)
     vibration_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=7.5)
     current_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=45.0)
+    rpm_min_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    rpm_max_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
@@ -381,6 +428,72 @@ class AuditLog(Base):
     )
 
 
+class User(Base):
+    """Local user account for lightweight session authentication and RBAC."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('admin', 'operator', 'viewer')",
+            name="ck_users_role",
+        ),
+    )
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="viewer")
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+
+    sessions: Mapped[list[UserSession]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+
+class UserSession(Base):
+    """Hashed Bearer session token record (raw token is never persisted)."""
+
+    __tablename__ = "user_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        index=True,
+    )
+    revoked: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
+
+    user: Mapped[User] = relationship(back_populates="sessions")
+
+
 __all__ = [
     "AgentRun",
     "Alert",
@@ -388,7 +501,10 @@ __all__ = [
     "AuditLog",
     "Base",
     "Device",
+    "ProductionLine",
     "TelemetryRecord",
     "UTCDateTime",
+    "User",
+    "UserSession",
     "Workorder",
 ]

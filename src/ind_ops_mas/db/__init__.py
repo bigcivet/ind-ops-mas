@@ -9,26 +9,41 @@ from ind_ops_mas.db.models import (
     AuditLog,
     Base,
     Device,
+    ProductionLine,
     TelemetryRecord,
+    User,
+    UserSession,
     UTCDateTime,
     Workorder,
 )
-from ind_ops_mas.db.seed import SAMPLE_DEVICES, seed_sample_devices
+from ind_ops_mas.db.seed import (
+    SAMPLE_DEVICES,
+    SAMPLE_LINES,
+    seed_default_users,
+    seed_production_lines,
+    seed_sample_devices,
+)
 from ind_ops_mas.db.session import create_db_engine, get_session_factory, init_db
 
 __all__ = [
     "SAMPLE_DEVICES",
+    "SAMPLE_LINES",
     "AgentRun",
     "Alert",
     "ApprovalRequest",
     "AuditLog",
     "Base",
     "Device",
+    "ProductionLine",
     "TelemetryRecord",
     "UTCDateTime",
+    "User",
+    "UserSession",
     "Workorder",
     "create_db_engine",
     "get_session_factory",
     "init_db",
+    "seed_default_users",
+    "seed_production_lines",
     "seed_sample_devices",
 ]

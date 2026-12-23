@@ -82,9 +82,15 @@ try {
         $env:IND_OPS_OFFLINE_FALLBACK = "true"
     }
 
-    # Enable continuous live telemetry stream by default for local interactive demos
+    # Enable continuous live telemetry stream, embedded MQTT broker, and session auth by default for local demos
     if (-not $env:IND_OPS_LIVE_TELEMETRY) {
-        $env:IND_OPS_LIVE_TELEMETRY = "1"
+        $env:IND_OPS_LIVE_TELEMETRY = "true"
+    }
+    if (-not $env:IND_OPS_EMBEDDED_MQTT_BROKER) {
+        $env:IND_OPS_EMBEDDED_MQTT_BROKER = "true"
+    }
+    if (-not $env:IND_OPS_AUTH_REQUIRED) {
+        $env:IND_OPS_AUTH_REQUIRED = "true"
     }
 
     # Stop any stale ind-ops-mas uvicorn process still holding the target port
@@ -167,10 +173,31 @@ try {
     Write-Host "  OpenAPI Docs: $BaseUrl/docs" -ForegroundColor Cyan
     $LiveInterval = if ($env:IND_OPS_LIVE_TELEMETRY_INTERVAL_SECONDS) { $env:IND_OPS_LIVE_TELEMETRY_INTERVAL_SECONDS } else { "2.5" }
     $LiveCap = if ($env:IND_OPS_LIVE_TELEMETRY_MAX_RECORDS_PER_DEVICE) { $env:IND_OPS_LIVE_TELEMETRY_MAX_RECORDS_PER_DEVICE } else { "240" }
+    $MqttHost = if ($env:IND_OPS_MQTT_HOST) { $env:IND_OPS_MQTT_HOST } else { "127.0.0.1" }
+    $MqttPort = if ($env:IND_OPS_MQTT_PORT) { $env:IND_OPS_MQTT_PORT } else { "1883" }
     if ($env:IND_OPS_LIVE_TELEMETRY -match "^(1|true|yes|on)$") {
-        Write-Host "  Live Stream : ENABLED (${LiveInterval}s cadence, rolling cap ${LiveCap}/device, MQTT-first + local fallback)" -ForegroundColor Green
+        Write-Host "  Live Stream : ENABLED (${LiveInterval}s cadence, rolling cap ${LiveCap}/device, unified MQTT+HTTP)" -ForegroundColor Green
     } else {
         Write-Host "  Live Stream : DISABLED (IND_OPS_LIVE_TELEMETRY=$($env:IND_OPS_LIVE_TELEMETRY))" -ForegroundColor DarkGray
+    }
+    if ($env:IND_OPS_EMBEDDED_MQTT_BROKER -match "^(1|true|yes|on)$") {
+        Write-Host "  MQTT Broker : AUTO-EMBEDDED (${MqttHost}:${MqttPort}, reuses external Mosquitto/EMQX if port busy)" -ForegroundColor Green
+    } else {
+        Write-Host "  MQTT Broker : EXTERNAL/DISABLED (IND_OPS_EMBEDDED_MQTT_BROKER=$($env:IND_OPS_EMBEDDED_MQTT_BROKER))" -ForegroundColor DarkGray
+    }
+    if ($env:IND_OPS_AUTH_REQUIRED -match "^(1|true|yes|on)$") {
+        $HasCustomSeedPwd = [bool](
+            $env:IND_OPS_SEED_ADMIN_PASSWORD -or
+            $env:IND_OPS_SEED_OPERATOR_PASSWORD -or
+            $env:IND_OPS_SEED_VIEWER_PASSWORD
+        )
+        if ($HasCustomSeedPwd) {
+            Write-Host "  Auth & RBAC : ENABLED (custom seed credentials configured via environment)" -ForegroundColor Green
+        } else {
+            Write-Host "  Auth & RBAC : ENABLED (local demo accounts seeded on first run: admin/admin123, operator/operator123, viewer/viewer123)" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "  Auth & RBAC : OPTIONAL (IND_OPS_AUTH_REQUIRED=$($env:IND_OPS_AUTH_REQUIRED))" -ForegroundColor DarkGray
     }
     if ($env:IND_OPS_LLM_API_KEY) {
         $LlmHost = "configured"

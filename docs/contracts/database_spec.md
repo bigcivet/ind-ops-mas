@@ -155,3 +155,37 @@ with SessionLocal() as session:
 ```
 
 默认种子设备台账包含 `cnc-01`、`pump-01`、`motor-01`（产线 `line-a`）与 `comp-01`、`robot-01`、`conveyor-01`（产线 `line-b`）。
+
+
+---
+
+## 5. 扩展表与向后兼容平滑迁移（PR #11）
+
+### 5.1 `devices` 表新增扩展列（自动迁移补齐）
+
+`init_db()` 在建表后自动检查 SQLite `PRAGMA table_info(devices)`，幂等执行 `ALTER TABLE devices ADD COLUMN ...` 并安全回填缺失的 `ingest_token`、`mqtt_topic` 与 `production_lines` 记录，不损坏已有历史数据：
+
+| 字段 | 类型 | 约束 / 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `protocol` | `VARCHAR(16)` | NOT NULL, DEFAULT `'mqtt'`, CHECK `('mqtt', 'http')` | 遥测接入协议 |
+| `ingest_token` | `VARCHAR(128)` | NOT NULL, 运行时随机生成 | HTTP Push 恒定时间校验凭据（不在列表接口泄露） |
+| `mqtt_topic` | `VARCHAR(256)` | NOT NULL, 默认 `factory/{line_id}/{device_id}/telemetry` | 设备 MQTT 遥测主题 |
+| `simulator_enabled` | `BOOLEAN` | NOT NULL, DEFAULT `1` | 是否由内置模拟器生成数据（真实外部硬件设为 `0`） |
+| `rpm_min_threshold` | `FLOAT` | NULLABLE | 设备级转速下限阈值（为空时回退至设备类型默认下限） |
+| `rpm_max_threshold` | `FLOAT` | NULLABLE | 设备级转速上限阈值（超速告警） |
+
+### 5.2 `production_lines`（产线台账）
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| `line_id` | `VARCHAR(64)` | PK | 产线唯一 ID（如 `line-a`、`line-b`） |
+| `name` | `VARCHAR(128)` | NOT NULL | 产线名称 |
+| `description` | `TEXT` | NOT NULL, DEFAULT `''` | 产线职责描述 |
+| `location` | `VARCHAR(128)` | NOT NULL, DEFAULT `''` | 车间位置 |
+| `created_at` | `UTCDateTime` | NOT NULL | 创建时间（UTC） |
+
+### 5.3 `users` 与 `user_sessions`（轻量账号与会话表）
+
+- `users`：`user_id` (PK)、`username` (UNIQUE, INDEX)、`display_name`、`role` (CHECK `admin`/`operator`/`viewer`)、`password_hash` (`hashlib.scrypt` 随机盐，绝不存明文)、`is_active`、`created_at`。
+- `user_sessions`：`token_hash` (PK, 仅存会话 Token 的 SHA-256 哈希)、`user_id` (FK -> `users.user_id` CASCADE, INDEX)、`created_at`、`expires_at` (INDEX)、`revoked`。
+- 仅当 `users` 表为空时幂等写入本地演示账号（`admin`/`operator`/`viewer`，支持环境变量覆盖初始密码）。
