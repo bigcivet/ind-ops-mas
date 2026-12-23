@@ -568,6 +568,15 @@ def safe_http_request(
         with opener.open(req, timeout=clamped_timeout) as resp:
             status_code = int(getattr(resp, "status", 200))
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw_len = resp_headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len.strip()) > max_response_bytes:
+                        raise ResponseTooLargeError(
+                            f"外部服务响应体超过安全上限（{max_response_bytes} bytes），已中止读取。"
+                        )
+                except ValueError:
+                    pass
             resp_body = read_bounded_bytes(resp, max_bytes=max_response_bytes)
             return status_code, resp_headers, resp_body
     except urllib.error.HTTPError as exc:

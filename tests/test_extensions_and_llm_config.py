@@ -145,18 +145,23 @@ class _LocalStubServer:
 
             def do_POST(self) -> None:
                 if self.path == "/redirect-trap":
+                    self._read_json()
                     self.send_response(302)
                     self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
                     self.end_headers()
                     return
 
                 if self.path == "/oversized-mcp":
+                    self._read_json()
                     blob = b"x" * (1_100_000)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(blob)))
                     self.end_headers()
-                    self.wfile.write(blob)
+                    try:
+                        self.wfile.write(blob)
+                    except OSError:
+                        pass
                     return
 
                 if self.path in ("/mcp", "/mcp-sse"):
