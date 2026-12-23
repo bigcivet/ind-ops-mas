@@ -655,11 +655,13 @@ export function CollaborationView({
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
         <div
           data-composer-shell="true"
+          data-running={running ? "true" : undefined}
           className="prismatic-composer relative rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]"
         >
-          {/* Clipped Soft Prismatic Bottom Dispersion Glow */}
+          {/* Clipped Soft Flowing Prismatic Bottom Dispersion Glow + Edge Refraction Rim */}
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
             <div aria-hidden="true" className="prismatic-bottom-aura" />
+            <div aria-hidden="true" className="prismatic-bottom-rim" />
           </div>
 
           <div className="relative z-10">
