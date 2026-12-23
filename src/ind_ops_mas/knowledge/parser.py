@@ -6,15 +6,18 @@ import io
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
+from xml.parsers import expat
 
 ALLOWED_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".docx", ".md", ".txt"})
 MAX_UPLOAD_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MB
 MAX_DOCX_UNCOMPRESSED_BYTES: Final[int] = 25 * 1024 * 1024  # 25 MB
 MAX_DOCX_ENTRIES: Final[int] = 500
+MAX_DOCX_XML_DEPTH: Final[int] = 64
 MAX_PDF_PAGES: Final[int] = 200
 MAX_CONTENT_CHARS: Final[int] = 500_000
 
@@ -153,6 +156,8 @@ def sanitize_filename(filename: str) -> str:
     """Strip any path traversal segments and unsafe characters from an uploaded filename."""
     if not isinstance(filename, str) or not filename.strip():
         raise DocumentParseError("文件名不能为空。")
+    if "\x00" in filename:
+        raise DocumentParseError("文件名包含非法 NUL 字节，已拒绝处理。")
 
     cleaned = _CONTROL_CHARS_RE.sub("", filename).strip()
     # Split on both POSIX and Windows separators to neutralize traversal such as ../../evil.md
@@ -280,56 +285,115 @@ def _read_zip_member_bounded(zf: zipfile.ZipFile, member_name: str, max_bytes: i
     return b"".join(chunks)
 
 
-def _parse_docx_bytes(data: bytes) -> str:
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(data), "r")
-    except zipfile.BadZipFile as exc:
-        raise DocumentParseError("DOCX 文件已损坏或不是有效的 Word 文档。") from exc
+def _parse_docx_xml_strict(xml_bytes: bytes) -> ET.Element:
+    """Parse DOCX XML via Expat with strict lexical-level DTD/ENTITY & nesting depth blocks."""
+    builder = ET.TreeBuilder()
+    depth = 0
 
-    with zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_DOCX_ENTRIES:
-            raise DocumentParseError(
-                f"DOCX 压缩包文件条目数超过安全上限（最多 {MAX_DOCX_ENTRIES} 项），已拒绝解析。"
-            )
-
-        declared_total = 0
-        for info in infos:
-            if info.file_size < 0:
-                raise DocumentParseError("DOCX 压缩包元数据异常，已拒绝解析。")
-            declared_total += info.file_size
-            if declared_total > MAX_DOCX_UNCOMPRESSED_BYTES:
-                raise DocumentParseError(
-                    "DOCX 解压后总字节数超过 25 MB 安全上限（疑似压缩炸弹），已拒绝解析。"
-                )
-
-        if "word/document.xml" not in zf.namelist():
-            raise DocumentParseError("DOCX 文件缺少 word/document.xml 正文内容，无法解析。")
-
-        xml_bytes = _read_zip_member_bounded(
-            zf,
-            "word/document.xml",
-            MAX_DOCX_UNCOMPRESSED_BYTES,
-        )
-
-    # Defense-in-depth against XXE (stdlib ElementTree does not resolve external entities)
-    xml_head_lower = xml_bytes[:4096].lower()
-    if b"<!doctype" in xml_head_lower or b"<!entity" in xml_head_lower:
+    def _reject_dtd(*_args: object, **_kwargs: object) -> None:
         raise DocumentParseError("DOCX XML 包含受限 DTD/ENTITY 声明，已由安全护栏拦截。")
 
+    def _fmt_name(name: str) -> str:
+        return f"{{{name}" if "}" in name else name
+
+    def _start_elem(name: str, attrs: dict[str, str]) -> None:
+        nonlocal depth
+        depth += 1
+        if depth > MAX_DOCX_XML_DEPTH:
+            raise DocumentParseError(
+                f"DOCX XML 嵌套层级超过安全上限（最多 {MAX_DOCX_XML_DEPTH} 层），已拒绝解析。"
+            )
+        mapped_attrs = {_fmt_name(k): v for k, v in attrs.items()}
+        builder.start(_fmt_name(name), mapped_attrs)
+
+    def _end_elem(name: str) -> None:
+        nonlocal depth
+        depth -= 1
+        builder.end(_fmt_name(name))
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    parser.StartElementHandler = _start_elem
+    parser.EndElementHandler = _end_elem
+    parser.CharacterDataHandler = builder.data
+
     try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError as exc:
+        parser.Parse(xml_bytes, True)
+        root = builder.close()
+    except DocumentParseError:
+        raise
+    except (expat.ExpatError, ET.ParseError, ValueError) as exc:
         raise DocumentParseError("DOCX 正文 XML 结构损坏，无法解析。") from exc
+
+    if root is None:
+        raise DocumentParseError("DOCX 正文 XML 结构为空，无法解析。")
+    return root
+
+
+def _parse_docx_bytes(data: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DOCX_ENTRIES:
+                raise DocumentParseError(
+                    f"DOCX 压缩包文件条目数超过安全上限（最多 {MAX_DOCX_ENTRIES} 项），已拒绝解析。"
+                )
+
+            declared_total = 0
+            for info in infos:
+                if info.file_size < 0:
+                    raise DocumentParseError("DOCX 压缩包元数据异常，已拒绝解析。")
+                declared_total += info.file_size
+                if declared_total > MAX_DOCX_UNCOMPRESSED_BYTES:
+                    raise DocumentParseError(
+                        "DOCX 解压后总字节数超过 25 MB 安全上限（疑似压缩炸弹），已拒绝解析。"
+                    )
+
+            if "word/document.xml" not in zf.namelist():
+                raise DocumentParseError("DOCX 文件缺少 word/document.xml 正文内容，无法解析。")
+
+            xml_bytes = _read_zip_member_bounded(
+                zf,
+                "word/document.xml",
+                MAX_DOCX_UNCOMPRESSED_BYTES,
+            )
+    except DocumentParseError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        RuntimeError,
+        EOFError,
+        NotImplementedError,
+        OSError,
+    ) as exc:
+        if "encrypted" in str(exc).lower():
+            raise DocumentParseError("DOCX 文件已加密保护，请先解除密码后重新上传。") from exc
+        raise DocumentParseError("DOCX 文件已损坏或压缩格式不受支持，无法解析。") from exc
+
+    root = _parse_docx_xml_strict(xml_bytes)
 
     body = root.find(_wtag("body"))
     if body is None:
         raise DocumentParseError("DOCX 文件未包含正文节点（w:body），无法解析。")
 
     blocks: list[str] = []
-
-    def _collect_container(container: ET.Element) -> None:
-        for child in container:
+    # Explicit stack traversal with strict depth cap (never recurses on deeply nested <w:sdt>)
+    stack: list[tuple[ET.Element, int]] = [(body, 0)]
+    while stack:
+        container, cur_depth = stack.pop()
+        if cur_depth > MAX_DOCX_XML_DEPTH:
+            raise DocumentParseError(
+                f"DOCX 节点嵌套深度超过安全上限（最多 {MAX_DOCX_XML_DEPTH} 层），已拒绝解析。"
+            )
+        children = list(container)
+        # Process in document order by pushing deferred sub-containers appropriately
+        for idx, child in enumerate(children):
             if child.tag == _wtag("p"):
                 para = _extract_docx_paragraph(child)
                 if para:
@@ -341,9 +405,15 @@ def _parse_docx_bytes(data: bytes) -> str:
             elif child.tag == _wtag("sdt"):
                 sdt_content = child.find(_wtag("sdtContent"))
                 if sdt_content is not None:
-                    _collect_container(sdt_content)
+                    # Push remaining siblings first, then sdt_content on top to preserve doc order
+                    remaining = children[idx + 1 :]
+                    if remaining:
+                        wrapper = ET.Element("_remaining")
+                        wrapper.extend(remaining)
+                        stack.append((wrapper, cur_depth))
+                    stack.append((sdt_content, cur_depth + 1))
+                    break
 
-    _collect_container(body)
     text = _normalize_text("\n\n".join(blocks))
     if not text:
         raise DocumentParseError("DOCX 文档未提取到有效文本内容，请确认文档非纯图片。")

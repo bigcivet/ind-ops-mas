@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import sqlite3
+import struct
 import zipfile
 from pathlib import Path
 
@@ -1059,3 +1060,279 @@ def test_legacy_sqlite_auto_migration_adds_sop_tables_without_data_loss(tmp_path
             )
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 6. Red-Team Regression Suite (PR #13 Review P0-1, P0-2, P1-1, P2-1, P2-2)
+# ---------------------------------------------------------------------------
+
+
+def _build_forged_header_zip_bomb_docx() -> bytes:
+    """Build a DOCX whose word/document.xml decompresses to >25 MB but lies as 10 bytes in ZIP headers."""
+    # Highly compressible XML payload > 25 MB
+    huge_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>"
+        + (b"A" * (26 * 1024 * 1024))
+        + b"</w:t></w:r></w:p></w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", huge_xml)
+
+    raw = bytearray(buf.getvalue())
+    # Patch uncompressed size field to 10 bytes in both Local File Header (offset +22)
+    # and Central Directory Header (offset +24) so info.file_size lies about the real size.
+    lfh_idx = raw.find(b"PK\x03\x04")
+    cdh_idx = raw.find(b"PK\x01\x02")
+    assert lfh_idx != -1 and cdh_idx != -1
+    raw[lfh_idx + 22 : lfh_idx + 26] = struct.pack("<I", 10)
+    raw[cdh_idx + 24 : cdh_idx + 28] = struct.pack("<I", 10)
+    return bytes(raw)
+
+
+def _build_corrupted_deflate_docx() -> bytes:
+    """Build a valid DOCX archive and corrupt the compressed DEFLATE payload of word/document.xml."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:t>" + ("故障排查说明 " * 80) + "</w:t></w:r></w:p></w:body>"
+                "</w:document>"
+            ).encode("utf-8"),
+        )
+    raw = bytearray(buf.getvalue())
+    # Locate end of local file header for word/document.xml and overwrite compressed stream bytes
+    lfh_idx = raw.find(b"PK\x03\x04")
+    name_len = struct.unpack("<H", raw[lfh_idx + 26 : lfh_idx + 28])[0]
+    extra_len = struct.unpack("<H", raw[lfh_idx + 28 : lfh_idx + 30])[0]
+    data_start = lfh_idx + 30 + name_len + extra_len
+    for offset in range(data_start, min(data_start + 32, len(raw))):
+        raw[offset] ^= 0xFF
+    return bytes(raw)
+
+
+def _build_encrypted_flag_docx() -> bytes:
+    """Build a DOCX archive with the ZipCrypto encryption flag bit (0x0001) set."""
+    raw = bytearray(_build_real_docx_bytes())
+    target = b"word/document.xml"
+    # Flip bit 0 of general purpose bit flag in every header referencing word/document.xml
+    pos = 0
+    while True:
+        idx = raw.find(b"PK\x03\x04", pos)
+        if idx == -1:
+            break
+        name_len = struct.unpack("<H", raw[idx + 26 : idx + 28])[0]
+        fname = bytes(raw[idx + 30 : idx + 30 + name_len])
+        if fname == target:
+            flag = struct.unpack("<H", raw[idx + 6 : idx + 8])[0]
+            raw[idx + 6 : idx + 8] = struct.pack("<H", flag | 0x0001)
+        pos = idx + 4
+
+    pos = 0
+    while True:
+        idx = raw.find(b"PK\x01\x02", pos)
+        if idx == -1:
+            break
+        name_len = struct.unpack("<H", raw[idx + 28 : idx + 30])[0]
+        fname = bytes(raw[idx + 46 : idx + 46 + name_len])
+        if fname == target:
+            flag = struct.unpack("<H", raw[idx + 8 : idx + 10])[0]
+            raw[idx + 8 : idx + 10] = struct.pack("<H", flag | 0x0001)
+        pos = idx + 4
+    return bytes(raw)
+
+
+def _build_deeply_nested_sdt_docx(depth: int = 1200) -> bytes:
+    """Build a DOCX with 1200 levels of nested <w:sdt><w:sdtContent> elements."""
+    xml_text = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        + "<w:sdt><w:sdtContent>" * depth
+        + "<w:p><w:r><w:t>deeply nested manual</w:t></w:r></w:p>"
+        + "</w:sdtContent></w:sdt>" * depth
+        + "</w:body></w:document>"
+    )
+    return _build_real_docx_bytes(document_xml=xml_text)
+
+
+def _build_raw_xml_docx(xml_bytes: bytes) -> bytes:
+    """Package arbitrary raw XML bytes as word/document.xml inside a valid ZIP."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", xml_bytes)
+    return buf.getvalue()
+
+
+def test_red_team_p0_1_malformed_docx_variants_return_422_never_500(tmp_path: Path) -> None:
+    """All 4 P0-1 malformed DOCX classes must return HTTP 422 (zero 500s, zero DB writes)."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "redteam_p0_1.db"),
+        settings=_make_settings(auth_required=False),
+        mount_frontend=False,
+    )
+    malformed_cases: list[tuple[str, bytes, str | None]] = [
+        ("forged_bomb.docx", _build_forged_header_zip_bomb_docx(), None),
+        ("corrupt_deflate.docx", _build_corrupted_deflate_docx(), "损坏"),
+        ("encrypted.docx", _build_encrypted_flag_docx(), "加密"),
+        ("nested_1200.docx", _build_deeply_nested_sdt_docx(1200), "嵌套"),
+    ]
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for fname, payload, expected_substr in malformed_cases:
+            # Direct parser check
+            with pytest.raises(DocumentParseError) as exc_info:
+                parse_document_bytes(fname, payload)
+            assert exc_info.value.status_code == 422
+            if expected_substr is not None:
+                assert expected_substr in exc_info.value.message
+
+            # End-to-end HTTP upload check
+            resp = client.post(
+                "/api/knowledge/docs/upload",
+                files={"file": (fname, payload, "application/octet-stream")},
+                data={"scope_type": "global"},
+            )
+            assert resp.status_code == 422, f"{fname} returned {resp.status_code}: {resp.text}"
+            if expected_substr is not None:
+                assert expected_substr in resp.json()["message"]
+
+        # Verify zero custom documents were persisted
+        with app.state.runtime.session_factory() as session:
+            assert list(session.scalars(select(SopDocument)).all()) == []
+
+
+def test_red_team_p0_2_expat_lexical_dtd_blocks_padding_and_utf16_bypasses(tmp_path: Path) -> None:
+    """P0-2: >4096B comment padding, UTF-16 DTD, and UTF-16 entity amplification all return 422."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "redteam_p0_2.db"),
+        settings=_make_settings(auth_required=False),
+        mount_frontend=False,
+    )
+
+    padded_dtd = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<!--" + (b"X" * 6000) + b"-->"
+        b'<!DOCTYPE foo [<!ENTITY secret "LEAKED_VAL">]>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:body><w:p><w:r><w:t>&secret;</w:t></w:r></w:p></w:body></w:document>"
+    )
+    utf16_dtd = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+    ).encode("utf-16")
+    utf16_entity_amp = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE lolz ['
+        '<!ENTITY l0 "AAAAAAAAAAAAAAAA">'
+        '<!ENTITY l1 "&l0;&l0;&l0;&l0;&l0;&l0;&l0;&l0;">'
+        '<!ENTITY l2 "&l1;&l1;&l1;&l1;&l1;&l1;&l1;&l1;">'
+        "]>"
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&l2;</w:t></w:r></w:p></w:body></w:document>"
+    ).encode("utf-16-be")
+
+    dtd_cases = [
+        ("padded_dtd.docx", _build_raw_xml_docx(padded_dtd)),
+        ("utf16_dtd.docx", _build_raw_xml_docx(utf16_dtd)),
+        ("utf16_amp.docx", _build_raw_xml_docx(utf16_entity_amp)),
+    ]
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for fname, docx_bytes in dtd_cases:
+            resp = client.post(
+                "/api/knowledge/docs/upload",
+                files={"file": (fname, docx_bytes, "application/octet-stream")},
+                data={"scope_type": "global"},
+            )
+            assert resp.status_code == 422, f"{fname} returned {resp.status_code}: {resp.text}"
+            assert "DTD/ENTITY" in resp.json()["message"]
+
+        # Zero rows persisted, zero entity expansion
+        with app.state.runtime.session_factory() as session:
+            assert list(session.scalars(select(SopDocument)).all()) == []
+
+
+def test_red_team_p1_1_pre_multipart_auth_content_length_and_p2_nul_guards(
+    tmp_path: Path,
+) -> None:
+    """P1-1: auth/RBAC and oversized Content-Length rejected BEFORE multipart parsing; P2: NUL 422."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "redteam_p1_p2.db"),
+        settings=_make_settings(auth_required=True),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        # 1. P1-1: Unauthenticated upload with NO multipart body -> 401 (NOT 422 missing file!)
+        unauth_resp = client.post(
+            "/api/knowledge/docs/upload",
+            content=b"not-even-multipart",
+            headers={"Content-Type": "text/plain"},
+        )
+        assert unauth_resp.status_code == 401
+
+        viewer_hdrs = _login_headers(client, "viewer", "viewer123")
+        op_hdrs = _login_headers(client, "operator", "operator123")
+
+        # 2. P1-1: Viewer upload with NO multipart body -> 403 (NOT 422!)
+        viewer_resp = client.post(
+            "/api/knowledge/docs/upload",
+            content=b"not-even-multipart",
+            headers={**viewer_hdrs, "Content-Type": "text/plain"},
+        )
+        assert viewer_resp.status_code == 403
+
+        # 3. P1-1: Oversized Content-Length header rejected immediately with 413 before form parse
+        oversized_cl_resp = client.post(
+            "/api/knowledge/docs/upload",
+            content=b"tiny",
+            headers={
+                **op_hdrs,
+                "Content-Type": "multipart/form-data; boundary=abc",
+                "Content-Length": str(20 * 1024 * 1024),
+            },
+        )
+        assert oversized_cl_resp.status_code == 413
+        assert oversized_cl_resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+        # 4. P2-1: NUL byte in POST /api/knowledge/docs/text content -> 422
+        nul_text_resp = client.post(
+            "/api/knowledge/docs/text",
+            json={
+                "title": "含NUL字节文本测试",
+                "content": "正常开头\x00注入内容",
+                "scope_type": "global",
+            },
+            headers=op_hdrs,
+        )
+        assert nul_text_resp.status_code == 422
+        assert "NUL" in nul_text_resp.json()["message"]
+
+        # 5. P2-2: NUL byte in filename explicitly rejected by sanitize_filename, parser & upload API -> 422
+        with pytest.raises(DocumentParseError, match="NUL"):
+            sanitize_filename("evil\x00.md")
+        with pytest.raises(DocumentParseError, match="NUL"):
+            parse_document_bytes("evil\x00.md", b"# valid md content")
+
+        raw_nul_multipart = (
+            b"--bound123\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="evil\x00.md"\r\n'
+            b"Content-Type: text/markdown\r\n\r\n"
+            b"# valid md content\r\n"
+            b"--bound123--\r\n"
+        )
+        nul_fname_resp = client.post(
+            "/api/knowledge/docs/upload",
+            content=raw_nul_multipart,
+            headers={**op_hdrs, "Content-Type": "multipart/form-data; boundary=bound123"},
+        )
+        assert nul_fname_resp.status_code == 422
+        assert "NUL" in nul_fname_resp.json()["message"]

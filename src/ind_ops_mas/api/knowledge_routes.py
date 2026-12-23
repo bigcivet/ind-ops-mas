@@ -6,14 +6,15 @@ import json
 import re
 import time
 from pathlib import Path as FilePath
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, Path, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Path, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from ind_ops_mas.api.auth import resolve_auth_context
+from ind_ops_mas.api.auth import AuthContext, resolve_auth_context
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.api import (
     KnowledgeChunkItem,
@@ -57,6 +58,30 @@ _ADMIN_OR_OPERATOR: tuple[UserRole, ...] = (UserRole.ADMIN, UserRole.OPERATOR)
 _DEVICE_ID_RE = re.compile(DEVICE_ID_PATTERN)
 _LINE_ID_RE = re.compile(LINE_ID_PATTERN)
 _UPLOAD_READ_CHUNK = 64 * 1024
+_UPLOAD_CONTENT_LENGTH_CEILING = MAX_UPLOAD_BYTES + 1024 * 1024
+_VALID_SCOPE_TYPES: frozenset[str] = frozenset({"device", "device_type", "line", "global"})
+
+
+def _guard_upload_request(request: Request) -> AuthContext:
+    """Enforce auth/RBAC and Content-Length cap BEFORE Starlette parses multipart form data."""
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    raw_content_length = request.headers.get("content-length")
+    if raw_content_length is not None:
+        try:
+            declared_length = int(raw_content_length.strip())
+        except ValueError:
+            declared_length = None
+        if declared_length is not None and declared_length > _UPLOAD_CONTENT_LENGTH_CEILING:
+            raise ApiServiceError(
+                413,
+                "PAYLOAD_TOO_LARGE",
+                "上传文件超过 10 MB 大小上限，请压缩或拆分后重新上传。",
+                detail={
+                    "max_bytes": MAX_UPLOAD_BYTES,
+                    "content_length": declared_length,
+                },
+            )
+    return auth_ctx
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -499,39 +524,75 @@ def get_knowledge_doc(
 )
 async def upload_knowledge_doc(
     request: Request,
-    file: Annotated[UploadFile, File(...)],
-    title: Annotated[str | None, Form()] = None,
-    scope_type: Annotated[Literal["device", "device_type", "line", "global"], Form()] = "global",
-    device_id: Annotated[str | None, Form()] = None,
-    device_type: Annotated[str | None, Form()] = None,
-    line_id: Annotated[str | None, Form()] = None,
-    description: Annotated[str, Form()] = "",
+    auth_ctx: Annotated[AuthContext, Depends(_guard_upload_request)],
 ) -> KnowledgeDocSummary:
     t0 = time.perf_counter()
     runtime = _get_runtime(request)
-    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
     uploaded_by = auth_ctx.user.username if auth_ctx.user is not None else "system"
 
-    # Stream-read upload with strict size ceiling (+1 byte sentinel) to prevent memory exhaustion
-    chunks_buf: list[bytes] = []
-    total_bytes = 0
-    while True:
-        buf = await file.read(_UPLOAD_READ_CHUNK)
-        if not buf:
-            break
-        total_bytes += len(buf)
-        if total_bytes > MAX_UPLOAD_BYTES:
-            raise ApiServiceError(
-                413,
-                "PAYLOAD_TOO_LARGE",
-                "上传文件超过 10 MB 大小上限，请压缩或拆分后重新上传。",
-                detail={"max_bytes": MAX_UPLOAD_BYTES},
-            )
-        chunks_buf.append(buf)
-    raw_bytes = b"".join(chunks_buf)
+    try:
+        form = await request.form()
+    except Exception as exc:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "上传表单格式无效，请使用 multipart/form-data 提交文件。",
+        ) from exc
 
     try:
-        parsed = parse_document_bytes(file.filename or "", raw_bytes)
+        raw_file = form.get("file")
+        if not isinstance(raw_file, StarletteUploadFile):
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                "缺少必填的上传文件字段 'file'。",
+                detail={"field": "file"},
+            )
+
+        def _form_str(name: str, default: str | None = None) -> str | None:
+            val = form.get(name)
+            if val is None or isinstance(val, StarletteUploadFile):
+                return default
+            return str(val)
+
+        title = _form_str("title")
+        raw_scope_type = (_form_str("scope_type", "global") or "global").strip()
+        if raw_scope_type not in _VALID_SCOPE_TYPES:
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                f"无效的作用域类型 '{raw_scope_type}'，仅支持 device / device_type / line / global。",
+                detail={"field": "scope_type", "scope_type": raw_scope_type},
+            )
+        scope_type = cast(KnowledgeScopeType, raw_scope_type)
+        device_id = _form_str("device_id")
+        device_type = _form_str("device_type")
+        line_id = _form_str("line_id")
+        description = _form_str("description", "") or ""
+        upload_filename = raw_file.filename or ""
+
+        # Stream-read upload with strict size ceiling (+1 byte sentinel) to prevent memory exhaustion
+        chunks_buf: list[bytes] = []
+        total_bytes = 0
+        while True:
+            buf = await raw_file.read(_UPLOAD_READ_CHUNK)
+            if not buf:
+                break
+            total_bytes += len(buf)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                raise ApiServiceError(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "上传文件超过 10 MB 大小上限，请压缩或拆分后重新上传。",
+                    detail={"max_bytes": MAX_UPLOAD_BYTES},
+                )
+            chunks_buf.append(buf)
+        raw_bytes = b"".join(chunks_buf)
+    finally:
+        await form.close()
+
+    try:
+        parsed = parse_document_bytes(upload_filename, raw_bytes)
     except DocumentParseError as exc:
         raise ApiServiceError(
             exc.status_code,
@@ -608,6 +669,14 @@ def create_knowledge_doc_text(
     runtime = _get_runtime(request)
     auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
     uploaded_by = auth_ctx.user.username if auth_ctx.user is not None else "system"
+
+    if "\x00" in payload.content or "\x00" in payload.title:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "手册标题或正文包含非法 NUL 字节，已拒绝保存。",
+            detail={"field": "content"},
+        )
 
     content_cleaned = payload.content.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not content_cleaned:
