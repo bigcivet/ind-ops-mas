@@ -210,8 +210,9 @@ const TOOL_CONTRACTS: Record<string, ToolContractMeta> = {
 };
 
 function getToolContract(serverName: McpServerName, toolName: string): ToolContractMeta {
-  const known = TOOL_CONTRACTS[toolName];
-  if (known) return known;
+  if (Object.prototype.hasOwnProperty.call(TOOL_CONTRACTS, toolName)) {
+    return TOOL_CONTRACTS[toolName];
+  }
   return {
     server: serverName,
     accessMode: serverName === "workorder-mcp" ? "write_requires_approval" : "read_only",
@@ -242,11 +243,21 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const activeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const popoverId = useId();
+
+  useEffect(() => {
+    activeTriggerRef.current = activePopover?.triggerEl ?? null;
+  }, [activePopover]);
 
   useEffect(() => {
     return () => {
       loadAbortRef.current?.abort();
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
     };
   }, []);
 
@@ -344,15 +355,21 @@ export function McpServersView({ onStatusChanged }: McpServersViewProps) {
   }, [loadServersAndStats]);
 
   const closePopover = useCallback((restoreFocus = false) => {
-    setActivePopover((prev) => {
-      if (restoreFocus && prev?.triggerEl) {
-        const el = prev.triggerEl;
-        requestAnimationFrame(() => {
-          el.focus();
-        });
-      }
-      return null;
-    });
+    const triggerEl = activeTriggerRef.current;
+    activeTriggerRef.current = null;
+    setActivePopover(null);
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+    if (restoreFocus && triggerEl) {
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
+        if (triggerEl.isConnected) {
+          triggerEl.focus();
+        }
+      });
+    }
   }, []);
 
   const updatePopoverPosition = useCallback(() => {

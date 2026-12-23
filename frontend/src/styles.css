@@ -417,6 +417,17 @@
   [data-theme="light"] .prismatic-composer:focus-within .prismatic-bottom-aura {
     opacity: 0.62;
   }
+
+  .telemetry-tip-halo {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: telemetry-tip-breathe 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+
+  .gateway-rail-shimmer {
+    will-change: transform;
+    animation: gateway-rail-flow 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
 }
 
 /* ==========================================================================
@@ -519,12 +530,6 @@
   }
 }
 
-.telemetry-tip-halo {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: telemetry-tip-breathe 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
 @keyframes gateway-rail-flow {
   0% {
     transform: translate3d(-100%, 0, 0);
@@ -532,11 +537,6 @@
   100% {
     transform: translate3d(260%, 0, 0);
   }
-}
-
-.gateway-rail-shimmer {
-  will-change: transform;
-  animation: gateway-rail-flow 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

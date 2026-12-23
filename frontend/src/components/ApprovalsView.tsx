@@ -123,10 +123,23 @@ const PRIORITY_MAP: Record<string, PriorityBadgeInfo> = {
   },
 };
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getOwn<T>(
+  map: Record<string, T>,
+  key: string | null | undefined,
+): T | undefined {
+  if (!key) return undefined;
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
 function readNonEmptyString(
   obj: Record<string, unknown>,
   key: string,
 ): string | null {
+  if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
   const val = obj[key];
   if (typeof val !== "string") return null;
   const trimmed = val.trim();
@@ -137,6 +150,7 @@ function readPositiveNumber(
   obj: Record<string, unknown>,
   key: string,
 ): number | null {
+  if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
   const val = obj[key];
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
 }
@@ -154,28 +168,28 @@ interface PayloadPreviewData {
 }
 
 function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
-  const payload = item.payload ?? {};
+  const payload = isPlainRecord(item.payload) ? item.payload : {};
   const workorderTitle = readNonEmptyString(payload, "title");
   const rawDeviceId = readNonEmptyString(payload, "device_id");
   const deviceId =
     rawDeviceId ??
     (item.action_type === "request_shutdown_advice" ? item.target_id : null);
 
-  const rawPriority = readNonEmptyString(payload, "priority")?.toLowerCase();
-  const priorityLabel =
-    rawPriority && PRIORITY_MAP[rawPriority]
-      ? `${PRIORITY_MAP[rawPriority].label} (${rawPriority})`
-      : rawPriority ?? null;
+  const rawPriority = readNonEmptyString(payload, "priority")?.trim().toLowerCase();
+  const mappedPriority = getOwn(PRIORITY_MAP, rawPriority);
+  const priorityLabel = mappedPriority
+    ? `${mappedPriority.label} (${rawPriority})`
+    : rawPriority ?? null;
 
   const rawTargetStatus = readNonEmptyString(payload, "target_status");
+  const mappedTargetStatus = getOwn(WORKORDER_STATUS_LABELS, rawTargetStatus);
   const targetStatusLabel = rawTargetStatus
-    ? `${WORKORDER_STATUS_LABELS[rawTargetStatus] ?? rawTargetStatus} (${rawTargetStatus})`
+    ? `${mappedTargetStatus ?? rawTargetStatus} (${rawTargetStatus})`
     : null;
 
-  const rawSeverity = readNonEmptyString(payload, "severity")?.toLowerCase();
-  const severityLabel = rawSeverity
-    ? (SEVERITY_LABELS[rawSeverity] ?? rawSeverity)
-    : null;
+  const rawSeverity = readNonEmptyString(payload, "severity")?.trim().toLowerCase();
+  const mappedSeverity = getOwn(SEVERITY_LABELS, rawSeverity);
+  const severityLabel = rawSeverity ? (mappedSeverity ?? rawSeverity) : null;
 
   const downtimeMinutes = readPositiveNumber(
     payload,
@@ -186,6 +200,8 @@ function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
     readNonEmptyString(payload, "description") ??
     readNonEmptyString(payload, "reason");
 
+  const actionMeta = getOwn(ACTION_META, item.action_type);
+
   return {
     workorderTitle,
     deviceId,
@@ -195,7 +211,8 @@ function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
     downtimeMinutes,
     alertId,
     detailText,
-    dbWriteEffect: ACTION_META[item.action_type].dbWriteEffect,
+    dbWriteEffect:
+      actionMeta?.dbWriteEffect ?? "批准后按审批动作落库并记录只追加审计日志",
   };
 }
 
@@ -211,15 +228,13 @@ function formatApprovalPresentation(
   title: string;
   priority: PriorityBadgeInfo | null;
 } {
-  const payloadPriority =
-    typeof item.payload?.priority === "string"
-      ? item.payload.priority.toLowerCase()
-      : null;
+  const safePayload = isPlainRecord(item.payload) ? item.payload : {};
+  const payloadPriority = readNonEmptyString(safePayload, "priority")
+    ?.trim()
+    .toLowerCase();
 
   let priority: PriorityBadgeInfo | null =
-    payloadPriority && PRIORITY_MAP[payloadPriority]
-      ? PRIORITY_MAP[payloadPriority]
-      : null;
+    getOwn(PRIORITY_MAP, payloadPriority) ?? null;
 
   let text = item.summary.trim();
 
@@ -238,9 +253,10 @@ function formatApprovalPresentation(
   // Extract inline English priority phrases such as "起草urgent优先级维修工单"
   const inlineMatch = text.match(/\b(urgent|high|medium|low)\s*优先级/i);
   if (inlineMatch) {
-    const key = inlineMatch[1].toLowerCase();
-    if (!priority && PRIORITY_MAP[key]) {
-      priority = PRIORITY_MAP[key];
+    const key = inlineMatch[1].trim().toLowerCase();
+    const mapped = getOwn(PRIORITY_MAP, key);
+    if (!priority && mapped) {
+      priority = mapped;
     }
     text = text.replace(/\b(urgent|high|medium|low)\s*优先级/i, "");
   }
@@ -615,8 +631,11 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
           <AnimatePresence mode="popLayout" initial={false}>
             {approvals.map((item) => {
               const isPending = item.status === "pending";
-              const actionInfo = ACTION_META[item.action_type];
-              const stInfo = STATUS_META[item.status];
+              const actionInfo =
+                getOwn(ACTION_META, item.action_type) ?? ACTION_META.draft_workorder;
+              const stInfo =
+                getOwn(STATUS_META, item.status) ?? STATUS_META.pending;
+              const safePayload = isPlainRecord(item.payload) ? item.payload : {};
               const preview = extractPayloadPreview(item);
               const { title, priority } = formatApprovalPresentation(item, preview.detailText);
               const accent = getLeftAccentTone(item, priority);
@@ -837,7 +856,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                             onClick={() =>
                               void copyText(
                                 payloadCopyKey,
-                                JSON.stringify(item.payload, null, 2),
+                                JSON.stringify(safePayload, null, 2),
                                 "载荷 JSON",
                               )
                             }
@@ -856,7 +875,7 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
                             )}
                           </button>
                           <pre className="m-0 overflow-x-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3.5 pr-20 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                            {JSON.stringify(item.payload, null, 2)}
+                            {JSON.stringify(safePayload, null, 2)}
                           </pre>
                         </div>
                       </motion.div>
@@ -976,8 +995,10 @@ export function ApprovalsView({ onApprovalsChanged }: ApprovalsViewProps) {
 
               <div className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
                 {modalState.decision === "approved"
-                  ? ACTION_META[modalState.item.action_type].impactApprove
-                  : ACTION_META[modalState.item.action_type].impactReject}
+                  ? (getOwn(ACTION_META, modalState.item.action_type) ?? ACTION_META.draft_workorder)
+                      .impactApprove
+                  : (getOwn(ACTION_META, modalState.item.action_type) ?? ACTION_META.draft_workorder)
+                      .impactReject}
               </div>
 
               <div className="space-y-3">

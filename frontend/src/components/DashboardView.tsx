@@ -219,6 +219,7 @@ export function DashboardView({
   );
 
   const selectedDeviceIdRef = useRef<string | null>(null);
+  const overviewAbortRef = useRef<AbortController | null>(null);
   const silentInFlightRef = useRef<boolean>(false);
   const silentAbortRef = useRef<AbortController | null>(null);
   const silentTickRef = useRef<number>(0);
@@ -264,7 +265,12 @@ export function DashboardView({
   );
 
   const fetchOverview = useCallback(
-    async (manual = false, signal?: AbortSignal) => {
+    async (manual = false) => {
+      overviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      overviewAbortRef.current = controller;
+      const { signal } = controller;
+
       if (manual) {
         setManualRefreshing(true);
       } else {
@@ -283,7 +289,7 @@ export function DashboardView({
               })
             : Promise.resolve(null),
         ]);
-        if (signal?.aborted) return;
+        if (signal.aborted) return;
 
         setDevices(devRes.devices);
         setAlerts(alertRes.alerts);
@@ -313,13 +319,16 @@ export function DashboardView({
           toast.success(`已同步 ${devRes.devices.length} 台设备台账与实时遥测`);
         }
       } catch (err) {
-        if (isAbortError(err)) return;
+        if (signal.aborted || isAbortError(err)) return;
         const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
         const message = err instanceof Error ? err.message : "加载监控数据失败";
         setErrorBanner({ code, message });
         if (manual) toast.error(`[${code}] ${message}`);
       } finally {
-        if (!signal?.aborted) {
+        if (overviewAbortRef.current === controller) {
+          overviewAbortRef.current = null;
+        }
+        if (!signal.aborted) {
           if (manual) {
             setManualRefreshing(false);
           } else {
@@ -332,10 +341,10 @@ export function DashboardView({
   );
 
   useEffect(() => {
-    const controller = new AbortController();
-    void fetchOverview(false, controller.signal);
+    void fetchOverview(false);
     return () => {
-      controller.abort();
+      overviewAbortRef.current?.abort();
+      overviewAbortRef.current = null;
     };
   }, [fetchOverview]);
 
@@ -538,7 +547,12 @@ export function DashboardView({
                 前往 MCP 重新启用
               </RippleButton>
             )}
-            <RippleButton variant="glass" size="xs" onClick={() => void fetchOverview(true)}>
+            <RippleButton
+              variant="glass"
+              size="xs"
+              disabled={manualRefreshing}
+              onClick={() => void fetchOverview(true)}
+            >
               重试
             </RippleButton>
           </div>
