@@ -149,8 +149,8 @@ class LiveTelemetryStream:
         seed: int | None = None,
         on_mqtt_status_change: Callable[[bool], None] | None = None,
     ) -> None:
-        if interval_seconds <= 0:
-            raise ValueError("interval_seconds must be > 0.")
+        if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+            raise ValueError("interval_seconds must be a finite number > 0.")
         if max_records_per_device < 1:
             raise ValueError("max_records_per_device must be >= 1.")
 
@@ -189,7 +189,7 @@ class LiveTelemetryStream:
         self._mqtt_connected = False
         self._pub_client: Any = None
         self._sub_client: Any = None
-        self._last_broker_probe_monotonic = 0.0
+        self._last_broker_probe_monotonic: float | None = None
         self._broker_ingested_lock = threading.Lock()
 
     @property
@@ -216,19 +216,38 @@ class LiveTelemetryStream:
                 except Exception:
                     logger.debug("Ignoring error in on_mqtt_status_change callback", exc_info=True)
 
+    @staticmethod
+    def _close_mqtt_client(client: Any) -> None:
+        if client is None:
+            return
+        try:
+            client.loop_stop()
+        except Exception:
+            logger.debug("Ignoring MQTT loop_stop error during cleanup", exc_info=True)
+        try:
+            client.disconnect()
+        except Exception:
+            logger.debug("Ignoring MQTT disconnect error during cleanup", exc_info=True)
+
+    @staticmethod
+    def _build_mqtt_client(mqtt_client_mod: Any, client_id: str) -> Any:
+        callback_api_version = getattr(mqtt_client_mod, "CallbackAPIVersion", None)
+        if callback_api_version is not None:
+            version = getattr(callback_api_version, "VERSION2", None) or getattr(
+                callback_api_version, "VERSION1", None
+            )
+            if version is not None:
+                return mqtt_client_mod.Client(
+                    callback_api_version=version,
+                    client_id=client_id,
+                )
+        return mqtt_client_mod.Client(client_id=client_id)
+
     def _disconnect_mqtt_clients(self) -> None:
         for attr in ("_pub_client", "_sub_client"):
             client = getattr(self, attr, None)
             setattr(self, attr, None)
-            if client is not None:
-                try:
-                    client.loop_stop()
-                except Exception:
-                    logger.debug("Ignoring MQTT loop_stop error during cleanup", exc_info=True)
-                try:
-                    client.disconnect()
-                except Exception:
-                    logger.debug("Ignoring MQTT disconnect error during cleanup", exc_info=True)
+            self._close_mqtt_client(client)
         self._set_mqtt_connected(False)
 
     def _try_connect_mqtt_broker(self, *, force: bool = False) -> bool:
@@ -237,7 +256,11 @@ class LiveTelemetryStream:
             return True
 
         now_mono = time.monotonic()
-        if not force and (now_mono - self._last_broker_probe_monotonic) < _BROKER_REPROBE_INTERVAL_SECONDS:
+        if (
+            not force
+            and self._last_broker_probe_monotonic is not None
+            and (now_mono - self._last_broker_probe_monotonic) < _BROKER_REPROBE_INTERVAL_SECONDS
+        ):
             return False
         self._last_broker_probe_monotonic = now_mono
 
@@ -252,9 +275,11 @@ class LiveTelemetryStream:
             return False
 
         self._disconnect_mqtt_clients()
+        sub: Any = None
+        pub: Any = None
         try:
-            sub = mqtt_client.Client(client_id=f"{self._mqtt_client_id}-sub")
-            pub = mqtt_client.Client(client_id=f"{self._mqtt_client_id}-pub")
+            sub = self._build_mqtt_client(mqtt_client, f"{self._mqtt_client_id}-sub")
+            pub = self._build_mqtt_client(mqtt_client, f"{self._mqtt_client_id}-pub")
             if self._mqtt_username:
                 sub.username_pw_set(self._mqtt_username, self._mqtt_password)
                 pub.username_pw_set(self._mqtt_username, self._mqtt_password)
@@ -277,12 +302,12 @@ class LiveTelemetryStream:
             sub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
             sub.subscribe(f"{self._topic_prefix}/+/device/+/+")
             sub.loop_start()
+            self._sub_client = sub
 
             pub.connect(self._mqtt_host, self._mqtt_port, keepalive=30)
             pub.loop_start()
-
-            self._sub_client = sub
             self._pub_client = pub
+
             self._set_mqtt_connected(True)
             logger.info(
                 "LiveTelemetryStream connected to MQTT broker %s:%d (topic prefix=%s).",
@@ -298,6 +323,10 @@ class LiveTelemetryStream:
                 self._mqtt_port,
                 exc,
             )
+            if self._sub_client is not sub:
+                self._close_mqtt_client(sub)
+            if self._pub_client is not pub:
+                self._close_mqtt_client(pub)
             self._disconnect_mqtt_clients()
             return False
 

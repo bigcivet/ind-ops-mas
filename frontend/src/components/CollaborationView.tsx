@@ -300,8 +300,10 @@ export function CollaborationView({
           // Keep last known summary silently without interrupting user input
         }
       } finally {
-        if (activeController === controller) activeController = null;
-        inFlight = false;
+        if (activeController === controller) {
+          activeController = null;
+          inFlight = false;
+        }
       }
     };
 
@@ -310,7 +312,14 @@ export function CollaborationView({
     }, 4500);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "hidden") {
+        const current = activeController;
+        if (current) {
+          activeController = null;
+          inFlight = false;
+          current.abort();
+        }
+      } else if (document.visibilityState === "visible") {
         void syncSummarySilently();
       }
     };
@@ -320,7 +329,10 @@ export function CollaborationView({
       disposed = true;
       window.clearInterval(timerId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      activeController?.abort();
+      const current = activeController;
+      activeController = null;
+      inFlight = false;
+      current?.abort();
     };
   }, []);
 

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import math
+import sys
 import time
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from ind_ops_mas.api import create_app
@@ -272,3 +276,139 @@ def test_fastapi_lifespan_isolates_live_stream_by_default_and_runs_when_enabled(
     assert stream_ref is not None
     assert stream_ref.is_running is False
     assert app_live.state.runtime.live_stream is None
+
+
+def test_file_sqlite_enables_wal_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:
+    file_engine = init_db(_sqlite_url(tmp_path / "wal_check.db"))
+    mem_engine = init_db("sqlite:///:memory:")
+    try:
+        with file_engine.connect() as conn:
+            journal_mode = str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower()
+            busy_timeout = int(conn.execute(text("PRAGMA busy_timeout")).scalar() or 0)
+            foreign_keys = int(conn.execute(text("PRAGMA foreign_keys")).scalar() or 0)
+            assert journal_mode == "wal"
+            assert busy_timeout == 5000
+            assert foreign_keys == 1
+
+        with mem_engine.connect() as conn:
+            mem_mode = str(conn.execute(text("PRAGMA journal_mode")).scalar()).lower()
+            assert mem_mode == "memory"
+            assert int(conn.execute(text("PRAGMA busy_timeout")).scalar() or 0) == 5000
+            assert int(conn.execute(text("PRAGMA foreign_keys")).scalar() or 0) == 1
+    finally:
+        file_engine.dispose()
+        mem_engine.dispose()
+
+
+def test_live_stream_rejects_non_finite_interval_and_initial_probe_not_skipped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_factory, engine = _make_db(tmp_path, "guards.db")
+    try:
+        for bad_interval in (math.nan, math.inf, -math.inf, 0.0, -1.5):
+            with pytest.raises(ValueError, match="finite number > 0"):
+                LiveTelemetryStream(session_factory, interval_seconds=bad_interval)
+
+        # Even if system monotonic clock is < 60s, initial non-forced probe must execute
+        probe_calls: list[tuple[str, int]] = []
+        monkeypatch.setattr("ind_ops_mas.mqtt.live_stream.time.monotonic", lambda: 12.0)
+
+        def _fake_probe(host: str, port: int, timeout: float = 0.25) -> bool:
+            probe_calls.append((host, port))
+            return False
+
+        monkeypatch.setattr("ind_ops_mas.mqtt.live_stream._probe_tcp_broker", _fake_probe)
+
+        fake_paho_client = types.ModuleType("paho.mqtt.client")
+        fake_paho_client.Client = object  # type: ignore[attr-defined]
+        fake_paho_mqtt = types.ModuleType("paho.mqtt")
+        fake_paho_mqtt.client = fake_paho_client  # type: ignore[attr-defined]
+        fake_paho = types.ModuleType("paho")
+        fake_paho.mqtt = fake_paho_mqtt  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "paho", fake_paho)
+        monkeypatch.setitem(sys.modules, "paho.mqtt", fake_paho_mqtt)
+        monkeypatch.setitem(sys.modules, "paho.mqtt.client", fake_paho_client)
+
+        stream = LiveTelemetryStream(session_factory, mqtt_port=18998)
+        assert stream._try_connect_mqtt_broker(force=False) is False
+        assert probe_calls == [("127.0.0.1", 18998)]
+    finally:
+        engine.dispose()
+
+
+def test_mqtt_partial_connect_failure_cleans_up_sub_and_supports_v2_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_factory, engine = _make_db(tmp_path, "mqtt_v2_cleanup.db")
+    try:
+        created_clients: list[_FakeMqttClient] = []
+
+        class _FakeCallbackApiVersion:
+            VERSION1 = "v1"
+            VERSION2 = "v2"
+
+        class _FakeMqttClient:
+            def __init__(
+                self,
+                *,
+                callback_api_version: object | None = None,
+                client_id: str = "",
+            ) -> None:
+                self.callback_api_version = callback_api_version
+                self.client_id = client_id
+                self.loop_started = False
+                self.loop_stopped = False
+                self.disconnected = False
+                self.on_message = None
+                created_clients.append(self)
+
+            def username_pw_set(self, _u: str, _p: str) -> None:
+                return None
+
+            def connect(self, _host: str, _port: int, keepalive: int = 30) -> None:
+                if self.client_id.endswith("-pub"):
+                    raise OSError("simulated pub connect failure")
+
+            def subscribe(self, _topic: str) -> None:
+                return None
+
+            def loop_start(self) -> None:
+                self.loop_started = True
+
+            def loop_stop(self) -> None:
+                self.loop_stopped = True
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        fake_paho_client = types.ModuleType("paho.mqtt.client")
+        fake_paho_client.CallbackAPIVersion = _FakeCallbackApiVersion  # type: ignore[attr-defined]
+        fake_paho_client.Client = _FakeMqttClient  # type: ignore[attr-defined]
+        fake_paho_mqtt = types.ModuleType("paho.mqtt")
+        fake_paho_mqtt.client = fake_paho_client  # type: ignore[attr-defined]
+        fake_paho = types.ModuleType("paho")
+        fake_paho.mqtt = fake_paho_mqtt  # type: ignore[attr-defined]
+
+        monkeypatch.setitem(sys.modules, "paho", fake_paho)
+        monkeypatch.setitem(sys.modules, "paho.mqtt", fake_paho_mqtt)
+        monkeypatch.setitem(sys.modules, "paho.mqtt.client", fake_paho_client)
+        monkeypatch.setattr(
+            "ind_ops_mas.mqtt.live_stream._probe_tcp_broker",
+            lambda _h, _p, timeout=0.25: True,
+        )
+
+        stream = LiveTelemetryStream(session_factory, mqtt_port=1883)
+        assert stream._try_connect_mqtt_broker(force=True) is False
+        assert stream.mqtt_connected is False
+        assert len(created_clients) == 2
+
+        sub_client = created_clients[0]
+        assert sub_client.callback_api_version == "v2"
+        assert sub_client.loop_started is True
+        # Must NOT leak sub background loop/connection when pub.connect() fails
+        assert sub_client.loop_stopped is True
+        assert sub_client.disconnected is True
+    finally:
+        engine.dispose()

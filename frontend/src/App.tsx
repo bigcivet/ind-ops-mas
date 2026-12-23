@@ -49,36 +49,59 @@ export function App() {
   }>({ deviceId: "cnc-01", query: "" });
 
   const globalSyncInFlightRef = useRef<boolean>(false);
+  const globalAbortRef = useRef<AbortController | null>(null);
 
-  const refreshGlobalStatus = useCallback(async (signal?: AbortSignal) => {
-    if (globalSyncInFlightRef.current) return;
-    globalSyncInFlightRef.current = true;
-    try {
-      const [healthRes, approvalsRes] = await Promise.allSettled([
-        apiClient.getHealth({ signal }),
-        apiClient.listApprovals("pending", { signal }),
-      ]);
-
-      if (signal?.aborted) return;
-
-      if (healthRes.status === "fulfilled") {
-        setHealth(healthRes.value);
-        setHealthError(false);
-      } else if (!isAbortError(healthRes.reason)) {
-        setHealthError(true);
-      }
-
-      if (approvalsRes.status === "fulfilled") {
-        setPendingApprovals(approvalsRes.value.total);
-      }
-    } finally {
-      globalSyncInFlightRef.current = false;
-    }
+  const abortGlobalSync = useCallback((targetController?: AbortController | null) => {
+    const current = globalAbortRef.current;
+    if (!current) return;
+    if (targetController && current !== targetController) return;
+    globalAbortRef.current = null;
+    globalSyncInFlightRef.current = false;
+    current.abort();
   }, []);
+
+  const refreshGlobalStatus = useCallback(
+    async (options?: { force?: boolean }) => {
+      const force = Boolean(options?.force);
+      if (force) {
+        abortGlobalSync();
+      } else if (globalSyncInFlightRef.current) {
+        return;
+      }
+
+      const controller = new AbortController();
+      globalAbortRef.current = controller;
+      globalSyncInFlightRef.current = true;
+      try {
+        const [healthRes, approvalsRes] = await Promise.allSettled([
+          apiClient.getHealth({ signal: controller.signal }),
+          apiClient.listApprovals("pending", { signal: controller.signal }),
+        ]);
+
+        if (controller.signal.aborted || globalAbortRef.current !== controller) return;
+
+        if (healthRes.status === "fulfilled") {
+          setHealth(healthRes.value);
+          setHealthError(false);
+        } else if (!isAbortError(healthRes.reason)) {
+          setHealthError(true);
+        }
+
+        if (approvalsRes.status === "fulfilled") {
+          setPendingApprovals(approvalsRes.value.total);
+        }
+      } finally {
+        if (globalAbortRef.current === controller) {
+          globalAbortRef.current = null;
+          globalSyncInFlightRef.current = false;
+        }
+      }
+    },
+    [abortGlobalSync],
+  );
 
   useEffect(() => {
     let disposed = false;
-    let activeController: AbortController | null = null;
 
     const triggerSync = () => {
       if (
@@ -88,27 +111,17 @@ export function App() {
       ) {
         return;
       }
-      const controller = new AbortController();
-      activeController = controller;
-      void refreshGlobalStatus(controller.signal).finally(() => {
-        if (activeController === controller) {
-          activeController = null;
-        }
-      });
+      void refreshGlobalStatus({ force: false });
     };
 
-    // Initial mount fetch (runs immediately regardless of visibility)
-    const initController = new AbortController();
-    activeController = initController;
-    void refreshGlobalStatus(initController.signal).finally(() => {
-      if (activeController === initController) {
-        activeController = null;
-      }
-    });
+    // Initial mount fetch (force=true prevents StrictMode double-mount drops)
+    void refreshGlobalStatus({ force: true });
 
     const timerId = window.setInterval(triggerSync, 4500);
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "hidden") {
+        abortGlobalSync();
+      } else if (document.visibilityState === "visible") {
         triggerSync();
       }
     };
@@ -118,9 +131,9 @@ export function App() {
       disposed = true;
       window.clearInterval(timerId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      activeController?.abort();
+      abortGlobalSync();
     };
-  }, [refreshGlobalStatus]);
+  }, [abortGlobalSync, refreshGlobalStatus]);
 
   const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {
     setCollabDraft({ deviceId, query: presetQuery });
@@ -368,7 +381,7 @@ export function App() {
                 initialDeviceId={collabDraft.deviceId}
                 initialQuery={collabDraft.query}
                 pendingApprovalCount={pendingApprovals}
-                onApprovalsChanged={() => void refreshGlobalStatus()}
+                onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
                 onJumpToApprovals={() => setActiveTab("approvals")}
                 onJumpToMonitor={() => setActiveTab("monitor")}
                 onJumpToMcp={() => setActiveTab("mcp")}
@@ -381,10 +394,10 @@ export function App() {
               />
             )}
             {activeTab === "approvals" && (
-              <ApprovalsView onApprovalsChanged={() => void refreshGlobalStatus()} />
+              <ApprovalsView onApprovalsChanged={() => void refreshGlobalStatus({ force: true })} />
             )}
             {activeTab === "mcp" && (
-              <McpServersView onStatusChanged={() => void refreshGlobalStatus()} />
+              <McpServersView onStatusChanged={() => void refreshGlobalStatus({ force: true })} />
             )}
           </motion.div>
         </AnimatePresence>

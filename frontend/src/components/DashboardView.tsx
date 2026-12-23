@@ -111,10 +111,12 @@ export function DashboardView({
       setErrorBanner({ code, message });
       if (manual) toast.error(`[${code}] ${message}`);
     } finally {
-      if (manual) {
-        setManualRefreshing(false);
-      } else {
-        setLoadingDevices(false);
+      if (!signal?.aborted) {
+        if (manual) {
+          setManualRefreshing(false);
+        } else {
+          setLoadingDevices(false);
+        }
       }
     }
   }, []);
@@ -219,8 +221,8 @@ export function DashboardView({
       } finally {
         if (silentAbortRef.current === controller) {
           silentAbortRef.current = null;
+          silentInFlightRef.current = false;
         }
-        silentInFlightRef.current = false;
       }
     };
 
@@ -229,7 +231,14 @@ export function DashboardView({
     }, LIVE_POLL_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "hidden") {
+        const current = silentAbortRef.current;
+        if (current) {
+          silentAbortRef.current = null;
+          silentInFlightRef.current = false;
+          current.abort();
+        }
+      } else if (document.visibilityState === "visible") {
         void runSilentSync();
       }
     };
@@ -239,9 +248,10 @@ export function DashboardView({
       disposed = true;
       window.clearInterval(timerId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      silentAbortRef.current?.abort();
+      const current = silentAbortRef.current;
       silentAbortRef.current = null;
       silentInFlightRef.current = false;
+      current?.abort();
     };
   }, [liveEnabled]);
 
