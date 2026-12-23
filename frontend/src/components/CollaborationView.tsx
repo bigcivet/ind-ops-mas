@@ -42,6 +42,7 @@ import type {
   CollaborationResponse,
   DeviceItem,
   RunMode,
+  UserRole,
 } from "../types/api";
 import { AnimatedBeamFlow } from "./fx/AnimatedBeamFlow";
 import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
@@ -52,6 +53,7 @@ import { GhostSelect, type GhostSelectOption } from "./ui/ghost-select";
 import { Skeleton } from "./ui/skeleton";
 
 interface CollaborationViewProps {
+  userRole: UserRole;
   initialDeviceId?: string | null;
   initialQuery?: string;
   pendingApprovalCount: number;
@@ -207,6 +209,7 @@ function FormattedFinalAnswer({ text }: { text: string }) {
 }
 
 export function CollaborationView({
+  userRole,
   initialDeviceId,
   initialQuery,
   pendingApprovalCount,
@@ -215,6 +218,7 @@ export function CollaborationView({
   onJumpToMonitor,
   onJumpToMcp,
 }: CollaborationViewProps) {
+  const canRun = userRole === "admin" || userRole === "operator";
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [loadingSummary, setLoadingSummary] = useState<boolean>(true);
@@ -410,6 +414,10 @@ export function CollaborationView({
     targetQuery: string,
     targetDeviceId: string | null,
   ) => {
+    if (!canRun) {
+      toast.warning("只读巡检视角无发起多智能体协同诊断权限。");
+      return;
+    }
     const trimmed = targetQuery.trim();
     if (!trimmed) {
       setErrorState({ message: "请输入运维诊断指令或点击“+”选择快捷场景。" });
@@ -662,28 +670,27 @@ export function CollaborationView({
       </div>
 
       {/* ================================================================
-          PRISMATIC COMMAND BOX WITH FRAMELESS GHOST SELECTORS
+          CLEAN APPLE / LINEAR COMMAND COMPOSER (NO COLORED BOTTOM STRIP)
          ================================================================ */}
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
         <div
           data-composer-shell="true"
           data-running={running ? "true" : undefined}
-          className="prismatic-composer relative rounded-[26px] p-4 sm:p-5 transition-all focus-within:border-[var(--glass-border-strong)]"
+          className="minimal-composer relative rounded-[26px] p-4 sm:p-5"
         >
-          {/* Clipped Soft Flowing Prismatic Bottom Dispersion Glow + Edge Refraction Rim */}
-          <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">
-            <div aria-hidden="true" className="prismatic-bottom-aura" />
-            <div aria-hidden="true" className="prismatic-bottom-rim" />
-          </div>
-
           <div className="relative z-10">
             <textarea
               rows={isHomeIdle ? 3 : 2}
               maxLength={MAX_QUERY_LEN}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="描述设备异常或直接提问，例如：cnc-01 主轴温度升高，排查根因、检索 SOP 并起草维修工单…"
-              className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              placeholder={
+                canRun
+                  ? "描述设备异常或直接提问，例如：cnc-01 主轴温度升高，排查根因、检索 SOP 并起草维修工单…"
+                  : "只读巡检视角：可浏览下方实时态势与历史协同轨迹（发起诊断需运维员或管理员权限）"
+              }
+              disabled={!canRun}
+              className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
             />
 
             {/* Clean Bottom Composer Bar (Claude / Linear Ghost Selectors) */}
@@ -758,7 +765,8 @@ export function CollaborationView({
                   type="submit"
                   variant="apple"
                   size="sm"
-                  disabled={running}
+                  disabled={running || !canRun}
+                  data-start-diagnosis-btn="true"
                   className="ml-1 px-4 font-semibold"
                 >
                   {running ? (
@@ -774,6 +782,17 @@ export function CollaborationView({
             </div>
           </div>
         </div>
+
+        {!canRun && (
+          <div
+            data-viewer-readonly-notice="true"
+            className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2 text-xs text-[var(--text-muted)]"
+          >
+            <span>
+              只读巡检视角：当前账号可查看全厂态势与历史诊断记录，发起多智能体协同诊断需运维员或管理员权限。
+            </span>
+          </div>
+        )}
 
         {errorState && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200">

@@ -10,10 +10,12 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { ArrowRight, Radio } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import { cn, formatShortTime } from "../lib/utils";
 import type { DeviceItem, TelemetryPoint } from "../types/api";
 import { NumberTicker } from "./fx/NumberTicker";
+import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 
 type MetricKey = "temperature" | "vibration" | "current" | "rpm";
@@ -33,6 +35,7 @@ interface TelemetryChartProps {
   records: TelemetryPoint[];
   loading: boolean;
   liveEnabled?: boolean;
+  onJumpToAssets?: () => void;
 }
 
 interface ChartRow {
@@ -229,6 +232,7 @@ export function TelemetryChart({
   records,
   loading,
   liveEnabled = true,
+  onJumpToAssets,
 }: TelemetryChartProps) {
   const { theme } = useTheme();
   const prefersReduced = useReducedMotion();
@@ -681,8 +685,27 @@ export function TelemetryChart({
         {loading ? (
           <Skeleton className="h-[300px] w-full" />
         ) : chartData.length === 0 ? (
-          <div className="flex h-[300px] items-center justify-center rounded-xl border border-dashed border-[var(--glass-border)] text-xs text-[var(--text-muted)]">
-            该设备暂无遥测采样记录。
+          <div
+            data-telemetry-empty="true"
+            className="flex h-[300px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--glass-border)] px-6 text-center"
+          >
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+              <Radio className="h-4 w-4" />
+            </div>
+            <div className="space-y-1">
+              <p className="m-0 text-sm font-medium text-[var(--text-primary)]">
+                等待设备通过 HTTP / MQTT 推送首帧数据
+              </p>
+              <p className="m-0 text-xs text-[var(--text-muted)]">
+                设备 <code className="font-mono">{device.device_id}</code> 已完成注册，收到首帧遥测后将在此实时渲染趋势曲线。
+              </p>
+            </div>
+            {onJumpToAssets && (
+              <RippleButton variant="glass" size="xs" onClick={onJumpToAssets}>
+                <span>前往「设备接入」查看连接命令</span>
+                <ArrowRight className="h-3 w-3" />
+              </RippleButton>
+            )}
           </div>
         ) : (
           <div className="h-[306px] w-full">

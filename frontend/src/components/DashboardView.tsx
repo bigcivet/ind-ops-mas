@@ -14,6 +14,7 @@ import type {
   AlertSeverity,
   DeviceItem,
   DeviceStatus,
+  ProductionLineItem,
   TelemetryPoint,
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
@@ -22,8 +23,12 @@ import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 
 interface DashboardViewProps {
+  initialLineFilter?: string | null;
+  initialDeviceId?: string | null;
+  initialSelectSeq?: number;
   onJumpToCollaborate: (deviceId: string, presetQuery: string) => void;
   onJumpToMcp: () => void;
+  onJumpToAssets: () => void;
 }
 
 const LIVE_POLL_INTERVAL_MS = 2500;
@@ -197,14 +202,21 @@ function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps)
 }
 
 export function DashboardView({
+  initialLineFilter,
+  initialDeviceId,
+  initialSelectSeq,
   onJumpToCollaborate,
   onJumpToMcp,
+  onJumpToAssets,
 }: DashboardViewProps) {
   const { theme } = useTheme();
+  const [productionLines, setProductionLines] = useState<ProductionLineItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [lineFilter, setLineFilter] = useState<string>("all");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [lineFilter, setLineFilter] = useState<string>(initialLineFilter || "all");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
+    initialDeviceId ?? null,
+  );
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [sparklinesByDevice, setSparklinesByDevice] = useState<
     Record<string, TelemetryPoint[]>
@@ -227,6 +239,15 @@ export function DashboardView({
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId;
   }, [selectedDeviceId]);
+
+  useEffect(() => {
+    if (initialLineFilter) {
+      setLineFilter(initialLineFilter);
+    }
+    if (initialDeviceId) {
+      setSelectedDeviceId(initialDeviceId);
+    }
+  }, [initialDeviceId, initialLineFilter, initialSelectSeq]);
 
   const fetchSparklinesForDevices = useCallback(
     async (
@@ -279,7 +300,11 @@ export function DashboardView({
       setErrorBanner(null);
       try {
         const targetDeviceId = selectedDeviceIdRef.current;
-        const [devRes, alertRes, telRes] = await Promise.all([
+        const [linesRes, devRes, alertRes, telRes] = await Promise.all([
+          apiClient.listLines({ signal }).catch((err) => {
+            if (isAbortError(err)) throw err;
+            return null;
+          }),
           apiClient.listDevices({ signal }),
           apiClient.listAlerts({ signal }),
           manual && targetDeviceId
@@ -291,6 +316,7 @@ export function DashboardView({
         ]);
         if (signal.aborted) return;
 
+        if (linesRes) setProductionLines(linesRes.lines);
         setDevices(devRes.devices);
         setAlerts(alertRes.alerts);
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
@@ -412,7 +438,11 @@ export function DashboardView({
       const targetDeviceId = selectedDeviceIdRef.current;
 
       try {
-        const [devRes, alertRes, telRes] = await Promise.all([
+        const [linesRes, devRes, alertRes, telRes] = await Promise.all([
+          apiClient.listLines({ signal: controller.signal }).catch((err) => {
+            if (isAbortError(err)) throw err;
+            return null;
+          }),
           apiClient.listDevices({ signal: controller.signal }),
           apiClient.listAlerts({ signal: controller.signal }),
           targetDeviceId
@@ -425,6 +455,7 @@ export function DashboardView({
 
         if (disposed || controller.signal.aborted) return;
 
+        if (linesRes) setProductionLines(linesRes.lines);
         setDevices(devRes.devices);
         setAlerts(alertRes.alerts);
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
@@ -495,15 +526,32 @@ export function DashboardView({
     };
   }, [fetchSparklinesForDevices, liveEnabled]);
 
-  const lines = useMemo(
-    () => Array.from(new Set(devices.map((d) => d.line_id))).sort(),
-    [devices],
-  );
+  const lineOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const line of productionLines) {
+      map.set(line.line_id, line.name);
+    }
+    for (const dev of devices) {
+      if (!map.has(dev.line_id)) {
+        map.set(dev.line_id, dev.line_id);
+      }
+    }
+    return Array.from(map.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([lineId, name]) => ({ lineId, name }));
+  }, [devices, productionLines]);
 
   const filteredDevices = useMemo(() => {
     if (lineFilter === "all") return devices;
     return devices.filter((d) => d.line_id === lineFilter);
   }, [devices, lineFilter]);
+
+  useEffect(() => {
+    if (filteredDevices.length === 0) return;
+    if (!selectedDeviceId || !filteredDevices.some((d) => d.device_id === selectedDeviceId)) {
+      setSelectedDeviceId(filteredDevices[0].device_id);
+    }
+  }, [filteredDevices, selectedDeviceId]);
 
   const selectedDevice = useMemo(
     () => devices.find((d) => d.device_id === selectedDeviceId) ?? null,
@@ -563,24 +611,38 @@ export function DashboardView({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
         {/* LEFT MASTER SIDEBAR (4 Cols): Sparklines + Live Primary Reading + Smooth Health Score */}
         <aside className="lg:col-span-4 space-y-3">
-          <div className="flex items-center justify-between gap-2 px-1">
-            <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
-              {(["all", ...lines] as const).map((line) => {
-                const active = lineFilter === line;
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl bg-[var(--glass-pill-bg)] p-0.5">
+              <button
+                type="button"
+                data-monitor-line-tab="all"
+                onClick={() => setLineFilter("all")}
+                className={cn(
+                  "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  lineFilter === "all"
+                    ? "liquid-pill-active text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                )}
+              >
+                全部
+              </button>
+              {lineOptions.map((line) => {
+                const active = lineFilter === line.lineId;
                 return (
                   <button
-                    key={line}
+                    key={line.lineId}
                     type="button"
-                    onClick={() => setLineFilter(line)}
+                    title={line.name}
+                    data-monitor-line-tab={line.lineId}
+                    onClick={() => setLineFilter(line.lineId)}
                     className={cn(
-                      "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                      line !== "all" && "font-mono",
+                      "rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                       active
                         ? "liquid-pill-active text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                     )}
                   >
-                    {line === "all" ? "全部" : line}
+                    {line.lineId}
                   </button>
                 );
               })}
@@ -698,6 +760,16 @@ export function DashboardView({
                           </div>
                           <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                             <span className="truncate">{dev.device_id}</span>
+                            <span
+                              className={cn(
+                                "shrink-0 rounded px-1 py-[1px] text-[9px] font-medium uppercase leading-none",
+                                dev.protocol === "http"
+                                  ? "bg-violet-500/12 text-violet-600 dark:text-violet-300"
+                                  : "bg-sky-500/12 text-sky-600 dark:text-sky-300",
+                              )}
+                            >
+                              {dev.protocol}
+                            </span>
                             {latestTemp !== null && (
                               <>
                                 <span className="opacity-50">·</span>
@@ -775,7 +847,7 @@ export function DashboardView({
               {/* Device Editorial Header + High-Contrast Diagnose CTA */}
               <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
                     <span
                       className={cn(
                         "h-1.5 w-1.5 rounded-full",
@@ -787,6 +859,21 @@ export function DashboardView({
                     <span>{selectedDevice.device_id}</span>
                     <span>·</span>
                     <span>{selectedDevice.line_id}</span>
+                    <span
+                      className={cn(
+                        "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase leading-none",
+                        selectedDevice.protocol === "http"
+                          ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                          : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                      )}
+                    >
+                      {selectedDevice.protocol}
+                    </span>
+                    {!selectedDevice.simulator_enabled && (
+                      <span className="inline-flex items-center rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-sans text-[10px] font-medium leading-none text-emerald-700 dark:text-emerald-300">
+                        外部接入
+                      </span>
+                    )}
                   </div>
                   <h2 className="mt-1 text-xl sm:text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
                     {selectedDevice.name}
@@ -815,6 +902,7 @@ export function DashboardView({
                   records={telemetry}
                   loading={loadingTelemetry}
                   liveEnabled={liveEnabled}
+                  onJumpToAssets={onJumpToAssets}
                 />
               </div>
 
