@@ -27,6 +27,12 @@ _SALT_BYTES: Final[int] = 16
 _ENC_PREFIX: Final[str] = "enc:v1:"
 _ENC_NONCE_BYTES: Final[int] = 16
 _ENC_TAG_BYTES: Final[int] = 32
+_BASE64_URLSAFE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+=*$")
+_BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bBearer\s+[A-Za-z0-9._~+/=-]{4,}",
+    flags=re.IGNORECASE,
+)
+_SK_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\bsk-[A-Za-z0-9_-]{4,}")
 _KEY_FILE_LOCK = threading.Lock()
 
 MAX_SAFE_HTTP_RESPONSE_BYTES: Final[int] = 1_048_576  # 1 MiB
@@ -83,6 +89,10 @@ class SsrfValidationError(ValueError):
 
 class ResponseTooLargeError(RuntimeError):
     """Raised when an external HTTP response exceeds the maximum permitted byte size."""
+
+    def __init__(self, message: str, *, partial: bytes = b"") -> None:
+        super().__init__(message)
+        self.partial = partial
 
 
 class UserRole(str, Enum):
@@ -302,6 +312,8 @@ def decrypt_secret(encrypted_token: str | None, *, master_key: bytes) -> str:
     if not encrypted_token.startswith(_ENC_PREFIX):
         raise ValueError("Unsupported encrypted secret format.")
     payload_b64 = encrypted_token[len(_ENC_PREFIX) :]
+    if not payload_b64 or not _BASE64_URLSAFE_RE.fullmatch(payload_b64):
+        raise ValueError("Corrupted encrypted secret encoding.")
     try:
         blob = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
     except (ValueError, UnicodeEncodeError) as exc:
@@ -345,6 +357,41 @@ def mask_auth_token(raw_token: str | None) -> str:
     if len(cleaned) <= 4:
         return "••••"
     return f"••••{cleaned[-4:]}"
+
+
+def redact_secret(text: str, *secrets_to_mask: str | None) -> str:
+    """Redact explicit secret values (and URL-encoded/Bearer/sk- forms) from untrusted error text."""
+    if not text:
+        return ""
+    sanitized = str(text)
+    candidates: set[str] = set()
+    for raw_secret in secrets_to_mask:
+        if not raw_secret:
+            continue
+        cleaned = str(raw_secret).strip()
+        if not cleaned:
+            continue
+        parts = [cleaned]
+        if cleaned.lower().startswith("bearer ") and len(cleaned) > 7:
+            inner = cleaned[7:].strip()
+            if inner:
+                parts.append(inner)
+        for item in parts:
+            candidates.add(item)
+            quoted = urllib.parse.quote(item, safe="")
+            if quoted:
+                candidates.add(quoted)
+            quoted_plus = urllib.parse.quote_plus(item)
+            if quoted_plus:
+                candidates.add(quoted_plus)
+
+    for token in sorted(candidates, key=len, reverse=True):
+        if token in sanitized:
+            sanitized = sanitized.replace(token, "[REDACTED]")
+
+    sanitized = _BEARER_TOKEN_RE.sub("[REDACTED]", sanitized)
+    sanitized = _SK_KEY_RE.sub("[REDACTED]", sanitized)
+    return sanitized
 
 
 # ---------------------------------------------------------------------------
@@ -533,8 +580,11 @@ def read_bounded_bytes(stream: Any, *, max_bytes: int = MAX_SAFE_HTTP_RESPONSE_B
             break
         total += len(chunk)
         if total > max_bytes:
+            chunks.append(chunk)
+            partial = b"".join(chunks)[:max_bytes]
             raise ResponseTooLargeError(
-                f"外部服务响应体超过安全上限（{max_bytes} bytes），已中止读取。"
+                f"外部服务响应体超过安全上限（{max_bytes} bytes），已中止读取。",
+                partial=partial,
             )
         chunks.append(chunk)
     return b"".join(chunks)
@@ -608,6 +658,7 @@ __all__ = [
     "mask_auth_token",
     "permissions_for_role",
     "read_bounded_bytes",
+    "redact_secret",
     "resolve_master_key",
     "safe_http_request",
     "validate_http_header_name",

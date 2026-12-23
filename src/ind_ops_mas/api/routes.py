@@ -73,7 +73,7 @@ from ind_ops_mas.mcp_servers.external_mcp import (
     parse_discovered_tools_json,
 )
 from ind_ops_mas.mcp_servers.gateway import custom_mcp_row_to_status_item
-from ind_ops_mas.security import UserRole, decrypt_secret, resolve_master_key
+from ind_ops_mas.security import UserRole, decrypt_secret, redact_secret, resolve_master_key
 
 router = APIRouter()
 
@@ -848,6 +848,7 @@ def decide_approval(
                     # Commit approval claim before performing outbound network call.
                     session.commit()
 
+                    raw_token: str | None = None
                     try:
                         master_key = resolve_master_key(
                             secret_key=runtime.settings.secret_key,
@@ -876,7 +877,7 @@ def decide_approval(
                         ext_err: str | None = None
                     except Exception as exc:  # noqa: BLE001
                         ext_ok = False
-                        ext_err = str(exc) or exc.__class__.__name__
+                        ext_err = redact_secret(str(exc) or exc.__class__.__name__, raw_token)
                         executed_effect = (
                             f"Approved external MCP write {ext_server_name}.{ext_tool_name}, "
                             f"but remote execution failed: {ext_err}"

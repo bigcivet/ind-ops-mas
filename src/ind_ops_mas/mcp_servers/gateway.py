@@ -58,7 +58,7 @@ from ind_ops_mas.mcp_servers.external_mcp import (
 from ind_ops_mas.mcp_servers.knowledge_mcp import KnowledgeMcpService, build_knowledge_mcp_server
 from ind_ops_mas.mcp_servers.telemetry_mcp import TelemetryMcpService, build_telemetry_mcp_server
 from ind_ops_mas.mcp_servers.workorder_mcp import WorkorderMcpService, build_workorder_mcp_server
-from ind_ops_mas.security import decrypt_secret, resolve_master_key
+from ind_ops_mas.security import decrypt_secret, redact_secret, resolve_master_key
 
 _SERVER_METADATA: Final[
     dict[McpServerName, tuple[Literal["read_only", "read_write_guarded"], str, str]]
@@ -560,6 +560,7 @@ class McpToolGateway:
                 latency_ms=latency_ms,
             )
 
+        decrypted_token: str | None = None
         try:
             decrypted_token = (
                 decrypt_secret(auth_token_encrypted, master_key=self._resolve_master_key())
@@ -593,7 +594,7 @@ class McpToolGateway:
             )
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
-            err_msg = str(exc) or exc.__class__.__name__
+            err_msg = redact_secret(str(exc) or exc.__class__.__name__, decrypted_token)
             self._write_audit_log(
                 trace_id=resolved_trace_id,
                 server_name=cleaned_server,

@@ -412,7 +412,49 @@ async def test_mcp_server_connection(
                 master_key=_master_key(runtime),
             )
         except ValueError:
-            decrypted_token = None
+            now = utc_now()
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            fail_msg = "凭据解密失败（本地主密钥已变更或密文已损坏），请重新配置鉴权 Token 后再执行探活。"
+            with runtime.session_factory() as session:
+                row_to_update = session.scalar(
+                    select(CustomMcpServer).where(CustomMcpServer.server_name == server_name)
+                )
+                if row_to_update is not None:
+                    row_to_update.last_health_status = "error"
+                    row_to_update.last_health_message = fail_msg
+                    row_to_update.last_checked_at = now
+                    row_to_update.updated_at = now
+                session.add(
+                    AuditLog(
+                        trace_id=f"trace-mcp-{uuid4().hex[:12]}",
+                        server_name=server_name,
+                        caller_agent=caller_name,
+                        tool_name="test_custom_mcp",
+                        arguments_json=json.dumps(
+                            {
+                                "server_name": server_name,
+                                "endpoint_url": endpoint_url,
+                                "transport": transport,
+                                "discovered_count": 0,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        ok=False,
+                        error_message=fail_msg,
+                        latency_ms=latency_ms,
+                        created_at=now,
+                    )
+                )
+                session.commit()
+            return McpServerTestResponse(
+                server_name=server_name,
+                ok=False,
+                status="error",
+                latency_ms=latency_ms,
+                discovered_tools=[],
+                message=fail_msg,
+                checked_at=now,
+            )
 
     probe = await anyio.to_thread.run_sync(
         lambda: probe_external_mcp_server(

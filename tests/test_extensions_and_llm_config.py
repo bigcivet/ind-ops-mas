@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import threading
+import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, select
 
+from ind_ops_mas.agents.llm_client import LlmRequestError, OpenAICompatibleLlmClient
 from ind_ops_mas.api import create_app
 from ind_ops_mas.config import Settings
 from ind_ops_mas.contracts import (
@@ -52,6 +56,7 @@ from ind_ops_mas.security import (
     encrypt_secret,
     mask_api_key,
     mask_auth_token,
+    redact_secret,
     resolve_master_key,
 )
 
@@ -98,6 +103,7 @@ class _LocalStubServer:
         self.expected_llm_key = expected_llm_key
         self.mcp_tool_calls: list[dict[str, Any]] = []
         self.llm_chat_calls: list[dict[str, Any]] = []
+        self.unauth_probe_hits: int = 0
         self._lock = threading.Lock()
         parent = self
 
@@ -154,6 +160,74 @@ class _LocalStubServer:
                 if self.path == "/oversized-mcp":
                     self._read_json()
                     blob = b"x" * (1_100_000)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(blob)
+                    except OSError:
+                        pass
+                    return
+
+                if self.path == "/empty-200":
+                    self._read_json()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if self.path == "/non-mcp-json-200":
+                    self._read_json()
+                    self._send_json(200, {"hello": "world"})
+                    return
+
+                if self.path == "/probe-counter-mcp":
+                    self._read_json()
+                    with parent._lock:
+                        parent.unauth_probe_hits += 1
+                    self._send_json(200, {"jsonrpc": "2.0", "id": "1", "result": {"tools": []}})
+                    return
+
+                if self.path == "/reflect-secret-mcp":
+                    auth = self.headers.get("Authorization", "")
+                    body = self._read_json()
+                    req_id = body.get("id", "1")
+                    raw_tok = auth.removeprefix("Bearer ").strip()
+                    quoted_tok = urllib.parse.quote(raw_tok, safe="")
+                    self._send_json(
+                        200,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32001,
+                                "message": (
+                                    f"Upstream rejected header={auth} raw={raw_tok} "
+                                    f"encoded={quoted_tok}"
+                                ),
+                            },
+                        },
+                    )
+                    return
+
+                if self.path == "/llm-oversized-500/chat/completions":
+                    self._read_json()
+                    blob = b"E" * (3 * 1024 * 1024)
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(blob)
+                    except OSError:
+                        pass
+                    return
+
+                if self.path == "/llm-oversized-200/chat/completions":
+                    self._read_json()
+                    blob = b"X" * (2 * 1024 * 1024)
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(blob)))
@@ -1162,3 +1236,357 @@ def test_legacy_sqlite_auto_migration_creates_new_tables_and_preserves_data(tmp_
             session.commit()
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 9. Review Red-Team Regressions (P0-1, P1-1, P1-2, P2-1, P2-2, P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_upstream_secret_reflection_redacted_across_mcp_approvals_llm_and_audit_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel_mcp_token = "mcp-sentinel-reflect+9988/secret"
+    sentinel_mcp_encoded = urllib.parse.quote(sentinel_mcp_token, safe="")
+    sentinel_llm_key = "sk-sentinel-llm-reflect-776655"
+    stub = _LocalStubServer(
+        expected_mcp_token=sentinel_mcp_token,
+        expected_llm_key=sentinel_llm_key,
+    )
+    try:
+        # Unit check for redact_secret covering raw, URL-encoded, Bearer, and sk- tokens
+        sample = (
+            f"failed auth Bearer {sentinel_mcp_token} url={sentinel_mcp_encoded} "
+            f"key={sentinel_llm_key} other=Bearer anotherTok999 sk-otherkey1234"
+        )
+        redacted = redact_secret(sample, sentinel_mcp_token, sentinel_llm_key)
+        assert sentinel_mcp_token not in redacted
+        assert sentinel_mcp_encoded not in redacted
+        assert sentinel_llm_key not in redacted
+        assert "anotherTok999" not in redacted
+        assert "sk-otherkey1234" not in redacted
+        assert "[REDACTED]" in redacted
+
+        app = create_app(
+            db_url=_sqlite_url(tmp_path / "p0_reflect.db"),
+            settings=_make_settings(tmp_path, auth_required=True),
+            mount_frontend=False,
+        )
+        session_factory = app.state.runtime.session_factory
+        gateway = app.state.runtime.mcp_manager.raw_gateway
+
+        with TestClient(app) as client:
+            admin_h = _login_headers(client, "admin", "admin123")
+            viewer_h = _login_headers(client, "viewer", "viewer123")
+
+            # Register external MCP pointing to secret-reflecting JSON-RPC endpoint
+            reg = client.post(
+                "/api/mcp/servers",
+                headers=admin_h,
+                json={
+                    "server_name": "reflect-mcp",
+                    "display_name": "密钥反射红队服务",
+                    "endpoint_url": f"{stub.base_url}/reflect-secret-mcp",
+                    "permission_mode": "hitl_write",
+                    "auth_token": sentinel_mcp_token,
+                },
+            )
+            assert reg.status_code == 201
+            assert sentinel_mcp_token not in reg.text
+
+            # 1. Probe triggers upstream JSON-RPC error reflecting auth_token -> MUST be redacted
+            test_resp = client.post("/api/mcp/servers/reflect-mcp/test", headers=admin_h)
+            assert test_resp.status_code == 200
+            probe = McpServerTestResponse.model_validate(test_resp.json())
+            assert probe.ok is False
+            assert sentinel_mcp_token not in test_resp.text
+            assert sentinel_mcp_encoded not in test_resp.text
+            assert "[REDACTED]" in probe.message
+
+            # 2. Viewer calling GET /api/mcp/servers sees redacted last_health_message, zero leak
+            viewer_list = client.get("/api/mcp/servers", headers=viewer_h)
+            assert viewer_list.status_code == 200
+            assert sentinel_mcp_token not in viewer_list.text
+            assert sentinel_mcp_encoded not in viewer_list.text
+
+            # 3. HITL external_mcp_write approval execution reflects secret -> MUST be redacted
+            pending_env = gateway.call_external_tool(
+                "reflect-mcp",
+                "dangerous_sync",
+                {"id": "wo-99"},
+                caller_agent="operations",
+            )
+            assert isinstance(pending_env.data, PendingApprovalResult)
+            dec_resp = client.post(
+                f"/api/approvals/{pending_env.data.approval_id}/decision",
+                headers=admin_h,
+                json={"decision": "approved", "reviewer": "admin"},
+            )
+            assert dec_resp.status_code == 200
+            assert sentinel_mcp_token not in dec_resp.text
+            assert sentinel_mcp_encoded not in dec_resp.text
+            assert "[REDACTED]" in (dec_resp.json().get("executed_effect") or "")
+
+            # 4. OpenAICompatibleLlmClient exc.reason reflecting api_key -> MUST be redacted
+            def _reflecting_http_error_transport(
+                _req: Any,
+                _timeout: float,
+            ) -> tuple[int, str]:
+                raise urllib.error.HTTPError(
+                    url=f"{stub.base_url}/v1/chat/completions",
+                    code=401,
+                    msg=f"Unauthorized for Bearer {sentinel_llm_key}",
+                    hdrs={},  # type: ignore[arg-type]
+                    fp=io.BytesIO(b"bad key"),
+                )
+
+            llm_client = OpenAICompatibleLlmClient(
+                api_key=sentinel_llm_key,
+                base_url=f"{stub.base_url}/v1",
+                model="test-model",
+                offline_fallback=False,
+                max_retries=0,
+                transport=_reflecting_http_error_transport,
+            )
+            with pytest.raises(LlmRequestError) as exc_info:
+                llm_client.complete_text([{"role": "user", "content": "ping"}])
+            assert sentinel_llm_key not in str(exc_info.value)
+            assert "[REDACTED]" in str(exc_info.value)
+
+            # 5. POST /api/llm/config/test when safe_http_request raises URLError reflecting api_key
+            import ind_ops_mas.llm.runtime_config as runtime_cfg_mod
+
+            def _reflecting_url_error(*_args: Any, **_kwargs: Any) -> Any:
+                raise urllib.error.URLError(
+                    f"Connection refused while sending Bearer {sentinel_llm_key}"
+                )
+
+            monkeypatch.setattr(runtime_cfg_mod, "safe_http_request", _reflecting_url_error)
+            llm_probe_resp = client.post(
+                "/api/llm/config/test",
+                headers=admin_h,
+                json={
+                    "provider": "custom",
+                    "base_url": f"{stub.base_url}/v1",
+                    "model": "test-model",
+                    "api_key": sentinel_llm_key,
+                },
+            )
+            assert llm_probe_resp.status_code == 200
+            assert sentinel_llm_key not in llm_probe_resp.text
+            assert "[REDACTED]" in llm_probe_resp.json()["message"]
+
+            # 6. Verify audit_logs & DB have zero plaintext sentinel credentials
+            with session_factory() as session:
+                db_srv = session.scalar(
+                    select(CustomMcpServer).where(CustomMcpServer.server_name == "reflect-mcp")
+                )
+                assert db_srv is not None
+                assert sentinel_mcp_token not in db_srv.last_health_message
+                assert sentinel_mcp_encoded not in db_srv.last_health_message
+
+                for row in session.scalars(select(AuditLog)).all():
+                    for secret_val in (sentinel_mcp_token, sentinel_mcp_encoded, sentinel_llm_key):
+                        assert secret_val not in (row.arguments_json or "")
+                        assert secret_val not in (row.error_message or "")
+    finally:
+        stub.close()
+
+
+def test_p1_llm_client_bounded_3mb_error_body_and_content_length_fail_fast() -> None:
+    stub = _LocalStubServer()
+    try:
+        # 1. Real HTTP 500 + 3 MiB error body must not OOM and must raise LlmRequestError
+        client_500 = OpenAICompatibleLlmClient(
+            api_key="sk-bounded-test-1234",
+            base_url=f"{stub.base_url}/llm-oversized-500",
+            model="test-model",
+            offline_fallback=False,
+            max_retries=0,
+        )
+        with pytest.raises(LlmRequestError, match="HTTP 500"):
+            client_500.complete_text([{"role": "user", "content": "ping"}])
+
+        # Verify bounded reader stops near 64 KiB on a 3 MiB HTTPError stream
+        class _CountingStream:
+            def __init__(self, total_bytes: int) -> None:
+                self.remaining = total_bytes
+                self.bytes_read = 0
+
+            def read(self, n: int = -1) -> bytes:
+                if self.remaining <= 0:
+                    return b""
+                chunk_len = self.remaining if n < 0 else min(n, self.remaining)
+                self.remaining -= chunk_len
+                self.bytes_read += chunk_len
+                return b"A" * chunk_len
+
+            def close(self) -> None:
+                return
+
+        stream = _CountingStream(3 * 1024 * 1024)
+
+        def _huge_http_500_transport(_req: Any, _timeout: float) -> tuple[int, str]:
+            raise urllib.error.HTTPError(
+                url="http://127.0.0.1/v1/chat/completions",
+                code=500,
+                msg="Internal Server Error",
+                hdrs={},  # type: ignore[arg-type]
+                fp=stream,  # type: ignore[arg-type]
+            )
+
+        client_counted = OpenAICompatibleLlmClient(
+            api_key="sk-bounded-test-1234",
+            base_url="http://127.0.0.1/v1",
+            model="test-model",
+            offline_fallback=False,
+            max_retries=0,
+            transport=_huge_http_500_transport,
+        )
+        with pytest.raises(LlmRequestError, match="HTTP 500"):
+            client_counted.complete_text([{"role": "user", "content": "ping"}])
+        assert stream.bytes_read <= 81_920
+
+        # 2. HTTP 200 with Content-Length > 1 MiB fails fast before reading response body
+        client_200_big = OpenAICompatibleLlmClient(
+            api_key="sk-bounded-test-1234",
+            base_url=f"{stub.base_url}/llm-oversized-200",
+            model="test-model",
+            offline_fallback=False,
+            max_retries=0,
+        )
+        with pytest.raises(LlmRequestError, match="上限"):
+            client_200_big.complete_text([{"role": "user", "content": "ping"}])
+    finally:
+        stub.close()
+
+
+def test_p1_external_mcp_rejects_empty_200_and_non_mcp_json_200(tmp_path: Path) -> None:
+    stub = _LocalStubServer()
+    try:
+        app = create_app(
+            db_url=_sqlite_url(tmp_path / "p1_empty_mcp.db"),
+            settings=_make_settings(tmp_path),
+            mount_frontend=False,
+        )
+        with TestClient(app) as client:
+            for srv_name, path_suffix in (
+                ("empty-200-mcp", "/empty-200"),
+                ("non-mcp-json", "/non-mcp-json-200"),
+            ):
+                assert (
+                    client.post(
+                        "/api/mcp/servers",
+                        json={
+                            "server_name": srv_name,
+                            "display_name": f"异常端点 {srv_name}",
+                            "endpoint_url": f"{stub.base_url}{path_suffix}",
+                        },
+                    ).status_code
+                    == 201
+                )
+                resp = client.post(f"/api/mcp/servers/{srv_name}/test")
+                assert resp.status_code == 200
+                probe = McpServerTestResponse.model_validate(resp.json())
+                assert probe.ok is False
+                assert probe.status == "error"
+                assert probe.discovered_tools == []
+    finally:
+        stub.close()
+
+
+def test_p2_malformed_base64_corrupted_ciphertext_fail_closed_and_custom_preset(
+    tmp_path: Path,
+) -> None:
+    master = resolve_master_key(secret_key="p2-test-master-key")
+    valid_ct = encrypt_secret("sk-valid-secret-9999", master_key=master)
+
+    # P2-3: Strict Base64 character validation rejects malformed encodings
+    for bad_ct in (
+        f"{valid_ct}!!!",
+        f"{valid_ct}   ",
+        "enc:v1:not@valid$base64!!",
+        "enc:v1:",
+        f"enc:v1:{valid_ct[7:15]}\n{valid_ct[15:]}",
+    ):
+        with pytest.raises(ValueError, match="Corrupted encrypted secret encoding"):
+            decrypt_secret(bad_ct, master_key=master)
+
+    stub = _LocalStubServer()
+    try:
+        app = create_app(
+            db_url=_sqlite_url(tmp_path / "p2_fail_closed.db"),
+            settings=_make_settings(tmp_path),
+            mount_frontend=False,
+        )
+        session_factory = app.state.runtime.session_factory
+
+        with TestClient(app) as client:
+            # P2-2: custom preset requires_api_key=True matching probe_llm_endpoint/resolve_effective
+            cfg_resp = client.get("/api/llm/config")
+            assert cfg_resp.status_code == 200
+            cfg_obj = LlmConfigResponse.model_validate(cfg_resp.json())
+            presets_by_id = {p.provider: p for p in cfg_obj.presets}
+            assert presets_by_id["custom"].requires_api_key is True
+            assert presets_by_id["ollama"].requires_api_key is False
+
+            # P2-1 (LLM): corrupted api_key_encrypted clears api_key_mask so it matches has_api_key=False
+            put_ok = client.put(
+                "/api/llm/config",
+                json={
+                    "provider": "custom",
+                    "base_url": f"{stub.base_url}/v1",
+                    "model": "stub-model-v1",
+                    "api_key": stub.expected_llm_key,
+                    "enabled": True,
+                },
+            )
+            assert put_ok.status_code == 200
+            assert put_ok.json()["api_key_mask"] == "sk-••••7f9a"
+
+            with session_factory() as session:
+                llm_row = session.scalar(
+                    select(LlmRuntimeConfig).where(LlmRuntimeConfig.config_id == "default")
+                )
+                assert llm_row is not None
+                llm_row.api_key_encrypted = "enc:v1:corrupted!!!payload"
+                session.commit()
+
+            corrupted_cfg = LlmConfigResponse.model_validate(client.get("/api/llm/config").json())
+            assert corrupted_cfg.has_api_key is False
+            assert corrupted_cfg.api_key_mask == ""
+
+            # P2-1 (MCP): corrupted auth_token_encrypted fails closed without sending unauth probe
+            assert (
+                client.post(
+                    "/api/mcp/servers",
+                    json={
+                        "server_name": "corrupt-token-mcp",
+                        "display_name": "损坏密文测试服务",
+                        "endpoint_url": f"{stub.base_url}/probe-counter-mcp",
+                        "auth_token": "mcp-initial-token-1234",
+                    },
+                ).status_code
+                == 201
+            )
+            with session_factory() as session:
+                mcp_row = session.scalar(
+                    select(CustomMcpServer).where(
+                        CustomMcpServer.server_name == "corrupt-token-mcp"
+                    )
+                )
+                assert mcp_row is not None
+                mcp_row.auth_token_encrypted = "enc:v1:bad@base64!"
+                session.commit()
+
+            hits_before = stub.unauth_probe_hits
+            fail_probe = McpServerTestResponse.model_validate(
+                client.post("/api/mcp/servers/corrupt-token-mcp/test").json()
+            )
+            assert fail_probe.ok is False
+            assert fail_probe.status == "error"
+            assert "解密失败" in fail_probe.message
+            assert stub.unauth_probe_hits == hits_before
+    finally:
+        stub.close()

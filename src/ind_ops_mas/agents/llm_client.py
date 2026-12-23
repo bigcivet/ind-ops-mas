@@ -20,10 +20,12 @@ from typing import Any, Final
 from ind_ops_mas.config import Settings, get_settings
 from ind_ops_mas.contracts.agents import RunMode
 from ind_ops_mas.security import (
+    MAX_SAFE_HTTP_RESPONSE_BYTES,
     ResponseTooLargeError,
     SsrfValidationError,
     _NoRedirectHandler,
     read_bounded_bytes,
+    redact_secret,
     validate_safe_http_url,
 )
 
@@ -91,7 +93,8 @@ class LlmCompletionResult:
     total_tokens: int = 0
 
 
-_MAX_LLM_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB
+_MAX_LLM_RESPONSE_BYTES: Final[int] = MAX_SAFE_HTTP_RESPONSE_BYTES  # 1 MiB
+_MAX_LLM_ERROR_BODY_BYTES: Final[int] = 65_536  # 64 KiB
 
 
 def _default_urllib_transport(
@@ -102,6 +105,15 @@ def _default_urllib_transport(
     opener = urllib.request.build_opener(_NoRedirectHandler())
     with opener.open(request, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
+        raw_len = resp.headers.get("Content-Length") if resp.headers else None
+        if raw_len is not None:
+            try:
+                if int(raw_len.strip()) > _MAX_LLM_RESPONSE_BYTES:
+                    raise ResponseTooLargeError(
+                        f"外部服务响应体超过安全上限（{_MAX_LLM_RESPONSE_BYTES} bytes），已中止读取。"
+                    )
+            except ValueError:
+                pass
         body = read_bounded_bytes(resp, max_bytes=_MAX_LLM_RESPONSE_BYTES).decode("utf-8")
         return int(status), body
 
@@ -407,16 +419,23 @@ class OpenAICompatibleLlmClient:
                 else:
                     raise last_error
             except (SsrfValidationError, ResponseTooLargeError) as exc:
-                raise LlmRequestError(str(exc)) from exc
+                raise LlmRequestError(redact_secret(str(exc), self.api_key)) from exc
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 if exc.fp is not None:
                     try:
-                        err_body = exc.read().decode("utf-8", errors="replace")
+                        err_bytes = read_bounded_bytes(
+                            exc.fp,
+                            max_bytes=_MAX_LLM_ERROR_BODY_BYTES,
+                        )
+                    except ResponseTooLargeError as size_exc:
+                        err_bytes = size_exc.partial
                     except Exception:  # noqa: BLE001
-                        err_body = ""
+                        err_bytes = b""
+                    err_body = err_bytes.decode("utf-8", errors="replace")
+                safe_reason = redact_secret(str(exc.reason), self.api_key)
                 last_error = LlmRequestError(
-                    f"LLM endpoint returned HTTP {exc.code}: {exc.reason}"
+                    f"LLM endpoint returned HTTP {exc.code}: {safe_reason}"
                 )
                 if exc.code in _RETRYABLE_HTTP_STATUSES and attempt < self.max_retries:
                     retry_wait = (
@@ -431,12 +450,14 @@ class OpenAICompatibleLlmClient:
                 else:
                     raise last_error from exc
             except urllib.error.URLError as exc:
-                last_error = LlmRequestError(f"LLM endpoint unreachable: {exc.reason}")
+                safe_reason = redact_secret(str(exc.reason), self.api_key)
+                last_error = LlmRequestError(f"LLM endpoint unreachable: {safe_reason}")
                 if attempt >= self.max_retries:
                     raise last_error from exc
             except http.client.HTTPException as exc:
+                safe_err = redact_secret(str(exc), self.api_key)
                 last_error = LlmRequestError(
-                    f"LLM HTTP protocol error ({type(exc).__name__}): {exc}"
+                    f"LLM HTTP protocol error ({type(exc).__name__}): {safe_err}"
                 )
                 if attempt >= self.max_retries:
                     raise last_error from exc
@@ -447,12 +468,14 @@ class OpenAICompatibleLlmClient:
                 if attempt >= self.max_retries:
                     raise last_error from exc
             except OSError as exc:
-                last_error = LlmRequestError(f"LLM network I/O error: {exc}")
+                safe_err = redact_secret(str(exc), self.api_key)
+                last_error = LlmRequestError(f"LLM network I/O error: {safe_err}")
                 if attempt >= self.max_retries:
                     raise last_error from exc
             except UnicodeDecodeError as exc:
+                safe_err = redact_secret(str(exc), self.api_key)
                 raise LlmResponseParseError(
-                    f"LLM response body is not valid UTF-8: {exc}"
+                    f"LLM response body is not valid UTF-8: {safe_err}"
                 ) from exc
 
             # Transient error eligible for capped exponential backoff retry

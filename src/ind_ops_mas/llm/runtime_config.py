@@ -34,6 +34,7 @@ from ind_ops_mas.security import (
     decrypt_secret,
     encrypt_secret,
     mask_api_key,
+    redact_secret,
     resolve_master_key,
     safe_http_request,
     validate_safe_http_url,
@@ -87,8 +88,8 @@ LLM_PROVIDER_PRESETS: Final[tuple[LlmProviderPreset, ...]] = (
         label="自定义 OpenAI 兼容",
         default_base_url="https://api.openai.com/v1",
         default_model="gpt-4o-mini",
-        requires_api_key=False,
-        description="任意 OpenAI 兼容推理网关（vLLM / LiteLLM / One-API 等）。",
+        requires_api_key=True,
+        description="任意 OpenAI 兼容推理网关（vLLM / LiteLLM / One-API 等；免密钥本机部署请选择 Ollama）。",
     ),
 )
 
@@ -314,7 +315,7 @@ def probe_llm_endpoint(
             provider=provider,
             model=cleaned_model,
             status_code=None,
-            message=f"SSRF 安全防护拦截：{exc}",
+            message=f"SSRF 安全防护拦截：{redact_secret(str(exc), cleaned_key)}",
         )
     except ResponseTooLargeError as exc:
         return LlmConfigTestResponse(
@@ -323,7 +324,7 @@ def probe_llm_endpoint(
             provider=provider,
             model=cleaned_model,
             status_code=None,
-            message=str(exc),
+            message=redact_secret(str(exc), cleaned_key),
         )
     except TimeoutError:
         return LlmConfigTestResponse(
@@ -341,7 +342,7 @@ def probe_llm_endpoint(
             provider=provider,
             model=cleaned_model,
             status_code=None,
-            message=f"网络连接失败：{exc.reason}",
+            message=f"网络连接失败：{redact_secret(str(exc.reason), cleaned_key)}",
         )
     except (http.client.HTTPException, OSError, ValueError) as exc:
         return LlmConfigTestResponse(
@@ -350,7 +351,7 @@ def probe_llm_endpoint(
             provider=provider,
             model=cleaned_model,
             status_code=None,
-            message=f"请求失败：{exc}",
+            message=f"请求失败：{redact_secret(str(exc), cleaned_key)}",
         )
 
 
@@ -389,6 +390,7 @@ class LlmRuntimeConfigService:
                 else "custom",
             )
             decrypted_key = ""
+            decrypt_failed = False
             if row.api_key_encrypted:
                 try:
                     decrypted_key = decrypt_secret(
@@ -397,8 +399,13 @@ class LlmRuntimeConfigService:
                     ).strip()
                 except ValueError:
                     decrypted_key = ""
+                    decrypt_failed = True
             has_key = bool(decrypted_key)
-            key_mask = row.api_key_mask or (mask_api_key(decrypted_key) if has_key else "")
+            key_mask = (
+                ""
+                if decrypt_failed or not has_key
+                else (row.api_key_mask or mask_api_key(decrypted_key))
+            )
 
             if not row.enabled:
                 return EffectiveLlmConfig(

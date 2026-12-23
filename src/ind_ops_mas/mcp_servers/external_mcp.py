@@ -18,6 +18,7 @@ from ind_ops_mas.security import (
     MAX_SAFE_HTTP_TIMEOUT_SECONDS,
     ResponseTooLargeError,
     SsrfValidationError,
+    redact_secret,
     safe_http_request,
     validate_http_header_name,
 )
@@ -65,7 +66,7 @@ def _parse_jsonrpc_body(content_type: str, body_bytes: bytes) -> dict[str, Any]:
     """Parse a JSON-RPC 2.0 response from either ``application/json`` or ``text/event-stream``."""
     raw_text = body_bytes.decode("utf-8", errors="replace").strip()
     if not raw_text:
-        return {}
+        raise ValueError("外部 MCP 服务返回了空响应体，不符合 JSON-RPC 2.0 规范。")
 
     if "text/event-stream" in content_type.lower() or raw_text.startswith(("event:", "data:")):
         last_json: dict[str, Any] | None = None
@@ -237,13 +238,26 @@ def probe_external_mcp_server(
             init_resp_headers.get("content-type", ""),
             init_resp_bytes,
         )
-        if isinstance(init_payload.get("error"), dict):
-            err_msg = str(init_payload["error"].get("message") or "initialize 握手被拒绝")
+        init_error = init_payload.get("error")
+        if init_error is not None:
+            raw_err = (
+                str(init_error.get("message") or "initialize 握手被拒绝")
+                if isinstance(init_error, dict)
+                else str(init_error)
+            )
+            err_msg = redact_secret(raw_err, auth_token)
             return ExternalMcpProbeResult(
                 ok=False,
                 status="error",
                 latency_ms=_elapsed(),
                 message=f"MCP initialize 错误：{err_msg[:300]}",
+            )
+        if not isinstance(init_payload.get("result"), dict):
+            return ExternalMcpProbeResult(
+                ok=False,
+                status="error",
+                latency_ms=_elapsed(),
+                message="MCP initialize 响应缺少有效的 result 对象，目标端点不符合 MCP JSON-RPC 2.0 规范。",
             )
 
         session_id = init_resp_headers.get("mcp-session-id")
@@ -272,7 +286,10 @@ def probe_external_mcp_server(
                     max_response_bytes=max_response_bytes,
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Optional notifications/initialized failed: %s", exc)
+                logger.debug(
+                    "Optional notifications/initialized failed: %s",
+                    redact_secret(str(exc), auth_token),
+                )
 
         tools_body = json.dumps(
             {
@@ -307,13 +324,26 @@ def probe_external_mcp_server(
             tools_resp_headers.get("content-type", ""),
             tools_resp_bytes,
         )
-        if isinstance(tools_payload.get("error"), dict):
-            err_msg = str(tools_payload["error"].get("message") or "tools/list 调用失败")
+        tools_error = tools_payload.get("error")
+        if tools_error is not None:
+            raw_err = (
+                str(tools_error.get("message") or "tools/list 调用失败")
+                if isinstance(tools_error, dict)
+                else str(tools_error)
+            )
+            err_msg = redact_secret(raw_err, auth_token)
             return ExternalMcpProbeResult(
                 ok=False,
                 status="error",
                 latency_ms=_elapsed(),
                 message=f"MCP tools/list 错误：{err_msg[:300]}",
+            )
+        if not isinstance(tools_payload.get("result"), dict):
+            return ExternalMcpProbeResult(
+                ok=False,
+                status="error",
+                latency_ms=_elapsed(),
+                message="MCP tools/list 响应缺少有效的 result 对象，目标端点不符合 MCP JSON-RPC 2.0 规范。",
             )
 
         discovered = _extract_discovered_tools(tools_payload)
@@ -329,14 +359,14 @@ def probe_external_mcp_server(
             ok=False,
             status="error",
             latency_ms=_elapsed(),
-            message=f"SSRF 安全防护拦截：{exc}",
+            message=f"SSRF 安全防护拦截：{redact_secret(str(exc), auth_token)}",
         )
     except ResponseTooLargeError as exc:
         return ExternalMcpProbeResult(
             ok=False,
             status="error",
             latency_ms=_elapsed(),
-            message=str(exc),
+            message=redact_secret(str(exc), auth_token),
         )
     except TimeoutError:
         return ExternalMcpProbeResult(
@@ -350,14 +380,14 @@ def probe_external_mcp_server(
             ok=False,
             status="error",
             latency_ms=_elapsed(),
-            message=f"网络连接失败：{exc.reason}",
+            message=f"网络连接失败：{redact_secret(str(exc.reason), auth_token)}",
         )
     except (http.client.HTTPException, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return ExternalMcpProbeResult(
             ok=False,
             status="error",
             latency_ms=_elapsed(),
-            message=f"MCP 协议通信失败：{exc}",
+            message=f"MCP 协议通信失败：{redact_secret(str(exc), auth_token)}",
         )
 
 
@@ -386,33 +416,45 @@ def invoke_external_mcp_tool(
         ensure_ascii=False,
     ).encode("utf-8")
 
-    status_code, resp_headers, resp_bytes = safe_http_request(
-        endpoint_url,
-        method="POST",
-        headers=_build_auth_headers(
-            auth_header_name=auth_header_name,
-            auth_token=auth_token,
-        ),
-        body=call_body,
-        timeout_seconds=clamped_timeout,
-        max_response_bytes=max_response_bytes,
-    )
-    if not (200 <= status_code < 300):
-        raise RuntimeError(_format_http_error_message(status_code))
-
-    payload = _parse_jsonrpc_body(resp_headers.get("content-type", ""), resp_bytes)
-    rpc_error = payload.get("error")
-    if rpc_error is not None:
-        err_msg = (
-            str(rpc_error.get("message") or "tools/call 执行失败")
-            if isinstance(rpc_error, dict)
-            else str(rpc_error)
+    try:
+        status_code, resp_headers, resp_bytes = safe_http_request(
+            endpoint_url,
+            method="POST",
+            headers=_build_auth_headers(
+                auth_header_name=auth_header_name,
+                auth_token=auth_token,
+            ),
+            body=call_body,
+            timeout_seconds=clamped_timeout,
+            max_response_bytes=max_response_bytes,
         )
-        raise RuntimeError(f"外部 MCP 工具返回错误：{err_msg}")
-    result = payload.get("result")
-    if isinstance(result, dict):
-        return result
-    return {"result": result}
+        if not (200 <= status_code < 300):
+            raise RuntimeError(_format_http_error_message(status_code))
+
+        payload = _parse_jsonrpc_body(resp_headers.get("content-type", ""), resp_bytes)
+        rpc_error = payload.get("error")
+        if rpc_error is not None:
+            raw_err = (
+                str(rpc_error.get("message") or "tools/call 执行失败")
+                if isinstance(rpc_error, dict)
+                else str(rpc_error)
+            )
+            err_msg = redact_secret(raw_err, auth_token)
+            raise RuntimeError(f"外部 MCP 工具返回错误：{err_msg}")
+        result = payload.get("result")
+        if isinstance(result, dict):
+            return result
+        return {"result": result}
+    except SsrfValidationError as exc:
+        raise SsrfValidationError(redact_secret(str(exc), auth_token)) from None
+    except ResponseTooLargeError as exc:
+        raise ResponseTooLargeError(redact_secret(str(exc), auth_token)) from None
+    except RuntimeError as exc:
+        raise RuntimeError(redact_secret(str(exc), auth_token)) from None
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            redact_secret(str(exc) or exc.__class__.__name__, auth_token)
+        ) from None
 
 
 __all__ = [
