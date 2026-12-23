@@ -637,6 +637,120 @@ class IngestStatusResponse(BaseModel):
     last_http_ingest_at: datetime | None = None
 
 
+# ---------------------------------------------------------------------------
+# Dynamic SOP Knowledge Base Contracts (PR #13)
+# ---------------------------------------------------------------------------
+
+KnowledgeFileFormat = Literal["pdf", "docx", "md", "txt"]
+KnowledgeScopeType = Literal["device", "device_type", "line", "global"]
+
+
+class KnowledgeChunkItem(BaseModel):
+    """Single indexed text chunk belonging to a SOP document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1, max_length=128)
+    chunk_index: int = Field(ge=0)
+    section_title: str = Field(min_length=1, max_length=200)
+    content: str
+    keywords: list[str] = Field(default_factory=list)
+    char_count: int = Field(ge=0)
+
+
+class KnowledgeDocSummary(BaseModel):
+    """Summary metadata for a built-in or dynamic custom SOP document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=200)
+    filename: str = Field(min_length=1, max_length=255)
+    file_format: KnowledgeFileFormat
+    scope_type: KnowledgeScopeType
+    device_id: str | None = None
+    device_type: str | None = None
+    line_id: str | None = None
+    scope_label: str = Field(min_length=1, max_length=128)
+    description: str = ""
+    chunk_count: int = Field(ge=0)
+    char_count: int = Field(ge=0)
+    is_active: bool = True
+    is_builtin: bool = False
+    uploaded_by: str = "system"
+    created_at: datetime
+    updated_at: datetime
+
+
+class KnowledgeDocListResponse(BaseModel):
+    """Response body for ``GET /api/knowledge/docs``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: int = Field(ge=0)
+    builtin_count: int = Field(ge=0)
+    custom_count: int = Field(ge=0)
+    active_chunks: int = Field(ge=0)
+    items: list[KnowledgeDocSummary] = Field(default_factory=list)
+
+
+class KnowledgeDocDetailResponse(KnowledgeDocSummary):
+    """Response body for ``GET /api/knowledge/docs/{doc_id}`` including full text and chunks."""
+
+    content_text: str = ""
+    chunks: list[KnowledgeChunkItem] = Field(default_factory=list)
+
+
+class KnowledgeTextCreateRequest(BaseModel):
+    """Request body for ``POST /api/knowledge/docs/text``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str = Field(min_length=2, max_length=200)
+    content: str = Field(min_length=1, max_length=500_000)
+    file_format: Literal["md", "txt"] = "md"
+    scope_type: KnowledgeScopeType = "global"
+    device_id: str | None = Field(default=None, pattern=DEVICE_ID_PATTERN)
+    device_type: str | None = Field(default=None, max_length=64)
+    line_id: str | None = Field(default=None, pattern=LINE_ID_PATTERN)
+    description: str = Field(default="", max_length=1000)
+
+
+class KnowledgeDocUpdateRequest(BaseModel):
+    """Request body for ``PATCH /api/knowledge/docs/{doc_id}``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str | None = Field(default=None, min_length=2, max_length=200)
+    description: str | None = Field(default=None, max_length=1000)
+    scope_type: KnowledgeScopeType | None = None
+    device_id: str | None = Field(default=None, pattern=DEVICE_ID_PATTERN)
+    device_type: str | None = Field(default=None, max_length=64)
+    line_id: str | None = Field(default=None, pattern=LINE_ID_PATTERN)
+    is_active: bool | None = None
+
+
+class KnowledgeDocDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/knowledge/docs/{doc_id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    deleted_doc_id: str
+
+
+class KnowledgeSearchRequest(BaseModel):
+    """Request body for ``POST /api/knowledge/search``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    query: str = Field(min_length=1, max_length=500)
+    device_id: str | None = Field(default=None, pattern=DEVICE_ID_PATTERN)
+    device_type: str | None = Field(default=None, max_length=64)
+    line_id: str | None = Field(default=None, pattern=LINE_ID_PATTERN)
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
 __all__ = [
     "API_ROUTES",
     "MQTT_TOPIC_PATTERN",
@@ -668,6 +782,16 @@ __all__ = [
     "HttpTelemetryIngestRequest",
     "HttpTelemetryIngestResponse",
     "IngestStatusResponse",
+    "KnowledgeChunkItem",
+    "KnowledgeDocDeleteResponse",
+    "KnowledgeDocDetailResponse",
+    "KnowledgeDocListResponse",
+    "KnowledgeDocSummary",
+    "KnowledgeDocUpdateRequest",
+    "KnowledgeFileFormat",
+    "KnowledgeScopeType",
+    "KnowledgeSearchRequest",
+    "KnowledgeTextCreateRequest",
     "LoginRequest",
     "LoginResponse",
     "LogoutResponse",

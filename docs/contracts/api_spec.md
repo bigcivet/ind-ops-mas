@@ -186,3 +186,29 @@
 | 统一接入 | `GET` | `/api/ingest/status` | 全角色 | — → `IngestStatusResponse` |
 
 > 安全提示：`GET /api/devices` 返回项 `DeviceItem` 扩展包含 `protocol`、`mqtt_topic`、`simulator_enabled`、`rpm_min_threshold`、`rpm_max_threshold`，**绝不返回 `ingest_token`**。
+
+---
+
+## 5. 动态 SOP 维修手册知识库接口规范（PR #13）
+
+> 支持 PDF / DOCX / MD / TXT 多格式解析与安全防护（扩展名白名单、10 MB 上传上限、DOCX 25 MB Zip Bomb / XXE 拦截、PDF 200 页上限与扫描件检测、文件名路径穿越清洗），变更后 0 秒热重载 `knowledge-mcp` 索引并写入 `audit_logs`。
+
+### 5.1 知识库接口总表与 RBAC 权限矩阵
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 / 查询参数 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 知识库列表 | `GET` | `/api/knowledge/docs` | 全角色 | Query: `scope_type?`, `device_id?`, `line_id?`, `device_type?`, `q?`, `include_builtin=true` → `KnowledgeDocListResponse` |
+| 知识库详情 | `GET` | `/api/knowledge/docs/{doc_id}` | 全角色 | 支持 `builtin:<filename>` 与 `sop-...` → `KnowledgeDocDetailResponse`（含全文与 `chunks`） |
+| 文件上传 | `POST` | `/api/knowledge/docs/upload` | `admin` / `operator` | `multipart/form-data`: `file`, `title?`, `scope_type`, `device_id?`, `device_type?`, `line_id?`, `description?` → `KnowledgeDocSummary` (`201`) |
+| 在线撰写 | `POST` | `/api/knowledge/docs/text` | `admin` / `operator` | `KnowledgeTextCreateRequest` → `KnowledgeDocSummary` (`201`) |
+| 元数据编辑 | `PATCH` | `/api/knowledge/docs/{doc_id}` | `admin` / `operator` | `KnowledgeDocUpdateRequest` → `KnowledgeDocSummary`（内置文档返 `409 Conflict`） |
+| 文档删除 | `DELETE` | `/api/knowledge/docs/{doc_id}` | `admin` | — → `KnowledgeDocDeleteResponse`（内置文档返 `409 Conflict`，自定义文档级联清理 `sop_chunks`） |
+| 实时检索测试 | `POST` | `/api/knowledge/search` | 全角色 | `KnowledgeSearchRequest` → `SearchSopDocsOutput`（受 `knowledge-mcp` 热插拔开关约束，关闭返 `503`） |
+
+### 5.2 安全与错误处理约定
+
+- 上传非白名单扩展名（非 `.pdf`/`.docx`/`.md`/`.txt`）、加密/损坏/纯图片无文本 PDF、高压缩比 Zip Bomb / 含 DTD 声明的 DOCX：返回 `422 VALIDATION_ERROR`（中文明确提示）；
+- 单文件体积超过 10 MB：返回 `413 PAYLOAD_TOO_LARGE`；
+- 绑定不存在的 `device_id` 或 `line_id`：返回 `404 RESOURCE_NOT_FOUND`；
+- 尝试修改或删除内置手册（`builtin:*`）：返回 `409 CONFLICT`；
+- `viewer` 调用上传/撰写/编辑/删除，或 `operator` 调用删除：返回 `403 FORBIDDEN`。
