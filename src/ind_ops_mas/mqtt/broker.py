@@ -8,6 +8,7 @@ Zero third-party dependencies: interoperates over standard TCP with ``paho-mqtt`
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import socket
 import struct
@@ -21,6 +22,11 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_PACKET_BYTES: Final[int] = 256 * 1024  # 256 KiB OOM guardrail
+DEFAULT_MAX_CONNECTIONS: Final[int] = 128
+DEFAULT_CONNECT_TIMEOUT_SECONDS: Final[float] = 10.0
+DEFAULT_MIN_READ_TIMEOUT_SECONDS: Final[float] = 15.0
+DEFAULT_IDLE_TIMEOUT_SECONDS: Final[float] = 90.0
+DEFAULT_DRAIN_TIMEOUT_SECONDS: Final[float] = 2.0
 
 # MQTT 3.1.1 Control Packet Types
 _PKT_CONNECT: Final[int] = 1
@@ -226,7 +232,7 @@ class _BrokerClient:
 
 
 class EmbeddedMqttBroker:
-    """Lightweight pure-Python asyncio MQTT 3.1.1 TCP broker."""
+    """Lightweight pure-Python asyncio MQTT 3.1.1 TCP broker with auth & anti-DoS guards."""
 
     def __init__(
         self,
@@ -234,12 +240,27 @@ class EmbeddedMqttBroker:
         port: int = 1883,
         *,
         max_packet_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        username: str = "",
+        password: str = "",
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        min_read_timeout: float = DEFAULT_MIN_READ_TIMEOUT_SECONDS,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
+        drain_timeout: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
     ) -> None:
         self._host = host
         self._requested_port = int(port)
         self._max_packet_bytes = max(1024, int(max_packet_bytes))
+        self._max_connections = max(1, int(max_connections))
+        self._username = username
+        self._password = password
+        self._connect_timeout = max(0.05, float(connect_timeout))
+        self._min_read_timeout = max(0.05, float(min_read_timeout))
+        self._idle_timeout = max(0.05, float(idle_timeout))
+        self._drain_timeout = max(0.05, float(drain_timeout))
         self._server: asyncio.AbstractServer | None = None
         self._clients: dict[asyncio.StreamWriter, _BrokerClient] = {}
+        self._active_writers: set[asyncio.StreamWriter] = set()
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._published_count = 0
 
@@ -274,9 +295,11 @@ class EmbeddedMqttBroker:
             port=self._requested_port,
         )
         logger.info(
-            "EmbeddedMqttBroker listening on %s:%d (MQTT 3.1.1).",
+            "EmbeddedMqttBroker listening on %s:%d (MQTT 3.1.1, auth=%s, max_conn=%d).",
             self._host,
             self.bound_port,
+            "enabled" if (self._username or self._password) else "open",
+            self._max_connections,
         )
 
     async def stop(self) -> None:
@@ -285,12 +308,13 @@ class EmbeddedMqttBroker:
         if server is not None:
             server.close()
 
-        for writer in list(self._clients.keys()):
+        for writer in list(self._active_writers | set(self._clients.keys())):
             try:
                 writer.close()
             except Exception:
                 logger.debug("Ignoring writer close error during broker shutdown", exc_info=True)
         self._clients.clear()
+        self._active_writers.clear()
 
         tasks = list(self._client_tasks)
         for task in tasks:
@@ -300,24 +324,58 @@ class EmbeddedMqttBroker:
         self._client_tasks.clear()
 
         if server is not None:
-            await server.wait_closed()
+            try:
+                await server.wait_closed()
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Ignoring server wait_closed error during shutdown", exc_info=True)
         logger.info("EmbeddedMqttBroker stopped cleanly.")
+
+    def _check_credentials(
+        self,
+        *,
+        has_username: bool,
+        username: str,
+        has_password: bool,
+        password: str,
+    ) -> bool:
+        if not self._username and not self._password:
+            return True
+        if self._username and not has_username:
+            return False
+        if self._password and not has_password:
+            return False
+        user_ok = hmac.compare_digest(username.encode("utf-8"), self._username.encode("utf-8"))
+        pass_ok = hmac.compare_digest(password.encode("utf-8"), self._password.encode("utf-8"))
+        return user_ok and pass_ok
 
     async def _handle_connection(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if len(self._active_writers) >= self._max_connections:
+            logger.warning(
+                "EmbeddedMqttBroker connection limit (%d) reached; rejecting incoming connection.",
+                self._max_connections,
+            )
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            except (Exception, asyncio.CancelledError):
+                logger.debug("Ignoring rejected connection close error", exc_info=True)
+            return
+
         task = asyncio.current_task()
         if task is not None:
             self._client_tasks.add(task)
+        self._active_writers.add(writer)
 
         client: _BrokerClient | None = None
         try:
-            # First packet MUST be CONNECT
+            # First packet MUST be CONNECT within connect_timeout
             first_pkt = await asyncio.wait_for(
                 _read_exact_packet(reader, max_packet_bytes=self._max_packet_bytes),
-                timeout=10.0,
+                timeout=self._connect_timeout,
             )
             if first_pkt is None:
                 return
@@ -325,16 +383,42 @@ class EmbeddedMqttBroker:
             if (first_byte >> 4) != _PKT_CONNECT:
                 return
 
-            client_id = self._parse_connect(payload)
+            client_id, keepalive, has_user, conn_user, has_pass, conn_pass = self._parse_connect(
+                payload
+            )
+            if not self._check_credentials(
+                has_username=has_user,
+                username=conn_user,
+                has_password=has_pass,
+                password=conn_pass,
+            ):
+                logger.warning(
+                    "EmbeddedMqttBroker rejected unauthorized CONNECT from client_id=%r.",
+                    client_id,
+                )
+                # CONNACK: Session Present = 0, Return Code = 0x05 (Not Authorized)
+                writer.write(b"\x20\x02\x00\x05")
+                await asyncio.wait_for(writer.drain(), timeout=self._drain_timeout)
+                return
+
             client = _BrokerClient(client_id=client_id, writer=writer)
             self._clients[writer] = client
 
             # CONNACK: Session Present = 0, Return Code = 0 (Connection Accepted)
             writer.write(b"\x20\x02\x00\x00")
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=self._drain_timeout)
+
+            read_timeout = (
+                max(self._min_read_timeout, keepalive * 1.5)
+                if keepalive > 0
+                else self._idle_timeout
+            )
 
             while True:
-                pkt = await _read_exact_packet(reader, max_packet_bytes=self._max_packet_bytes)
+                pkt = await asyncio.wait_for(
+                    _read_exact_packet(reader, max_packet_bytes=self._max_packet_bytes),
+                    timeout=read_timeout,
+                )
                 if pkt is None:
                     break
                 pkt_first, pkt_payload = pkt
@@ -349,14 +433,14 @@ class EmbeddedMqttBroker:
                     if len(pkt_payload) >= 2:
                         pid = struct.unpack_from("!H", pkt_payload, 0)[0]
                         writer.write(struct.pack("!BBH", (_PKT_PUBCOMP << 4), 2, pid))
-                        await writer.drain()
+                        await asyncio.wait_for(writer.drain(), timeout=self._drain_timeout)
                 elif pkt_type == _PKT_SUBSCRIBE:
                     await self._handle_subscribe(client, pkt_payload)
                 elif pkt_type == _PKT_UNSUBSCRIBE:
                     await self._handle_unsubscribe(client, pkt_payload)
                 elif pkt_type == _PKT_PINGREQ:
                     writer.write(b"\xd0\x00")
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=self._drain_timeout)
                 elif pkt_type == _PKT_DISCONNECT:
                     break
         except (asyncio.CancelledError, asyncio.IncompleteReadError, ConnectionError, TimeoutError):
@@ -365,26 +449,64 @@ class EmbeddedMqttBroker:
             logger.debug("Closing MQTT client due to protocol error: %s", exc)
         finally:
             self._clients.pop(writer, None)
+            self._active_writers.discard(writer)
             try:
                 writer.close()
-                await writer.wait_closed()
-            except Exception:
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+            except (Exception, asyncio.CancelledError):
                 logger.debug("Ignoring client writer cleanup error", exc_info=True)
             if task is not None:
                 self._client_tasks.discard(task)
 
     @staticmethod
-    def _parse_connect(payload: bytes) -> str:
+    def _parse_connect(payload: bytes) -> tuple[str, int, bool, str, bool, str]:
         view = memoryview(payload)
         proto_name, offset = decode_utf8_string(view, 0)
         if proto_name not in ("MQTT", "MQIsdp"):
             raise MqttProtocolError(f"Unsupported MQTT protocol name: {proto_name!r}")
         if offset + 4 > len(view):
             raise MqttProtocolError("Truncated CONNECT variable header.")
-        _proto_level, _connect_flags, _keepalive = struct.unpack_from("!BBH", view, offset)
+        _proto_level, connect_flags, keepalive = struct.unpack_from("!BBH", view, offset)
         offset += 4
-        client_id, _ = decode_utf8_string(view, offset)
-        return client_id or f"anon-{uuid4().hex[:8]}"
+        client_id, offset = decode_utf8_string(view, offset)
+
+        # Skip optional Will Topic + Will Message per MQTT 3.1.1 §3.1.3
+        if connect_flags & 0x04:
+            _, offset = decode_utf8_string(view, offset)
+            if offset + 2 > len(view):
+                raise MqttProtocolError("Truncated CONNECT will message length.")
+            will_len = struct.unpack_from("!H", view, offset)[0]
+            offset += 2 + will_len
+            if offset > len(view):
+                raise MqttProtocolError("Truncated CONNECT will message payload.")
+
+        has_username = bool(connect_flags & 0x80)
+        has_password = bool(connect_flags & 0x40)
+        username = ""
+        password = ""
+
+        if has_username:
+            username, offset = decode_utf8_string(view, offset)
+        if has_password:
+            if offset + 2 > len(view):
+                raise MqttProtocolError("Truncated CONNECT password length.")
+            pw_len = struct.unpack_from("!H", view, offset)[0]
+            offset += 2
+            if offset + pw_len > len(view):
+                raise MqttProtocolError("Truncated CONNECT password payload.")
+            try:
+                password = bytes(view[offset : offset + pw_len]).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise MqttProtocolError("Invalid UTF-8 in MQTT password.") from exc
+
+        return (
+            client_id or f"anon-{uuid4().hex[:8]}",
+            int(keepalive),
+            has_username,
+            username,
+            has_password,
+            password,
+        )
 
     async def _handle_publish(self, sender: _BrokerClient, flags: int, payload: bytes) -> None:
         qos = (flags >> 1) & 0x03
@@ -407,10 +529,10 @@ class EmbeddedMqttBroker:
 
         if qos == 1 and packet_id is not None:
             sender.writer.write(struct.pack("!BBH", (_PKT_PUBACK << 4), 2, packet_id))
-            await sender.writer.drain()
+            await asyncio.wait_for(sender.writer.drain(), timeout=self._drain_timeout)
         elif qos == 2 and packet_id is not None:
             sender.writer.write(struct.pack("!BBH", (_PKT_PUBREC << 4), 2, packet_id))
-            await sender.writer.drain()
+            await asyncio.wait_for(sender.writer.drain(), timeout=self._drain_timeout)
 
         # Fan out to every matching subscriber (at most once per client per publish)
         for target in list(self._clients.values()):
@@ -428,9 +550,18 @@ class EmbeddedMqttBroker:
             out_pkt = build_publish_packet(topic, message_bytes, qos=out_qos, packet_id=out_pid)
             try:
                 target.writer.write(out_pkt)
-                await target.writer.drain()
-            except Exception:  # noqa: BLE001
+                await asyncio.wait_for(target.writer.drain(), timeout=self._drain_timeout)
+            except (TimeoutError, OSError, ConnectionError):
+                logger.warning(
+                    "Evicting slow or disconnected MQTT subscriber client_id=%r.",
+                    target.client_id,
+                )
                 self._clients.pop(target.writer, None)
+                self._active_writers.discard(target.writer)
+                try:
+                    target.writer.close()
+                except Exception:
+                    logger.debug("Ignoring slow subscriber close error", exc_info=True)
 
     async def _handle_subscribe(self, client: _BrokerClient, payload: bytes) -> None:
         view = memoryview(payload)
@@ -452,7 +583,7 @@ class EmbeddedMqttBroker:
 
         suback_body = struct.pack("!H", packet_id) + bytes(granted_codes)
         client.writer.write(build_packet(_PKT_SUBACK << 4, suback_body))
-        await client.writer.drain()
+        await asyncio.wait_for(client.writer.drain(), timeout=self._drain_timeout)
 
     async def _handle_unsubscribe(self, client: _BrokerClient, payload: bytes) -> None:
         view = memoryview(payload)
@@ -465,7 +596,7 @@ class EmbeddedMqttBroker:
             client.subscriptions.pop(topic_filter, None)
 
         client.writer.write(struct.pack("!BBH", (_PKT_UNSUBACK << 4), 2, packet_id))
-        await client.writer.drain()
+        await asyncio.wait_for(client.writer.drain(), timeout=self._drain_timeout)
 
 
 class ThreadedMqttBroker:
@@ -477,8 +608,26 @@ class ThreadedMqttBroker:
         port: int = 1883,
         *,
         max_packet_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        username: str = "",
+        password: str = "",
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        min_read_timeout: float = DEFAULT_MIN_READ_TIMEOUT_SECONDS,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
+        drain_timeout: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
     ) -> None:
-        self._broker = EmbeddedMqttBroker(host=host, port=port, max_packet_bytes=max_packet_bytes)
+        self._broker = EmbeddedMqttBroker(
+            host=host,
+            port=port,
+            max_packet_bytes=max_packet_bytes,
+            max_connections=max_connections,
+            username=username,
+            password=password,
+            connect_timeout=connect_timeout,
+            min_read_timeout=min_read_timeout,
+            idle_timeout=idle_timeout,
+            drain_timeout=drain_timeout,
+        )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -495,6 +644,10 @@ class ThreadedMqttBroker:
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and self._broker.is_running
+
+    @property
+    def client_count(self) -> int:
+        return self._broker.client_count
 
     @property
     def published_count(self) -> int:

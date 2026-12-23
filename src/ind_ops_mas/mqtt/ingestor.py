@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from collections.abc import Mapping
@@ -31,6 +32,8 @@ from ind_ops_mas.contracts.mqtt import (
     parse_mqtt_topic,
 )
 from ind_ops_mas.db.models import Alert, Device, TelemetryRecord
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_NOMINAL_RPM_BY_TYPE: Final[dict[str, float]] = {
     "cnc_machine": 3200.0,
@@ -310,6 +313,8 @@ class MqttTelemetryIngestor:
         | TelemetryPayload
         | DeviceStatusPayload
         | AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         """Open a managed session from ``session_factory`` and ingest a single MQTT message."""
         if self._session_factory is None:
@@ -318,7 +323,12 @@ class MqttTelemetryIngestor:
                 "call ingest_message(session, ...) instead."
             )
         with self._session_factory() as session:
-            result = self.ingest_message(session, topic, payload)
+            result = self.ingest_message(
+                session,
+                topic,
+                payload,
+                allow_cross_protocol=allow_cross_protocol,
+            )
             session.commit()
             return result
 
@@ -400,7 +410,7 @@ class MqttTelemetryIngestor:
             health_score=100.0,
             is_anomaly=False,
         )
-        return self._ingest_telemetry(session, payload)
+        return self._ingest_telemetry(session, payload, allow_cross_protocol=True)
 
     def ingest_message(
         self,
@@ -412,6 +422,8 @@ class MqttTelemetryIngestor:
         | TelemetryPayload
         | DeviceStatusPayload
         | AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         """Validate topic and payload against contracts and persist into ``session``.
 
@@ -433,7 +445,11 @@ class MqttTelemetryIngestor:
                 )
                 model = TelemetryPayload.model_validate(normalized)
             self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-            return self._ingest_telemetry(session, model)
+            return self._ingest_telemetry(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+            )
 
         if parsed_topic.channel == MqttChannel.STATUS:
             model = (
@@ -442,7 +458,11 @@ class MqttTelemetryIngestor:
                 else DeviceStatusPayload.model_validate(_decode_raw_payload(payload))
             )
             self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-            return self._ingest_status(session, model)
+            return self._ingest_status(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+            )
 
         model = (
             payload
@@ -450,7 +470,11 @@ class MqttTelemetryIngestor:
             else AlertEventPayload.model_validate(_decode_raw_payload(payload))
         )
         self._verify_topic_payload_alignment(parsed_topic.line_id, parsed_topic.device_id, model)
-        return self._ingest_alert(session, model)
+        return self._ingest_alert(
+            session,
+            model,
+            allow_cross_protocol=allow_cross_protocol,
+        )
 
     @staticmethod
     def _verify_topic_payload_alignment(
@@ -537,12 +561,29 @@ class MqttTelemetryIngestor:
         session.flush()
         return alert.alert_id, True
 
+    @staticmethod
+    def _enforce_mqtt_protocol(device: Device, *, channel: MqttChannel) -> None:
+        if (device.protocol or "mqtt").strip().lower() == "http":
+            logger.warning(
+                "Rejected MQTT %s message for HTTP-only device %r (cross-protocol isolation).",
+                channel.value,
+                device.device_id,
+            )
+            raise PermissionError(
+                f"Device {device.device_id!r} is configured for HTTP ingestion "
+                f"(protocol='http') and rejects unauthenticated MQTT {channel.value} writes."
+            )
+
     def _ingest_telemetry(
         self,
         session: Session,
         payload: TelemetryPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.TELEMETRY)
         nominal_rpm = DEFAULT_NOMINAL_RPM_BY_TYPE.get(device.device_type)
         default_temp, default_vib, default_curr = default_thresholds_for_device_type(
             device.device_type
@@ -638,13 +679,32 @@ class MqttTelemetryIngestor:
         self,
         session: Session,
         payload: DeviceStatusPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.STATUS)
         result = MqttIngestResult(
             channel=MqttChannel.STATUS,
             device_id=device.device_id,
             line_id=device.line_id,
         )
+
+        # HITL maintenance lock: MQTT status updates cannot override operator-approved maintenance
+        if (
+            device.status == DeviceStatus.MAINTENANCE.value
+            and payload.status != DeviceStatus.MAINTENANCE
+        ):
+            logger.info(
+                "Ignoring MQTT status transition %r -> %r for device %r locked in maintenance.",
+                device.status,
+                payload.status.value,
+                device.device_id,
+            )
+            device.updated_at = payload.ts
+            session.flush()
+            return result
 
         if device.status != payload.status.value:
             device.status = payload.status.value
@@ -673,8 +733,19 @@ class MqttTelemetryIngestor:
         self,
         session: Session,
         payload: AlertEventPayload,
+        *,
+        allow_cross_protocol: bool = False,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
+        if payload.alert_id:
+            existing = session.scalar(select(Alert).where(Alert.alert_id == payload.alert_id))
+            if existing is not None and existing.device_id != device.device_id:
+                raise ValueError(
+                    f"Alert {payload.alert_id!r} belongs to device {existing.device_id!r}; "
+                    f"refusing cross-device overwrite from {device.device_id!r}."
+                )
+        if not allow_cross_protocol:
+            self._enforce_mqtt_protocol(device, channel=MqttChannel.ALERT)
         result = MqttIngestResult(
             channel=MqttChannel.ALERT,
             device_id=device.device_id,

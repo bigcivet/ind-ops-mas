@@ -48,6 +48,15 @@ _FORBIDDEN_SQLITE_FUNCTIONS: Final[frozenset[str]] = frozenset(
         "randomblob",
     }
 )
+_FORBIDDEN_TABLES: Final[frozenset[str]] = frozenset(
+    {
+        "users",
+        "user_sessions",
+    }
+)
+_FORBIDDEN_COLUMNS: Final[dict[str, frozenset[str]]] = {
+    "devices": frozenset({"ingest_token"}),
+}
 _MAX_PROGRESS_STEPS: Final[int] = 200  # 200 * 1000 = 200,000 SQLite VM opcodes
 
 
@@ -58,13 +67,21 @@ def _readonly_sqlite_authorizer(
     _db_name: str | None,
     _trigger_name: str | None,
 ) -> int:
-    """Strict SQLite runtime authorizer allowing only SELECT, non-meta READ, and safe FUNCTION."""
+    """Strict SQLite runtime authorizer allowing only SELECT, safe READ, and safe FUNCTION.
+
+    Fail-closed blocks ``sqlite_*`` metadata tables, auth/credential tables
+    (``users``, ``user_sessions``), and secret columns (``devices.ingest_token``)
+    including wildcard ``SELECT * FROM devices`` and ``WHERE ingest_token`` probes.
+    """
     if action_code not in _ALLOWED_AUTHORIZER_ACTIONS:
         return sqlite3.SQLITE_DENY
 
     if action_code == sqlite3.SQLITE_READ:
         table_name = (arg1 or "").strip().lower()
-        if table_name.startswith("sqlite_"):
+        col_name = (arg2 or "").strip().lower()
+        if table_name.startswith("sqlite_") or table_name in _FORBIDDEN_TABLES:
+            return sqlite3.SQLITE_DENY
+        if col_name and col_name in _FORBIDDEN_COLUMNS.get(table_name, frozenset()):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shlex
 from typing import Annotated, Literal, cast
 from uuid import uuid4
 
@@ -132,33 +134,35 @@ def _build_device_connection(
     mqtt_topic = dev.mqtt_topic or f"{runtime.settings.mqtt_topic_prefix}/{dev.line_id}/{dev.device_id}/telemetry"
     proto = cast(DeviceProtocol, "http" if (dev.protocol or "").lower() == "http" else "mqtt")
 
-    sample_json = (
-        '{"temperature": 68.5, "vibration": 3.4, "current": 26.2, "rpm": 2800.0}'
-    )
+    sample_payload = {
+        "temperature": 68.5,
+        "vibration": 3.4,
+        "current": 26.2,
+        "rpm": 2800.0,
+    }
+    sample_json = json.dumps(sample_payload)
     curl_example = (
-        f'curl -X POST "{http_url}" '
-        f'-H "Content-Type: application/json" '
-        f'-H "X-Device-Token: {dev.ingest_token}" '
-        f"-d '{sample_json}'"
+        f"curl -X POST {shlex.quote(http_url)} "
+        f"-H {shlex.quote('Content-Type: application/json')} "
+        f"-H {shlex.quote(f'X-Device-Token: {dev.ingest_token}')} "
+        f"-d {shlex.quote(sample_json)}"
     )
     python_http_example = (
         "import json, urllib.request\n"
-        f'url = "{http_url}"\n'
+        f"url = {json.dumps(http_url)}\n"
         f"payload = json.dumps({sample_json}).encode('utf-8')\n"
         "req = urllib.request.Request(\n"
         "    url,\n"
         "    data=payload,\n"
-        '    headers={"Content-Type": "application/json", '
-        f'"X-Device-Token": "{dev.ingest_token}"'
-        "},\n"
-        '    method="POST",\n'
+        f"    headers={{'Content-Type': 'application/json', 'X-Device-Token': {json.dumps(dev.ingest_token)}}},\n"
+        "    method='POST',\n"
         ")\n"
         "with urllib.request.urlopen(req, timeout=5) as resp:\n"
         "    print(resp.status, resp.read().decode())"
     )
     mqtt_example = (
-        f'mosquitto_pub -h {mqtt_host} -p {mqtt_port} -t "{mqtt_topic}" '
-        f"-m '{sample_json}'"
+        f"mosquitto_pub -h {shlex.quote(mqtt_host)} -p {mqtt_port} "
+        f"-t {shlex.quote(mqtt_topic)} -m {shlex.quote(sample_json)}"
     )
 
     return DeviceConnectionResponse(
@@ -320,7 +324,23 @@ def update_user(
     payload: UserUpdateRequest,
 ) -> UserItem:
     runtime = _get_runtime(request)
-    resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+
+    if auth_ctx.user is not None and auth_ctx.user.user_id == user_id:
+        if payload.is_active is False:
+            raise ApiServiceError(
+                409,
+                "CONFLICT",
+                "Cannot disable your own currently logged-in account.",
+                detail={"user_id": user_id},
+            )
+        if payload.role is not None and payload.role != UserRole.ADMIN:
+            raise ApiServiceError(
+                409,
+                "CONFLICT",
+                "Cannot demote your own currently logged-in admin account.",
+                detail={"user_id": user_id},
+            )
 
     with runtime.session_factory() as session:
         user = session.scalar(select(User).where(User.user_id == user_id))

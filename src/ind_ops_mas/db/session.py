@@ -15,7 +15,7 @@ from ind_ops_mas.db.models import Base
 from ind_ops_mas.security import generate_ingest_token
 
 _SQLITE_DEVICE_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
-    ("protocol", "VARCHAR(16) NOT NULL DEFAULT 'mqtt'"),
+    ("protocol", "VARCHAR(16) NOT NULL DEFAULT 'mqtt' CHECK (protocol IN ('mqtt', 'http'))"),
     ("ingest_token", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("mqtt_topic", "VARCHAR(256) NOT NULL DEFAULT ''"),
     ("simulator_enabled", "BOOLEAN NOT NULL DEFAULT 1"),

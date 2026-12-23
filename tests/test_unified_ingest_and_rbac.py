@@ -1164,3 +1164,402 @@ def test_legacy_sqlite_auto_migration_preserves_existing_data(tmp_path: Path) ->
         tel = client.get("/api/devices/legacy-01/telemetry").json()
         assert tel["count"] == 1
         assert math.isclose(tel["records"][0]["temperature"], 64.5)
+
+
+# ---------------------------------------------------------------------------
+# 7. Red-Team Security & Anti-DoS Regression Tests (P0 / P1 / P2)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_readonly_sql_blocks_sensitive_tables_and_ingest_token_both_layers(
+    tmp_path: Path,
+) -> None:
+    from ind_ops_mas.contracts import SqlGuardrailError, validate_readonly_sql
+    from ind_ops_mas.mcp_servers import execute_readonly_sql, open_readonly_sqlite_connection
+
+    db_file = tmp_path / "p0_sql_guard.db"
+    app = create_app(
+        db_url=_sqlite_url(db_file),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    try:
+        # 1. Lexical layer (validate_readonly_sql) blocks unquoted & quoted sensitive identifiers
+        lexical_attacks = (
+            "SELECT username, password_hash FROM users",
+            'SELECT "username", "password_hash" FROM "users"',
+            "SELECT `username`, `password_hash` FROM `users`",
+            "SELECT [token_hash] FROM [user_sessions]",
+            "SELECT * FROM user_sessions",
+            "SELECT ingest_token FROM devices",
+            'SELECT "ingest_token" FROM "devices"',
+            "SELECT device_id FROM devices WHERE ingest_token LIKE 'a%'",
+        )
+        for attack in lexical_attacks:
+            with pytest.raises(SqlGuardrailError):
+                validate_readonly_sql(attack)
+            with pytest.raises(SqlGuardrailError):
+                execute_readonly_sql(db_file, attack)
+
+        # 2. Wildcard SELECT * FROM devices passes lexical layer but MUST fail closed at SQLite authorizer
+        with pytest.raises(sqlite3.DatabaseError):
+            execute_readonly_sql(db_file, "SELECT * FROM devices LIMIT 5")
+
+        # 3. Direct runtime authorizer defense-in-depth (bypassing validate_readonly_sql)
+        conn = open_readonly_sqlite_connection(db_file)
+        try:
+            for runtime_attack in (
+                "SELECT username, password_hash FROM users",
+                "SELECT token_hash FROM user_sessions",
+                "SELECT * FROM devices",
+                "SELECT ingest_token FROM devices",
+                "SELECT device_id FROM devices WHERE ingest_token LIKE '%'",
+                "SELECT name FROM sqlite_master",
+            ):
+                with pytest.raises(sqlite3.DatabaseError):
+                    conn.execute(runtime_attack)
+
+            # 4. Safe operational queries MUST continue to succeed 100%
+            safe_rows = execute_readonly_sql(
+                db_file,
+                "SELECT device_id, name, status FROM devices ORDER BY device_id",
+            )
+            assert len(safe_rows) == 6
+            assert all("ingest_token" not in r for r in safe_rows)
+            cnt_rows = conn.execute("SELECT COUNT(*) AS cnt FROM devices").fetchall()
+            assert cnt_rows[0]["cnt"] == 6
+        finally:
+            conn.close()
+    finally:
+        app.state.runtime.engine.dispose()
+
+
+def test_p1_mqtt_status_maintenance_lock_and_cross_protocol_isolation(tmp_path: Path) -> None:
+    from ind_ops_mas.contracts import (
+        AlertEventPayload,
+        AlertSeverity,
+        DeviceStatusPayload,
+        MqttChannel,
+        TelemetryPayload,
+        build_mqtt_topic,
+    )
+    from ind_ops_mas.mqtt import MqttTelemetryIngestor
+
+    mqtt_port = _free_tcp_port()
+    cfg = Settings(
+        _env_file=None,
+        embedded_mqtt_broker=True,
+        mqtt_host="127.0.0.1",
+        mqtt_port=mqtt_port,
+        live_telemetry=False,
+        auth_required=False,
+    )
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_mqtt_isolation.db"),
+        settings=cfg,
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+
+        # 1. Lock MQTT device cnc-01 in HITL maintenance status
+        assert client.patch("/api/devices/cnc-01", json={"status": "maintenance"}).status_code == 200
+
+        # MQTT status=running and status=offline MUST NOT override maintenance lock
+        for incoming_status in (DeviceStatus.RUNNING, DeviceStatus.OFFLINE):
+            st_topic = build_mqtt_topic("line-a", "cnc-01", MqttChannel.STATUS)
+            st_payload = DeviceStatusPayload(
+                device_id="cnc-01",
+                line_id="line-a",
+                status=incoming_status,
+                uptime_seconds=120,
+            )
+            res = ingestor.ingest_to_db(st_topic, st_payload)
+            assert res.device_status_updated is False
+            assert res.alerts_created == []
+
+        with sf() as session:
+            cnc = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            assert cnc is not None and cnc.status == DeviceStatus.MAINTENANCE.value
+
+        # 2. HTTP-only device MUST reject unauthenticated MQTT telemetry/status/alert writes
+        assert (
+            client.post(
+                "/api/devices",
+                json={
+                    "device_id": "http-only-99",
+                    "name": "纯 HTTP 受控设备",
+                    "line_id": "line-a",
+                    "device_type": "edge_sensor",
+                    "protocol": "http",
+                    "simulator_enabled": False,
+                },
+            ).status_code
+            == 201
+        )
+
+        # Direct ingestor calls raise PermissionError for HTTP-only device
+        with pytest.raises(PermissionError, match="protocol='http'"):
+            ingestor.ingest_to_db(
+                "factory/line-a/http-only-99/telemetry",
+                TelemetryPayload(
+                    device_id="http-only-99",
+                    line_id="line-a",
+                    temperature=99.0,
+                    vibration=9.0,
+                    current=40.0,
+                    rpm=1500.0,
+                    health_score=20.0,
+                    is_anomaly=True,
+                ),
+            )
+        with pytest.raises(PermissionError, match="protocol='http'"):
+            ingestor.ingest_to_db(
+                build_mqtt_topic("line-a", "http-only-99", MqttChannel.STATUS),
+                DeviceStatusPayload(
+                    device_id="http-only-99",
+                    line_id="line-a",
+                    status=DeviceStatus.OFFLINE,
+                ),
+            )
+        with pytest.raises(PermissionError, match="protocol='http'"):
+            ingestor.ingest_to_db(
+                build_mqtt_topic("line-a", "http-only-99", MqttChannel.ALERT),
+                AlertEventPayload(
+                    alert_id="alert-spoof-http-99",
+                    device_id="http-only-99",
+                    line_id="line-a",
+                    severity=AlertSeverity.CRITICAL,
+                    category="over_temperature",
+                    message="Spoofed MQTT alert on HTTP device",
+                ),
+            )
+
+        # Real TCP MQTT publish to HTTP-only device is dropped by subscriber (0 rows inserted)
+        pub = SimpleMqttClient(client_id="rogue-mqtt-pub")
+        try:
+            pub.connect("127.0.0.1", mqtt_port)
+            pub.publish(
+                "factory/line-a/http-only-99/telemetry",
+                json.dumps({"temperature": 120.0, "vibration": 10.0, "current": 45.0, "rpm": 1200.0}),
+                qos=1,
+            )
+            time.sleep(0.25)
+        finally:
+            pub.disconnect()
+
+        assert client.get("/api/devices/http-only-99/telemetry").json()["count"] == 0
+
+
+def test_p1_mqtt_broker_auth_connection_cap_and_idle_half_packet_timeout() -> None:
+    # 1. Broker authentication (username/password) with CONNACK 0x05 rejection
+    auth_broker = ThreadedMqttBroker(
+        host="127.0.0.1",
+        port=0,
+        username="factory-gw",
+        password="strong-mqtt-password",
+    )
+    auth_broker.start()
+    try:
+        port = auth_broker.bound_port
+
+        # Anonymous CONNECT -> CONNACK 0x05 (Not Authorized)
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.settimeout(2.0)
+            s.sendall(build_connect_packet("anon-client"))
+            assert s.recv(4) == b"\x20\x02\x00\x05"
+
+        # Wrong password -> CONNACK 0x05
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+            s.settimeout(2.0)
+            s.sendall(build_connect_packet("bad-pass", username="factory-gw", password="wrong"))
+            assert s.recv(4) == b"\x20\x02\x00\x05"
+
+        # Valid credentials succeed over SimpleMqttClient
+        good_client = SimpleMqttClient(
+            client_id="good-gw",
+            username="factory-gw",
+            password="strong-mqtt-password",
+        )
+        try:
+            good_client.connect("127.0.0.1", port)
+            good_client.publish("factory/line-a/cnc-01/telemetry", '{"temperature": 60.0}', qos=1)
+        finally:
+            good_client.disconnect()
+    finally:
+        auth_broker.stop()
+
+    # 2. Connection cap (max_connections=2) & half-packet / idle read timeout eviction
+    dos_broker = ThreadedMqttBroker(
+        host="127.0.0.1",
+        port=0,
+        max_connections=2,
+        connect_timeout=0.25,
+        min_read_timeout=0.25,
+        idle_timeout=0.25,
+    )
+    dos_broker.start()
+    try:
+        port = dos_broker.bound_port
+
+        # Half-packet slow-loris before CONNECT is evicted within connect_timeout
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as slow_sock:
+            slow_sock.settimeout(1.5)
+            slow_sock.sendall(b"\x10\x20")  # Incomplete CONNECT frame
+            assert slow_sock.recv(16) == b""
+
+        # Idle post-CONNECT client (keepalive=0) sending half-packet is evicted within idle_timeout
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as idle_sock:
+            idle_sock.settimeout(1.5)
+            idle_sock.sendall(build_connect_packet("idle-client", keepalive=0))
+            assert idle_sock.recv(4) == b"\x20\x02\x00\x00"
+            idle_sock.sendall(b"\x30\x10")  # Half PUBLISH packet
+            assert idle_sock.recv(16) == b""
+
+        # max_connections=2: 2 active sockets succeed; 3rd is politely refused/closed
+        s1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        s2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            s1.settimeout(2.0)
+            s2.settimeout(2.0)
+            s1.sendall(build_connect_packet("c1", keepalive=30))
+            s2.sendall(build_connect_packet("c2", keepalive=30))
+            assert s1.recv(4) == b"\x20\x02\x00\x00"
+            assert s2.recv(4) == b"\x20\x02\x00\x00"
+
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s3:
+                s3.settimeout(1.0)
+                s3.sendall(build_connect_packet("c3", keepalive=30))
+                try:
+                    data = s3.recv(4)
+                    assert data == b""
+                except ConnectionError:
+                    pass
+        finally:
+            s1.close()
+            s2.close()
+    finally:
+        dos_broker.stop()
+
+
+def test_p1_multi_admin_self_disable_self_demote_409_and_p2_topic_metachars(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_self_patch_p2_topic.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        admin_hdrs, admin_login = _login_headers(client, "admin", "admin123")
+
+        # Create a second active admin so active admin count == 2
+        admin2_resp = client.post(
+            "/api/users",
+            json={
+                "username": "admin2",
+                "display_name": "第二管理员",
+                "password": "password123",
+                "role": "admin",
+            },
+            headers=admin_hdrs,
+        )
+        assert admin2_resp.status_code == 201
+        admin2_id = admin2_resp.json()["user_id"]
+
+        # Even with 2 active admins, PATCH /api/users/{self} cannot self-disable or self-demote (409)
+        assert (
+            client.patch(
+                f"/api/users/{admin_login.user.user_id}",
+                json={"is_active": False},
+                headers=admin_hdrs,
+            ).status_code
+            == 409
+        )
+        assert (
+            client.patch(
+                f"/api/users/{admin_login.user.user_id}",
+                json={"role": "operator"},
+                headers=admin_hdrs,
+            ).status_code
+            == 409
+        )
+
+        # Updating ANOTHER admin (admin2) is allowed when >1 active admins exist
+        assert (
+            client.patch(
+                f"/api/users/{admin2_id}",
+                json={"role": "operator"},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
+        )
+
+        # P2-1: mqtt_topic strictly rejects shell metacharacters & wildcards on POST & PATCH
+        for bad_topic in (
+            "factory/line-a/dev;rm -rf /",
+            "factory/line-a/$(whoami)/telemetry",
+            "factory/line-a/dev'\"|cat/telemetry",
+            "factory/+/dev/telemetry",
+            "factory/line-a/#",
+            "factory/line a/dev/telemetry",
+        ):
+            r_create = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "bad-topic-dev",
+                    "name": "Bad Topic",
+                    "line_id": "line-a",
+                    "device_type": "edge_sensor",
+                    "mqtt_topic": bad_topic,
+                },
+                headers=admin_hdrs,
+            )
+            assert r_create.status_code == 422, f"Expected 422 for create topic {bad_topic!r}"
+
+            r_patch = client.patch(
+                "/api/devices/cnc-01",
+                json={"mqtt_topic": bad_topic},
+                headers=admin_hdrs,
+            )
+            assert r_patch.status_code == 422, f"Expected 422 for patch topic {bad_topic!r}"
+
+
+def test_p2_migrated_legacy_db_enforces_protocol_check_constraint(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_protocol_check.db"
+    now_iso = "2026-12-20T08:00:00+00:00"
+    raw_conn = sqlite3.connect(str(db_file))
+    try:
+        raw_conn.executescript(
+            f"""
+            CREATE TABLE devices (
+                device_id VARCHAR(64) PRIMARY KEY,
+                name VARCHAR(128) NOT NULL,
+                line_id VARCHAR(64) NOT NULL,
+                device_type VARCHAR(64) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                temp_threshold FLOAT NOT NULL,
+                vibration_threshold FLOAT NOT NULL,
+                current_threshold FLOAT NOT NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            );
+            INSERT INTO devices VALUES (
+                'leg-01', 'Legacy', 'line-a', 'cnc_machine',
+                'running', 75.0, 6.0, 38.0, '{now_iso}', '{now_iso}'
+            );
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    from sqlalchemy.exc import IntegrityError
+
+    engine = init_db(_sqlite_url(db_file))
+    try:
+        with engine.begin() as conn, pytest.raises(IntegrityError):
+            conn.execute(text("UPDATE devices SET protocol = 'ftp' WHERE device_id = 'leg-01'"))
+    finally:
+        engine.dispose()

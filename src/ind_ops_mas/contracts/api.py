@@ -33,6 +33,7 @@ from ind_ops_mas.contracts.mcp_tools import (
 from ind_ops_mas.security import UserRole
 
 USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
+MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
 DeviceProtocol = Literal["mqtt", "http"]
 
 # Frozen REST endpoint map shared between backend FastAPI and frontend Web UI.
@@ -487,7 +488,7 @@ class DeviceCreateRequest(BaseModel):
     status: DeviceStatus = DeviceStatus.RUNNING
     protocol: DeviceProtocol = "mqtt"
     simulator_enabled: bool = True
-    mqtt_topic: str | None = Field(default=None, min_length=1, max_length=256)
+    mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
     temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
     vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
@@ -518,7 +519,7 @@ class DeviceUpdateRequest(BaseModel):
     status: DeviceStatus | None = None
     protocol: DeviceProtocol | None = None
     simulator_enabled: bool | None = None
-    mqtt_topic: str | None = Field(default=None, min_length=1, max_length=256)
+    mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
     temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
     vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
@@ -638,6 +639,7 @@ class IngestStatusResponse(BaseModel):
 
 __all__ = [
     "API_ROUTES",
+    "MQTT_TOPIC_PATTERN",
     "USERNAME_PATTERN",
     "AgentRunDetailResponse",
     "AgentRunListResponse",

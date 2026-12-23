@@ -118,7 +118,12 @@ def create_app(
                 )
             else:
                 try:
-                    embedded_broker = ThreadedMqttBroker(host=mqtt_host, port=mqtt_port)
+                    embedded_broker = ThreadedMqttBroker(
+                        host=mqtt_host,
+                        port=mqtt_port,
+                        username=runtime.settings.mqtt_username,
+                        password=runtime.settings.mqtt_password,
+                    )
                     embedded_broker.start()
                     mqtt_port = embedded_broker.bound_port
                     broker_mode = "embedded"

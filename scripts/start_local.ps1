@@ -186,7 +186,16 @@ try {
         Write-Host "  MQTT Broker : EXTERNAL/DISABLED (IND_OPS_EMBEDDED_MQTT_BROKER=$($env:IND_OPS_EMBEDDED_MQTT_BROKER))" -ForegroundColor DarkGray
     }
     if ($env:IND_OPS_AUTH_REQUIRED -match "^(1|true|yes|on)$") {
-        Write-Host "  Auth & RBAC : ENABLED (default demo accounts: admin/admin123, operator/operator123, viewer/viewer123)" -ForegroundColor Green
+        $HasCustomSeedPwd = [bool](
+            $env:IND_OPS_SEED_ADMIN_PASSWORD -or
+            $env:IND_OPS_SEED_OPERATOR_PASSWORD -or
+            $env:IND_OPS_SEED_VIEWER_PASSWORD
+        )
+        if ($HasCustomSeedPwd) {
+            Write-Host "  Auth & RBAC : ENABLED (custom seed credentials configured via environment)" -ForegroundColor Green
+        } else {
+            Write-Host "  Auth & RBAC : ENABLED (local demo accounts seeded on first run: admin/admin123, operator/operator123, viewer/viewer123)" -ForegroundColor Green
+        }
     } else {
         Write-Host "  Auth & RBAC : OPTIONAL (IND_OPS_AUTH_REQUIRED=$($env:IND_OPS_AUTH_REQUIRED))" -ForegroundColor DarkGray
     }

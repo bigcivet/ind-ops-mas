@@ -978,7 +978,12 @@ class LiveTelemetryStream:
                 with self._session_factory() as session:
                     device_ids: list[str] = []
                     for topic, payload in fallback_items:
-                        res = self._ingestor.ingest_message(session, topic, payload)
+                        res = self._ingestor.ingest_message(
+                            session,
+                            topic,
+                            payload,
+                            allow_cross_protocol=True,
+                        )
                         device_ids.append(payload.device_id)
                         if res.telemetry_record_id is not None:
                             direct_inserted += 1
