@@ -74,3 +74,27 @@
 | `metric_name` | `str \| null` | `<= 64` 字符 | 触发越限的指标名 |
 | `metric_value` | `float \| null` | 非 NaN/Inf | 实测值 |
 | `threshold_value` | `float \| null` | 非 NaN/Inf | 对应阈值 |
+
+
+---
+
+## 3. 统一协议接入与内嵌 MQTT 3.1.1 Broker（PR #11）
+
+### 3.1 内嵌纯 Python MQTT 3.1.1 Broker
+
+- 代码实现：[broker.py](../../src/ind_ops_mas/mqtt/broker.py)（基于标准库 `asyncio`，零第三方依赖）。
+- 支持 `CONNECT`/`CONNACK`、`PUBLISH` (QoS 0/1 + `PUBACK`)、`SUBSCRIBE`/`SUBACK`（含 `+`/`#` 通配符）、`UNSUBSCRIBE`/`UNSUBACK`、`PINGREQ`/`PINGRESP`、`DISCONNECT` 及单包大小防 OOM 护栏（默认 256 KiB）。
+- 启动策略（`IND_OPS_EMBEDDED_MQTT_BROKER=true`）：若 `mqtt_host:mqtt_port`（默认 `127.0.0.1:1883`）已被外部 Mosquitto/EMQX 占用则自动复用外部 Broker；空闲时自动启动内嵌 Broker，并由内置 MQTT 订阅客户端持续接收并写入统一 `MqttTelemetryIngestor` 管线。
+
+### 3.2 兼容主题格式与精简 JSON 载荷
+
+- **标准五段式**（既有契约）：`factory/{line_id}/device/{device_id}/{channel}`
+- **设备默认四段式**（便捷硬件接入）：`factory/{line_id}/{device_id}/telemetry`
+- **自定义主题**：支持通过 `devices.mqtt_topic` 绑定任意无通配符主题。
+- 外部硬件发送遥测 JSON 时允许省略 `device_id`、`line_id`、`health_score` 与 `ts`（由主题与后端健康度引擎自动补全）；若显式传入 `device_id` 或 `line_id` 则仍强制校验与主题一致。
+
+### 3.3 标准 HTTP Push 接入（与 MQTT 共享同一套入库管线）
+
+- 端点：`POST /api/ingest/http/{device_id}`
+- 鉴权：请求头 `X-Device-Token: <ingest_token>`（或 `Authorization: Bearer <ingest_token>`），后端使用 `hmac.compare_digest` 恒定时间校验。
+- 内置模拟器仅对 `simulator_enabled=true` 的设备按其 `protocol` 字段分别发起真实 HTTP POST 或 MQTT PUBLISH；外部真实硬件设为 `simulator_enabled=false` 时互不干扰。

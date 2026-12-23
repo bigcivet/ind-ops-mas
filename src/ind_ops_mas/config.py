@@ -52,12 +52,46 @@ class Settings(BaseSettings):
         default=False,
         description="Whether to connect to an external MQTT broker; False uses in-process/mock mode.",
     )
+    embedded_mqtt_broker: bool = Field(
+        default=False,
+        description=(
+            "Auto-start the embedded pure-Python MQTT 3.1.1 broker when mqtt_host:mqtt_port "
+            "is free (reuses an external broker automatically if the port is already occupied)."
+        ),
+    )
     mqtt_host: str = Field(default="127.0.0.1")
     mqtt_port: int = Field(default=1883, ge=1, le=65535)
     mqtt_client_id: str = Field(default="ind-ops-mas-local", min_length=1, max_length=64)
     mqtt_username: str = Field(default="")
     mqtt_password: str = Field(default="")
     mqtt_topic_prefix: str = Field(default="factory", min_length=1, max_length=32)
+
+    # Lightweight session authentication & RBAC settings
+    auth_required: bool = Field(
+        default=False,
+        description=(
+            "Enforce Bearer session authentication on protected /api/* routes "
+            "(False by default for headless test compatibility; start_local.ps1 enables True)."
+        ),
+    )
+    session_ttl_hours: float = Field(
+        default=24.0,
+        gt=0.0,
+        le=720.0,
+        description="Lifetime in hours for issued user session tokens.",
+    )
+    seed_admin_password: str = Field(
+        default="admin123",
+        description="Initial password for seeded local admin account when users table is empty.",
+    )
+    seed_operator_password: str = Field(
+        default="operator123",
+        description="Initial password for seeded local operator account when users table is empty.",
+    )
+    seed_viewer_password: str = Field(
+        default="viewer123",
+        description="Initial password for seeded local viewer account when users table is empty.",
+    )
 
     # Live background telemetry stream (disabled by default for deterministic pytest isolation)
     live_telemetry: bool = Field(

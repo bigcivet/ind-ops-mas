@@ -309,7 +309,11 @@ class TelemetryMcpService:
             )
 
         nominal_rpm = DEFAULT_NOMINAL_RPM_BY_TYPE.get(device.device_type, 1500.0)
-        min_rpm = round(nominal_rpm * 0.55, 1)
+        min_rpm = (
+            round(float(device.rpm_min_threshold), 1)
+            if device.rpm_min_threshold is not None
+            else round(nominal_rpm * 0.55, 1)
+        )
 
         if not rows:
             if device.status == DeviceStatus.OFFLINE.value:
@@ -343,6 +347,8 @@ class TelemetryMcpService:
             vibration_threshold=device.vibration_threshold,
             current_threshold=device.current_threshold,
             nominal_rpm=nominal_rpm,
+            rpm_min_threshold=device.rpm_min_threshold,
+            rpm_max_threshold=device.rpm_max_threshold,
             device_status=device.status,
         )
         iso_score, stat_deviations = _compute_isolation_anomaly_score(rows)

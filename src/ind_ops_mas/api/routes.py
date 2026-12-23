@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Path, Query, Request
@@ -13,6 +13,7 @@ from sqlalchemy import desc, func, select, text, update
 from sqlalchemy.orm import Session
 
 from ind_ops_mas import __version__
+from ind_ops_mas.api.auth import resolve_auth_context
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.agents import (
     AgentStepTrace,
@@ -32,6 +33,7 @@ from ind_ops_mas.contracts.api import (
     ApprovalListResponse,
     DeviceItem,
     DeviceListResponse,
+    DeviceProtocol,
     DeviceTelemetryResponse,
     HealthResponse,
     McpServerListResponse,
@@ -65,8 +67,12 @@ from ind_ops_mas.db.models import (
     TelemetryRecord,
     Workorder,
 )
+from ind_ops_mas.security import UserRole
 
 router = APIRouter()
+
+_ADMIN_ONLY: tuple[UserRole, ...] = (UserRole.ADMIN,)
+_ADMIN_OR_OPERATOR: tuple[UserRole, ...] = (UserRole.ADMIN, UserRole.OPERATOR)
 
 _ROUTE_ADAPTER: TypeAdapter[list[AgentStepTrace]] = TypeAdapter(list[AgentStepTrace])
 _CITATIONS_ADAPTER: TypeAdapter[list[SopDocChunk]] = TypeAdapter(list[SopDocChunk])
@@ -164,6 +170,7 @@ def list_devices(
     status: DeviceStatus | None = None,
 ) -> DeviceListResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
     _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
 
     with runtime.session_factory() as session:
@@ -203,9 +210,17 @@ def list_devices(
                 line_id=dev.line_id,
                 device_type=dev.device_type,
                 status=DeviceStatus(dev.status),
+                protocol=cast(
+                    DeviceProtocol,
+                    "http" if (dev.protocol or "").lower() == "http" else "mqtt",
+                ),
+                mqtt_topic=dev.mqtt_topic or f"factory/{dev.line_id}/{dev.device_id}/telemetry",
+                simulator_enabled=bool(dev.simulator_enabled),
                 temp_threshold=dev.temp_threshold,
                 vibration_threshold=dev.vibration_threshold,
                 current_threshold=dev.current_threshold,
+                rpm_min_threshold=dev.rpm_min_threshold,
+                rpm_max_threshold=dev.rpm_max_threshold,
                 latest_health_score=latest_scores.get(dev.device_id),
                 updated_at=dev.updated_at,
             )
@@ -227,6 +242,7 @@ def get_device_telemetry(
     only_anomalies: bool = False,
 ) -> DeviceTelemetryResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
     _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
 
     with runtime.session_factory() as session:
@@ -273,6 +289,7 @@ def list_alerts(
     status: AlertStatus | None = None,
 ) -> AlertListResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
     _require_mcp_enabled(runtime, McpServerName.TELEMETRY)
 
     with runtime.session_factory() as session:
@@ -316,6 +333,7 @@ async def collaborate_agents(
     payload: CollaborationRequest,
 ) -> CollaborationResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
 
     if not payload.query.strip():
         raise ApiServiceError(
@@ -349,6 +367,7 @@ def list_agent_runs(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ) -> AgentRunListResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
 
     with runtime.session_factory() as session:
         rows = list(
@@ -381,6 +400,7 @@ def get_agent_run(
     run_id: Annotated[str, Path(min_length=3, max_length=64)],
 ) -> AgentRunDetailResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
 
     with runtime.session_factory() as session:
         row = session.scalar(select(AgentRun).where(AgentRun.run_id == run_id))
@@ -419,6 +439,7 @@ def list_approvals(
     status: ApprovalStatus | None = None,
 ) -> ApprovalListResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
 
     with runtime.session_factory() as session:
         stmt = select(ApprovalRequest).order_by(
@@ -461,6 +482,10 @@ def decide_approval(
     decision_req: ApprovalDecisionRequest,
 ) -> ApprovalDecisionResponse:
     runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    effective_reviewer = (
+        auth_ctx.user.username if auth_ctx.user is not None else decision_req.reviewer
+    )
     t0 = time.perf_counter()
 
     with runtime.session_factory() as session:
@@ -477,7 +502,7 @@ def decide_approval(
                 )
                 .values(
                     status=decision_req.decision,
-                    reviewer=decision_req.reviewer,
+                    reviewer=effective_reviewer,
                     review_comment=decision_req.comment,
                     decided_at=now,
                 )
@@ -791,7 +816,7 @@ def decide_approval(
                 AuditLog(
                     trace_id=f"trace-appr-{uuid4().hex[:12]}",
                     server_name="approval-api",
-                    caller_agent=decision_req.reviewer,
+                    caller_agent=effective_reviewer,
                     tool_name=f"approval_{decision_req.decision}",
                     arguments_json=json.dumps(
                         {
@@ -817,7 +842,7 @@ def decide_approval(
                 status=decision_req.decision,
                 action_type=action_type,
                 target_id=approval.target_id,
-                reviewer=decision_req.reviewer,
+                reviewer=effective_reviewer,
                 review_comment=decision_req.comment,
                 decided_at=now,
                 executed_effect=executed_effect,
@@ -835,6 +860,7 @@ def decide_approval(
 @router.get("/api/mcp/servers", response_model=McpServerListResponse, tags=["mcp"])
 def list_mcp_servers(request: Request) -> McpServerListResponse:
     runtime = _get_runtime(request)
+    resolve_auth_context(request)
     servers = runtime.mcp_manager.list_servers()
     return McpServerListResponse(servers=servers, total=len(servers))
 
@@ -850,6 +876,8 @@ def toggle_mcp_server(
     toggle_req: McpServerToggleRequest,
 ) -> McpServerToggleResponse:
     runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    caller_name = auth_ctx.user.username if auth_ctx.user is not None else "operator"
     t0 = time.perf_counter()
 
     try:
@@ -874,7 +902,7 @@ def toggle_mcp_server(
             AuditLog(
                 trace_id=f"trace-mcp-{uuid4().hex[:12]}",
                 server_name=resolved_server.value,
-                caller_agent="operator",
+                caller_agent=caller_name,
                 tool_name="toggle_mcp_server",
                 arguments_json=json.dumps(
                     {"server_name": resolved_server.value, "enabled": new_state},

@@ -26,7 +26,7 @@ from ind_ops_mas.contracts.common import (
     utc_now,
 )
 from ind_ops_mas.db.models import ApprovalRequest, TelemetryRecord, Workorder
-from ind_ops_mas.db.seed import seed_sample_devices
+from ind_ops_mas.db.seed import seed_default_users, seed_sample_devices
 from ind_ops_mas.db.session import get_session_factory, init_db
 from ind_ops_mas.mqtt.simulator import (
     FaultInjection,
@@ -95,6 +95,7 @@ def seed_demo_database(
         session_factory = get_session_factory(engine)
         with session_factory() as session:
             seed_sample_devices(session)
+            seed_default_users(session)
             existing_tel = session.scalar(select(func.count(TelemetryRecord.id))) or 0
 
         if existing_tel > 0 and not reset:

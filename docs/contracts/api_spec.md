@@ -142,3 +142,47 @@
 | `404 Not Found` | 目标 `device_id`、`run_id`、`approval_id` 或 `server_name` 不存在 | `RESOURCE_NOT_FOUND` |
 | `409 Conflict` | 审批单已处于 `approved` 或 `rejected` 终态，拒绝重复审批决策（防重入） | `APPROVAL_ALREADY_DECIDED` |
 | `503 Service Unavailable` | 请求所依赖的 MCP Server 处于热插拔禁用状态，拒绝调用；或未配置 API Key 且禁用了离线兜底 | `MCP_SERVER_DISABLED` / `LLM_UNAVAILABLE` |
+
+
+---
+
+## 4. 扩展接口规范（PR #11：统一协议接入、自定义产线/设备与 RBAC 鉴权）
+
+> 严格向后兼容第 1~3 节已冻结的 11 个核心接口。所有新增与扩展接口继续统一使用 `ApiErrorResponse` 错误信封，新增状态码 `401 UNAUTHORIZED` 与 `403 FORBIDDEN`。
+
+### 4.1 认证、会话与 RBAC 权限矩阵
+
+- 环境变量 `IND_OPS_AUTH_REQUIRED`（默认 `false` 兼容既有自动化测试；`scripts/start_local.ps1` 默认设为 `true`）。
+- **强制安全规则**：无论 `auth_required` 取何值，只要请求携带 `Authorization: Bearer <token>`，后端一律校验会话有效性并执行对应角色 RBAC（无效/过期/已吊销 Token 返回 `401 UNAUTHORIZED`）。
+- 当 `auth_required=true` 时，除白名单接口（`GET /api/health`、`POST /api/auth/login`、`POST /api/ingest/http/{device_id}` 及静态前端资源）外，其余 `/api/*` 均需登录。
+- 当存在认证用户时，`POST /api/approvals/{approval_id}/decision` 强制将 `reviewer` 绑定为当前登录用户的 `username`，禁止伪造审批人。
+
+| 角色 | 权限范围 |
+| --- | --- |
+| `viewer` | 只读查询监控设备、遥测、产线、告警、运行轨迹、审批队列、MCP 列表、协议接入状态；禁止写操作、触发诊断、审批、查看设备 Token 及用户管理（`403`） |
+| `operator` | 含 `viewer` 全部权限 + 发起 AI 协同诊断、审批决策、创建/编辑产线与设备、查看/轮换设备接入 Token；禁止 MCP 开关、删除产线/设备、用户管理（`403`） |
+| `admin` | 全部权限（含 MCP 热插拔、删除产线/设备、用户 CRUD） |
+
+### 4.2 扩展接口总表
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 / 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 认证会话 | `POST` | `/api/auth/login` | 白名单 | `LoginRequest` → `LoginResponse` |
+| 认证会话 | `POST` | `/api/auth/logout` | 已登录 / 匿名兼容 | — → `LogoutResponse` |
+| 认证会话 | `GET` | `/api/auth/me` | 已登录 / 匿名兼容 | — → `AuthMeResponse` |
+| 用户管理 | `GET` | `/api/users` | `admin` | — → `UserListResponse` |
+| 用户管理 | `POST` | `/api/users` | `admin` | `UserCreateRequest` → `UserItem` (`201`) |
+| 用户管理 | `PATCH` | `/api/users/{user_id}` | `admin` | `UserUpdateRequest` → `UserItem`（禁止禁用/降级最后一个活跃管理员 `409`） |
+| 用户管理 | `DELETE` | `/api/users/{user_id}` | `admin` | — → `UserDeleteResponse`（禁止删自己或最后一个活跃管理员 `409`） |
+| 产线管理 | `GET` | `/api/lines` | 全角色 | — → `ProductionLineListResponse` |
+| 产线管理 | `POST` | `/api/lines` | `admin` / `operator` | `ProductionLineCreateRequest` → `ProductionLineItem` (`201`) |
+| 产线管理 | `DELETE` | `/api/lines/{line_id}` | `admin` | — → `ProductionLineDeleteResponse`（仍有设备返回 `409`） |
+| 设备管理 | `POST` | `/api/devices` | `admin` / `operator` | `DeviceCreateRequest` → `DeviceCreatedResponse` (`201`) |
+| 设备管理 | `PATCH` | `/api/devices/{device_id}` | `admin` / `operator` | `DeviceUpdateRequest` → `DeviceItem` |
+| 设备管理 | `DELETE` | `/api/devices/{device_id}` | `admin` | — → `DeviceDeleteResponse` |
+| 设备凭据 | `POST` | `/api/devices/{device_id}/rotate-token` | `admin` / `operator` | — → `DeviceTokenRotateResponse` |
+| 设备凭据 | `GET` | `/api/devices/{device_id}/connection` | `admin` / `operator` | — → `DeviceConnectionResponse` |
+| 统一接入 | `POST` | `/api/ingest/http/{device_id}` | `X-Device-Token` / `Bearer` | `HttpTelemetryIngestRequest` → `HttpTelemetryIngestResponse` |
+| 统一接入 | `GET` | `/api/ingest/status` | 全角色 | — → `IngestStatusResponse` |
+
+> 安全提示：`GET /api/devices` 返回项 `DeviceItem` 扩展包含 `protocol`、`mqtt_topic`、`simulator_enabled`、`rpm_min_threshold`、`rpm_max_threshold`，**绝不返回 `ingest_token`**。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -17,12 +18,16 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ind_ops_mas import __version__
+from ind_ops_mas.api.extended_routes import extended_router
 from ind_ops_mas.api.routes import router
 from ind_ops_mas.api.runtime import ApiServiceError, build_runtime
 from ind_ops_mas.config import Settings
 from ind_ops_mas.contracts.agents import MaxStepsExceededError
 from ind_ops_mas.contracts.api import ApiErrorResponse
-from ind_ops_mas.mqtt.live_stream import LiveTelemetryStream
+from ind_ops_mas.mqtt.broker import ThreadedMqttBroker, probe_tcp_port
+from ind_ops_mas.mqtt.live_stream import LiveTelemetryStream, MqttBrokerIngestSubscriber
+
+logger = logging.getLogger(__name__)
 
 _LOCAL_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:5173",
@@ -94,22 +99,92 @@ def create_app(
     )
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        embedded_broker: ThreadedMqttBroker | None = None
+        mqtt_subscriber: MqttBrokerIngestSubscriber | None = None
         stream: LiveTelemetryStream | None = None
+
+        mqtt_host = runtime.settings.mqtt_host
+        mqtt_port = runtime.settings.mqtt_port
+        broker_mode = "disabled"
+
+        if runtime.settings.embedded_mqtt_broker:
+            if probe_tcp_port(mqtt_host, mqtt_port):
+                broker_mode = "external"
+                logger.info(
+                    "Detected existing external MQTT broker at %s:%d; reusing it.",
+                    mqtt_host,
+                    mqtt_port,
+                )
+            else:
+                try:
+                    embedded_broker = ThreadedMqttBroker(host=mqtt_host, port=mqtt_port)
+                    embedded_broker.start()
+                    mqtt_port = embedded_broker.bound_port
+                    broker_mode = "embedded"
+                    runtime.embedded_broker = embedded_broker
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to start embedded MQTT broker on %s:%d (%s); "
+                        "checking if external broker is listening.",
+                        mqtt_host,
+                        mqtt_port,
+                        exc,
+                    )
+                    embedded_broker = None
+                    if probe_tcp_port(mqtt_host, mqtt_port):
+                        broker_mode = "external"
+        elif runtime.settings.mqtt_enabled and probe_tcp_port(mqtt_host, mqtt_port):
+            broker_mode = "external"
+
+        runtime.ingest_stats.set_broker_info(
+            broker_mode=broker_mode,
+            mqtt_host=mqtt_host,
+            mqtt_port=mqtt_port,
+        )
+
+        if broker_mode in ("embedded", "external"):
+            mqtt_subscriber = MqttBrokerIngestSubscriber(
+                runtime.session_factory,
+                host=mqtt_host,
+                port=mqtt_port,
+                topic_prefix=runtime.settings.mqtt_topic_prefix,
+                client_id=f"{runtime.settings.mqtt_client_id}-ingestor",
+                username=runtime.settings.mqtt_username,
+                password=runtime.settings.mqtt_password,
+                max_records_per_device=runtime.settings.live_telemetry_max_records_per_device,
+                ingest_stats=runtime.ingest_stats,
+                on_status_change=lambda connected: setattr(runtime, "mqtt_connected", connected),
+            )
+            if mqtt_subscriber.start():
+                runtime.mqtt_subscriber = mqtt_subscriber
+            else:
+                mqtt_subscriber = None
+
         if runtime.settings.live_telemetry:
+            api_host = runtime.settings.api_host
+            if api_host in ("0.0.0.0", "::", ""):
+                api_host = "127.0.0.1"
+            http_base_url = f"http://{api_host}:{runtime.settings.api_port}"
             stream = LiveTelemetryStream(
                 runtime.session_factory,
                 interval_seconds=runtime.settings.live_telemetry_interval_seconds,
                 max_records_per_device=runtime.settings.live_telemetry_max_records_per_device,
                 topic_prefix=runtime.settings.mqtt_topic_prefix,
-                mqtt_host=runtime.settings.mqtt_host,
-                mqtt_port=runtime.settings.mqtt_port,
+                mqtt_host=mqtt_host,
+                mqtt_port=mqtt_port,
                 mqtt_client_id=f"{runtime.settings.mqtt_client_id}-live",
                 mqtt_username=runtime.settings.mqtt_username,
                 mqtt_password=runtime.settings.mqtt_password,
-                on_mqtt_status_change=lambda connected: setattr(
-                    runtime, "mqtt_connected", connected
+                on_mqtt_status_change=(
+                    None
+                    if mqtt_subscriber is not None
+                    else lambda connected: setattr(runtime, "mqtt_connected", connected)
                 ),
+                http_base_url=http_base_url,
+                asgi_app=app_instance,
+                ingest_stats=runtime.ingest_stats,
+                manage_mqtt_subscriber=(mqtt_subscriber is None),
             )
             runtime.live_stream = stream
             stream.start()
@@ -119,6 +194,12 @@ def create_app(
             if stream is not None:
                 stream.stop()
                 runtime.live_stream = None
+            if mqtt_subscriber is not None:
+                mqtt_subscriber.stop()
+                runtime.mqtt_subscriber = None
+            if embedded_broker is not None:
+                embedded_broker.stop()
+                runtime.embedded_broker = None
             runtime.engine.dispose()
 
     application = FastAPI(
@@ -179,6 +260,8 @@ def create_app(
     ) -> JSONResponse:
         code_map = {
             400: "BAD_REQUEST",
+            401: "UNAUTHORIZED",
+            403: "FORBIDDEN",
             404: "RESOURCE_NOT_FOUND",
             405: "METHOD_NOT_ALLOWED",
             409: "CONFLICT",
@@ -227,6 +310,7 @@ def create_app(
         )
 
     application.include_router(router)
+    application.include_router(extended_router)
 
     if mount_frontend:
         dist_dir = _resolve_frontend_dist_dir()
