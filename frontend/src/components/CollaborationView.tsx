@@ -57,26 +57,26 @@ const ROLE_META: Record<
   }
 > = {
   coordinator: {
-    label: "调度智能体 (Coordinator)",
+    label: "调度 (Coordinator)",
     variant: "info",
     icon: Compass,
   },
   diagnostics: {
-    label: "诊断智能体 (Diagnostics)",
+    label: "诊断 (Diagnostics)",
     variant: "violet",
     icon: SearchCheck,
   },
   operations: {
-    label: "运维执行智能体 (Operations)",
+    label: "运维执行 (Operations)",
     variant: "ok",
     icon: Wrench,
   },
 };
 
 const MODE_LABELS: Record<RunMode, string> = {
-  multi_agent: "多智能体协同 (multi_agent)",
-  single_agent: "单智能体基线 (single_agent)",
-  offline_rule: "离线规则兜底 (offline_rule)",
+  multi_agent: "多智能体协同",
+  single_agent: "单智能体基线",
+  offline_rule: "离线规则兜底",
 };
 
 const PRESET_PROMPTS = [
@@ -140,7 +140,7 @@ function FormattedFinalAnswer({ text }: { text: string }) {
           return (
             <div
               key={idx}
-              className="pt-2 first:pt-0 text-xs font-semibold tracking-wide text-sky-600 dark:text-sky-300"
+              className="pt-2 first:pt-0 text-xs font-semibold text-[#0071e3] dark:text-sky-400"
             >
               {trimmed}
             </div>
@@ -148,8 +148,8 @@ function FormattedFinalAnswer({ text }: { text: string }) {
         }
         if (trimmed.startsWith("- ")) {
           return (
-            <div key={idx} className="flex items-start gap-2 pl-1">
-              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+            <div key={idx} className="flex items-start gap-2 pl-0.5">
+              <span className="mt-2 h-1 w-1 shrink-0 rounded-full bg-[var(--text-muted)]" />
               <div className="min-w-0 flex-1">{renderFormattedLine(trimmed.slice(2))}</div>
             </div>
           );
@@ -182,7 +182,8 @@ export function CollaborationView({
   );
 
   const [activeRun, setActiveRun] = useState<CollaborationResponse | null>(null);
-  const [expandedSteps, setExpandedSteps] = useState<Record<number, boolean>>({});
+  // Progressive disclosure: individual MCP tool calls default to compact 1-line summary chips
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandAnswer, setExpandAnswer] = useState<boolean>(false);
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(true);
@@ -199,11 +200,7 @@ export function CollaborationView({
   const applyActiveRun = useCallback((run: CollaborationResponse) => {
     setActiveRun(run);
     setExpandAnswer(false);
-    const nextExpanded: Record<number, boolean> = {};
-    for (const step of run.route) {
-      nextExpanded[step.step_index] = step.tool_calls.length > 0;
-    }
-    setExpandedSteps(nextExpanded);
+    setExpandedTools({});
   }, []);
 
   const loadHistory = useCallback(
@@ -310,54 +307,39 @@ export function CollaborationView({
     }
   };
 
-  const toggleStepTools = (stepIndex: number) => {
-    setExpandedSteps((prev) => ({ ...prev, [stepIndex]: !prev[stepIndex] }));
+  const toggleToolDetail = (traceId: string) => {
+    setExpandedTools((prev) => ({ ...prev, [traceId]: !prev[traceId] }));
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 sm:space-y-5">
       {/* ================================================================
-          TOP FLAGSHIP AI COMMAND DECK (Spotlight Glass + Fluid Thinking Orb)
+          COMPACT AI DIAGNOSTIC COMMAND DECK
          ================================================================ */}
-      <LiquidGlassCard
-        elevated
-        spotlight
-        beam={running}
-        beamTone="violet"
-        beamDuration={3.8}
-        tone="violet"
-        className="p-5 sm:p-6"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+      <LiquidGlassCard elevated beam={running} beamTone="blue" className="p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <AiThinkingOrb active={running} />
             {!running && (
               <div className="min-w-0">
-                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-300">
-                  <GitBranch className="h-3.5 w-3.5" />
-                  <span>Multi-Agent Intelligence Workspace</span>
-                </div>
-                <h2 className="mt-0.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
-                  多智能体协同诊断中枢
+                <h2 className="text-[15px] sm:text-base font-semibold tracking-tight text-[var(--text-primary)]">
+                  多智能体协同诊断控制台
                 </h2>
                 <p className="text-xs text-[var(--text-muted)]">
-                  调度 → 诊断 → 运维执行确定性状态机编排 · 受控写操作强制人工二次审批
+                  调度 → 诊断 → 运维执行确定性编排 · 高危写操作强制人工审批
                 </p>
               </div>
             )}
           </div>
 
-          <Badge variant="info" className="font-mono tabular-nums px-3 py-1">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            MAX_AGENT_STEPS ≤ 6 护栏
+          <Badge variant="info" className="font-mono tabular-nums">
+            <ShieldCheck className="h-3 w-3" />
+            MAX_AGENT_STEPS ≤ 6
           </Badge>
         </div>
 
-        {/* Preset Liquid Capsules */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-medium text-[var(--text-muted)]">
-            场景预设：
-          </span>
+        {/* Preset Quick Chips */}
+        <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
           {PRESET_PROMPTS.map((preset) => {
             const selected = query === preset.query;
             return (
@@ -376,25 +358,24 @@ export function CollaborationView({
           })}
         </div>
 
-        {/* Spotlight Glass Command Box */}
-        <form className="mt-4 space-y-3.5" onSubmit={(e) => void handleSubmit(e)}>
-          <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] p-3 backdrop-blur-xl focus-within:border-sky-400/65 focus-within:ring-2 focus-within:ring-sky-400/25 transition-all">
+        <form className="mt-3.5 space-y-3" onSubmit={(e) => void handleSubmit(e)}>
+          <div className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] p-3 focus-within:border-[#0071e3]/70 dark:focus-within:border-[#0a84ff]/70 focus-within:ring-2 focus-within:ring-sky-500/20 transition-all">
             <textarea
-              rows={3}
+              rows={2}
               maxLength={MAX_QUERY_LEN}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入自然语言工业运维诊断指令，例如：cnc-01 温度和振动异常升高，请诊断根因、检索 SOP 并起草维修工单"
+              placeholder="输入自然语言运维诊断指令，例如：cnc-01 温度和振动异常升高，请诊断根因、检索 SOP 并起草维修工单"
               className="w-full resize-y bg-transparent text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--glass-border)] pt-2.5">
-              {/* Compact Inline Selectors */}
+
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--glass-hairline)] pt-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label="目标设备"
                   value={deviceId}
                   onChange={(e) => setDeviceId(e.target.value)}
-                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                  className="h-8 max-w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
                 >
                   <option value="" className="bg-slate-900 text-white">
                     自动识别 / 全厂巡检
@@ -424,10 +405,10 @@ export function CollaborationView({
                 </select>
 
                 <select
-                  aria-label="运行模式"
+                  aria-label="协同运行模式"
                   value={mode}
                   onChange={(e) => setMode(e.target.value as RunMode)}
-                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 text-xs text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                  className="h-8 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-xs text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
                 >
                   {(Object.keys(MODE_LABELS) as RunMode[]).map((m) => (
                     <option key={m} value={m} className="bg-slate-900 text-white">
@@ -440,25 +421,30 @@ export function CollaborationView({
                   aria-label="最大步数护栏"
                   value={maxSteps}
                   onChange={(e) => setMaxSteps(Number(e.target.value))}
-                  className="h-8 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 font-mono text-xs tabular-nums text-[var(--text-primary)] backdrop-blur-md focus:border-sky-400 focus:outline-none"
+                  className="h-8 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 font-mono text-xs tabular-nums text-[var(--text-primary)] focus:border-sky-500 focus:outline-none"
                 >
                   {[6, 5, 4, 3, 2, 1].map((n) => (
                     <option key={n} value={n} className="bg-slate-900 text-white">
-                      max_steps={n}
+                      上限 {n} 步
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 ml-auto">
                 <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                   {query.length}/{MAX_QUERY_LEN}
                 </span>
-                <RippleButton type="submit" variant="primary" size="md" disabled={running}>
+                <RippleButton
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={running || !query.trim()}
+                >
                   {running ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>协同推理中…</span>
+                      <span>推理中…</span>
                     </>
                   ) : (
                     <>
@@ -472,203 +458,50 @@ export function CollaborationView({
           </div>
 
           {errorState && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0" />
                 <span>{errorState.message}</span>
               </div>
-              {errorState.code === "MCP_SERVER_DISABLED" && (
-                <RippleButton variant="primary" size="xs" onClick={onJumpToMcp}>
-                  前往 MCP 模块重新启用
-                  <ArrowRight className="h-3 w-3" />
+              <div className="flex items-center gap-2">
+                {errorState.code === "MCP_SERVER_DISABLED" && (
+                  <RippleButton variant="primary" size="xs" onClick={onJumpToMcp}>
+                    前往 MCP 重新启用
+                    <ArrowRight className="h-3 w-3" />
+                  </RippleButton>
+                )}
+                <RippleButton
+                  variant="glass"
+                  size="xs"
+                  onClick={() => setErrorState(null)}
+                >
+                  关闭
                 </RippleButton>
-              )}
+              </div>
             </div>
           )}
         </form>
       </LiquidGlassCard>
 
       {/* ================================================================
-          BOTTOM ASYMMETRIC WORKSPACE (8 Cols Results & Beam Flow + 4 Cols History)
+          PROGRESSIVE DISCLOSURE WORKSPACE (Conclusion First + Compact Chain)
          ================================================================ */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12 items-start">
-        <div className="space-y-5 xl:col-span-8">
-          {activeRun ? (
+      <div className="grid grid-cols-1 gap-4 sm:gap-5 xl:grid-cols-12 items-start">
+        <div className="space-y-4 sm:space-y-5 xl:col-span-8">
+          {loadingRuns && !activeRun ? (
+            <div className="space-y-4">
+              <Skeleton className="h-[220px]" />
+              <Skeleton className="h-[260px]" />
+            </div>
+          ) : activeRun ? (
             <>
-              {/* 1. Animated Beam Topology & Step Audit Card */}
-              <LiquidGlassCard spotlight className="p-5 sm:p-6">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-violet-400/35 bg-violet-500/15 text-violet-600 dark:text-violet-300">
-                      <Terminal className="h-3.5 w-3.5" />
-                    </span>
-                    <div>
-                      <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
-                        多智能体流光拓扑与 MCP 工具调用链
-                      </h3>
-                      <p className="text-[11px] text-[var(--text-muted)]">
-                        实时还原各智能体决策流转与 MCP 工具调用参数、延迟及拦截审计
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Badge variant="mono">
-                      步数 {activeRun.step_count}/{activeRun.max_steps}
-                    </Badge>
-                    <Badge variant="info" className="font-mono tabular-nums">
-                      <Clock className="h-3 w-3" />
-                      <NumberTicker value={activeRun.total_latency_ms} decimals={1} suffix=" ms" />
-                    </Badge>
-                  </div>
-                </div>
-
-                {/* Flowing SVG Beam Pipeline */}
-                <AnimatedBeamFlow route={activeRun.route} />
-
-                {/* Collapsible Step Timeline */}
-                <div className="mt-5 relative space-y-3 pl-5 before:absolute before:left-[9px] before:top-3 before:bottom-3 before:w-[2px] before:bg-gradient-to-b before:from-sky-400/60 before:via-violet-400/40 before:to-emerald-400/60">
-                  {activeRun.route.map((step) => {
-                    const meta = ROLE_META[step.agent];
-                    const RoleIcon = meta.icon;
-                    const isExpanded = Boolean(expandedSteps[step.step_index]);
-
-                    return (
-                      <div
-                        key={step.step_index}
-                        className="relative rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md"
-                      >
-                        <span className="absolute -left-[25px] top-4 flex h-5 w-5 items-center justify-center rounded-full border border-sky-400/70 bg-[var(--surface-canvas)] font-mono text-[10px] font-bold tabular-nums text-sky-500 dark:text-sky-300 shadow-[0_0_10px_rgba(56,189,248,0.45)]">
-                          {step.step_index}
-                        </span>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant={meta.variant}>
-                              <RoleIcon className="h-3 w-3" />
-                              {meta.label}
-                            </Badge>
-                            <Badge variant="mono">{step.action}</Badge>
-                          </div>
-
-                          <div className="flex items-center gap-2 text-xs">
-                            {step.next_agent ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                                <span>下一跳</span>
-                                <ArrowRight className="h-3 w-3" />
-                                <span className="font-mono text-[var(--text-secondary)]">
-                                  {step.next_agent}
-                                </span>
-                              </span>
-                            ) : (
-                              <Badge variant="ok">流程收口</Badge>
-                            )}
-                            <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                              {step.latency_ms.toFixed(1)} ms
-                            </span>
-                          </div>
-                        </div>
-
-                        <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
-                          {step.thought_summary}
-                        </p>
-
-                        {step.tool_calls.length > 0 && (
-                          <div className="mt-3 border-t border-[var(--glass-border)] pt-2.5">
-                            <button
-                              type="button"
-                              onClick={() => toggleStepTools(step.step_index)}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              {isExpanded ? (
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              ) : (
-                                <ChevronRight className="h-3.5 w-3.5" />
-                              )}
-                              <span>MCP 工具调用轨迹 ({step.tool_calls.length} 次)</span>
-                            </button>
-
-                            <AnimatePresence initial={false}>
-                              {isExpanded && (
-                                <motion.div
-                                  initial={{ opacity: 0, height: 0 }}
-                                  animate={{ opacity: 1, height: "auto" }}
-                                  exit={{ opacity: 0, height: 0 }}
-                                  transition={{ duration: 0.22, ease: COLLAPSE_EASE }}
-                                  className="overflow-hidden"
-                                >
-                                  <div className="mt-2.5 space-y-2">
-                                    {step.tool_calls.map((tc) => (
-                                      <div
-                                        key={tc.trace_id}
-                                        className={cn(
-                                          "rounded-xl border p-3 backdrop-blur-md",
-                                          tc.ok
-                                            ? "border-[var(--glass-border)] bg-[var(--glass-code-bg)]/70"
-                                            : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)]",
-                                        )}
-                                      >
-                                        <div className="flex flex-wrap items-center justify-between gap-2">
-                                          <div className="flex flex-wrap items-center gap-1.5">
-                                            <Badge variant={tc.ok ? "ok" : "danger"}>
-                                              {tc.ok ? (
-                                                <CheckCircle2 className="h-3 w-3" />
-                                              ) : (
-                                                <XCircle className="h-3 w-3" />
-                                              )}
-                                              {tc.ok ? "成功" : "拦截/失败"}
-                                            </Badge>
-                                            <Badge variant="info" className="font-mono">
-                                              {tc.server_name}
-                                            </Badge>
-                                            <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
-                                              {tc.tool_name}
-                                            </span>
-                                          </div>
-                                          <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                                            {tc.latency_ms.toFixed(1)} ms
-                                          </span>
-                                        </div>
-
-                                        <pre className="mt-2 overflow-x-auto rounded-lg border border-[var(--glass-border)] bg-[var(--glass-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                                          {JSON.stringify(tc.arguments, null, 2)}
-                                        </pre>
-
-                                        {!tc.ok && tc.error_message && (
-                                          <div className="mt-2 flex items-start gap-1.5 text-xs text-rose-600 dark:text-rose-300">
-                                            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-                                            <span>拦截原因：{tc.error_message}</span>
-                                          </div>
-                                        )}
-                                      </div>
-                                    ))}
-                                  </div>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </LiquidGlassCard>
-
-              {/* 2. Glass Structured Conclusion + HITL Intercept Banner */}
-              <LiquidGlassCard
-                elevated
-                spotlight
-                beam={activeRun.pending_approvals.length > 0}
-                beamTone="amber"
-                beamDuration={7}
-                className="p-5 sm:p-6"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3 mb-3.5">
+              {/* 1. CONCLUSION FIRST + SOP CITATIONS + HITL INTERCEPT BAR */}
+              <LiquidGlassCard elevated className="p-4 sm:p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-3.5 border-b border-[var(--glass-hairline)]">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-sky-400/35 bg-sky-500/15 text-sky-600 dark:text-sky-300">
-                        <Sparkles className="h-3.5 w-3.5" />
-                      </span>
-                      <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                      <Sparkles className="h-4 w-4 shrink-0 text-[#0071e3] dark:text-[#0a84ff]" />
+                      <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                         结构化协同运维结论
                       </h3>
                       <Badge variant="mono">{activeRun.run_id}</Badge>
@@ -678,34 +511,65 @@ export function CollaborationView({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="info">{activeRun.mode}</Badge>
+                    <Badge variant="neutral">{MODE_LABELS[activeRun.mode]}</Badge>
+                    <Badge variant="mono">
+                      {activeRun.step_count}/{activeRun.max_steps} 步
+                    </Badge>
+                    <Badge variant="mono">
+                      <Clock className="h-3 w-3 opacity-75" />
+                      <NumberTicker value={activeRun.total_latency_ms} decimals={1} suffix=" ms" />
+                    </Badge>
                     {activeRun.offline_fallback && (
-                      <Badge variant="warn">离线规则兜底</Badge>
+                      <Badge variant="warn">离线兜底</Badge>
                     )}
                   </div>
                 </div>
 
-                <div className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md">
+                {/* Pending Approval Quick Action Strip (High Priority!) */}
+                {activeRun.pending_approvals.length > 0 && (
+                  <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-3.5 py-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <ShieldAlert className="h-4 w-4 mt-0.5 shrink-0 text-amber-700 dark:text-amber-300" />
+                      <div className="min-w-0 text-xs">
+                        <span className="font-semibold text-amber-900 dark:text-amber-200">
+                          已拦截 {activeRun.pending_approvals.length} 项受控写操作进入审批队列：
+                        </span>{" "}
+                        <span className="text-amber-800 dark:text-amber-200/90">
+                          {activeRun.pending_approvals
+                            .map((p) => `${p.approval_id} (${p.target_id})`)
+                            .join("、")}
+                        </span>
+                      </div>
+                    </div>
+                    <RippleButton variant="primary" size="xs" onClick={onJumpToApprovals}>
+                      <span>前往人工审批</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </RippleButton>
+                  </div>
+                )}
+
+                {/* Structured Answer Content */}
+                <div className="mt-3.5 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4">
                   <div
                     className={cn(
                       "pr-1",
-                      !expandAnswer && activeRun.final_answer.length > 480
-                        ? "max-h-[250px] overflow-y-auto"
+                      !expandAnswer && activeRun.final_answer.length > 520
+                        ? "max-h-[240px] overflow-y-auto"
                         : "",
                     )}
                   >
                     <FormattedFinalAnswer text={activeRun.final_answer} />
                   </div>
-                  {activeRun.final_answer.length > 480 && (
-                    <div className="mt-3 flex justify-end border-t border-[var(--glass-border)] pt-2">
+                  {activeRun.final_answer.length > 520 && (
+                    <div className="mt-2.5 flex justify-end border-t border-[var(--glass-hairline)] pt-2">
                       <button
                         type="button"
                         onClick={() => setExpandAnswer((v) => !v)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-sky-600 dark:text-sky-300 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#0071e3] dark:text-sky-400 hover:underline cursor-pointer"
                       >
                         <ChevronDown
                           className={cn(
-                            "h-3.5 w-3.5 transition-transform",
+                            "h-3.5 w-3.5 transition-transform duration-150",
                             expandAnswer && "rotate-180",
                           )}
                         />
@@ -715,117 +579,206 @@ export function CollaborationView({
                   )}
                 </div>
 
-                {activeRun.pending_approvals.length > 0 && (
-                  <div className="mt-4 rounded-2xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] p-4 backdrop-blur-md">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-2 min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
-                          <ShieldAlert className="h-4 w-4 shrink-0" />
-                          <span>
-                            Human-in-the-Loop 已拦截 {activeRun.pending_approvals.length}{" "}
-                            项受控写操作进入审批保险库
-                          </span>
-                        </div>
-                        <div className="space-y-1.5">
-                          {activeRun.pending_approvals.map((p) => (
-                            <div
-                              key={p.approval_id}
-                              className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
-                            >
-                              <Badge variant="mono">{p.approval_id}</Badge>
-                              <Badge variant="warn">{p.action_type}</Badge>
-                              <span className="font-mono text-[var(--text-secondary)]">
-                                目标：{p.target_id}
-                              </span>
-                              <span className="text-[var(--text-primary)]">{p.summary}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                      <RippleButton variant="primary" size="sm" onClick={onJumpToApprovals}>
-                        <span>前往审批保险库</span>
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </RippleButton>
+                {/* Highlighted SOP Citations Directly Paired with Conclusion */}
+                <div className="mt-4 pt-4 border-t border-[var(--glass-hairline)]">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                      <BookOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>命中 SOP 知识库出处 ({activeRun.citations.length})</span>
                     </div>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      knowledge-mcp 文献溯源
+                    </span>
                   </div>
-                )}
+
+                  {activeRun.citations.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--glass-border)] py-5 text-center text-xs text-[var(--text-muted)]">
+                      本次运行未检索到 SOP 规程引用（可能为纯台账查询或 knowledge-mcp 已停用）。
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      {activeRun.citations.map((c, idx) => {
+                        const pct = Math.min(100, Math.max(0, Math.round(c.score * 100)));
+                        return (
+                          <div
+                            key={`${c.doc_name}-${idx}`}
+                            className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="text-xs font-medium leading-snug text-[var(--text-primary)]">
+                                《{c.doc_name} — {c.section}》
+                              </div>
+                              <Badge variant="info" className="shrink-0 font-mono">
+                                {pct}%
+                              </Badge>
+                            </div>
+                            <p className="mt-1.5 line-clamp-3 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                              {c.excerpt}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </LiquidGlassCard>
 
-              {/* 3. SOP Literature Provenance Glass Cards */}
-              <LiquidGlassCard spotlight className="p-5 sm:p-6">
-                <div className="flex items-center gap-2 mb-4">
-                  <span className="flex h-7 w-7 items-center justify-center rounded-xl border border-emerald-400/35 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300">
-                    <BookOpen className="h-3.5 w-3.5" />
-                  </span>
-                  <div>
-                    <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                      SOP 知识库文献溯源 ({activeRun.citations.length})
+              {/* 2. COMPACT MULTI-AGENT COLLABORATION TIMELINE (Progressive Disclosure) */}
+              <LiquidGlassCard className="p-4 sm:p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
+                  <div className="flex items-center gap-2">
+                    <Terminal className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    <h3 className="text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
+                      多智能体协同时间轴与 MCP 工具审计
                     </h3>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      由 knowledge-mcp 检索返回的标准化《文档名 — 章节》依据
-                    </p>
                   </div>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    点击任意工具芯片展开 JSON 参数明细
+                  </span>
                 </div>
 
-                {activeRun.citations.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-[var(--glass-border)] py-8 text-center text-xs text-[var(--text-muted)]">
-                    本次协同未检索到 SOP 出处（可能为纯台账查询或 knowledge-mcp 已停用）。
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    {activeRun.citations.map((c, idx) => {
-                      const pct = Math.min(100, Math.max(0, Math.round(c.score * 100)));
-                      return (
-                        <div
-                          key={`${c.doc_name}-${idx}`}
-                          className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-4 backdrop-blur-md"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="text-xs font-semibold leading-snug text-[var(--text-primary)]">
-                              《{c.doc_name} — {c.section}》
-                            </div>
-                            <Badge variant="info" className="shrink-0 font-mono">
-                              相关度 <NumberTicker value={pct} suffix="%" />
+                <AnimatedBeamFlow route={activeRun.route} />
+
+                <div className="mt-4 space-y-2.5">
+                  {activeRun.route.map((step) => {
+                    const meta = ROLE_META[step.agent];
+                    const RoleIcon = meta.icon;
+                    return (
+                      <div
+                        key={step.step_index}
+                        className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] font-mono text-[10px] font-semibold tabular-nums text-[var(--text-primary)]">
+                              {step.step_index}
+                            </span>
+                            <Badge variant={meta.variant}>
+                              <RoleIcon className="h-3 w-3" />
+                              {meta.label}
                             </Badge>
+                            <Badge variant="mono">{step.action}</Badge>
                           </div>
-                          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-500/20">
-                            <div
-                              className="h-full rounded-full bg-gradient-to-r from-sky-400 to-indigo-500"
-                              style={{ width: `${pct}%` }}
-                            />
+
+                          <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                            {step.next_agent ? (
+                              <span className="font-mono">→ {step.next_agent}</span>
+                            ) : (
+                              <Badge variant="ok">收口</Badge>
+                            )}
+                            <span className="font-mono tabular-nums">
+                              {step.latency_ms.toFixed(1)} ms
+                            </span>
                           </div>
-                          <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                            {c.excerpt}
-                          </p>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+
+                        <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+                          {step.thought_summary}
+                        </p>
+
+                        {/* Compact Single-Line Expandable MCP Tool Call Chips */}
+                        {step.tool_calls.length > 0 && (
+                          <div className="mt-2.5 space-y-1.5 border-t border-[var(--glass-hairline)] pt-2.5">
+                            {step.tool_calls.map((tc, tcIdx) => {
+                              const toolKey = `${step.step_index}-${tcIdx}-${tc.trace_id}`;
+                              const isOpen = Boolean(expandedTools[toolKey]);
+                              return (
+                                <div
+                                  key={toolKey}
+                                  className={cn(
+                                    "rounded-lg border transition-colors",
+                                    tc.ok
+                                      ? "border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)]"
+                                      : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)]",
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    aria-expanded={isOpen}
+                                    data-tool-toggle={tc.tool_name}
+                                    onClick={() => toggleToolDetail(toolKey)}
+                                    className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 rounded-lg"
+                                  >
+                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                      {tc.ok ? (
+                                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                      ) : (
+                                        <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                                      )}
+                                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                        {tc.server_name}
+                                      </span>
+                                      <span className="text-[var(--text-muted)]">·</span>
+                                      <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                                        {tc.tool_name}
+                                      </span>
+                                    </div>
+                                    <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                                      <span>{tc.latency_ms.toFixed(1)} ms</span>
+                                      {isOpen ? (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                      )}
+                                    </div>
+                                  </button>
+
+                                  <AnimatePresence initial={false}>
+                                    {isOpen && (
+                                      <motion.div
+                                        initial={{ opacity: 0, height: 0 }}
+                                        animate={{ opacity: 1, height: "auto" }}
+                                        exit={{ opacity: 0, height: 0 }}
+                                        transition={{ duration: 0.18, ease: COLLAPSE_EASE }}
+                                        className="overflow-hidden"
+                                      >
+                                        <div className="border-t border-[var(--glass-hairline)] px-2.5 py-2">
+                                          <pre className="overflow-x-auto rounded-md bg-[var(--glass-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                            {JSON.stringify(tc.arguments, null, 2)}
+                                          </pre>
+                                          {!tc.ok && tc.error_message && (
+                                            <div className="mt-1.5 flex items-start gap-1.5 text-xs text-rose-600 dark:text-rose-300">
+                                              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                                              <span>拦截原因：{tc.error_message}</span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      </motion.div>
+                                    )}
+                                  </AnimatePresence>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </LiquidGlassCard>
             </>
           ) : (
             <LiquidGlassCard className="p-10 text-center">
-              <GitBranch className="mx-auto h-9 w-9 text-sky-400/70" />
-              <h3 className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
-                准备启动多智能体协同推理
+              <GitBranch className="mx-auto h-8 w-8 text-[var(--text-muted)]" />
+              <h3 className="mt-3 text-sm font-medium text-[var(--text-primary)]">
+                暂无协同诊断结果
               </h3>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                点击上方场景预设或输入指令后发起协同，亦可从右侧历史轨迹回放完整调用链。
+                选择上方预设场景或输入自然语言指令发起诊断，或从右侧历史轨迹回放。
               </p>
             </LiquidGlassCard>
           )}
         </div>
 
-        {/* Right 4 Cols: Sticky Floating Glass History Rail */}
-        <aside className="xl:col-span-4 xl:sticky xl:top-[96px]">
-          <LiquidGlassCard spotlight className="p-5">
-            <div className="flex items-center justify-between gap-2 mb-3.5">
+        {/* Right 4 Cols: Sticky History Rail */}
+        <aside className="xl:col-span-4 xl:sticky xl:top-[84px]">
+          <LiquidGlassCard className="p-4 sm:p-5">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[var(--glass-hairline)]">
               <div className="flex items-center gap-2">
-                <History className="h-4 w-4 text-sky-500 dark:text-sky-400" />
+                <History className="h-4 w-4 text-[#0071e3] dark:text-sky-400" />
                 <div>
-                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                    历史轨迹回放
+                  <h3 className="text-sm font-medium text-[var(--text-primary)]">
+                    历史运行轨迹
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)]">
                     共 <span className="font-mono tabular-nums">{runs.length}</span> 条记录
@@ -835,6 +788,7 @@ export function CollaborationView({
               <RippleButton
                 variant="glass"
                 size="xs"
+                aria-label="刷新历史运行轨迹"
                 onClick={() => void loadHistory(false)}
                 disabled={loadingRuns}
               >
@@ -844,71 +798,70 @@ export function CollaborationView({
             </div>
 
             {historyError && (
-              <div className="mb-3 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
-                {historyError}
+              <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                <span className="truncate">{historyError}</span>
+                <RippleButton
+                  variant="glass"
+                  size="xs"
+                  onClick={() => void loadHistory(false)}
+                >
+                  重试
+                </RippleButton>
               </div>
             )}
 
-            {loadingRuns && runs.length === 0 ? (
-              <div className="space-y-2.5">
-                {[0, 1, 2].map((i) => (
-                  <Skeleton key={i} className="h-24" />
-                ))}
-              </div>
-            ) : runs.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-[var(--glass-border)] py-10 text-center text-xs text-[var(--text-muted)]">
-                暂无历史运行记录。
-              </div>
-            ) : (
-              <div className="space-y-2.5 max-h-[640px] overflow-y-auto pr-1">
-                {runs.map((r) => {
-                  const isSelected = activeRun?.run_id === r.run_id;
-                  const isLoadingItem = loadingRunId === r.run_id;
-                  return (
-                    <button
-                      key={r.run_id}
-                      type="button"
-                      onClick={() => void handleSelectRun(r.run_id)}
-                      disabled={isLoadingItem}
-                      className={cn(
-                        "w-full rounded-2xl border p-3.5 text-left transition-all cursor-pointer backdrop-blur-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400",
-                        isSelected
-                          ? "border-sky-400/55 bg-[var(--accent-blue-soft)] shadow-[0_10px_24px_-12px_rgba(56,189,248,0.45)]"
-                          : "border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-white/[0.08]",
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <Badge variant="mono" className="text-[10px]">
-                          {r.run_id}
-                        </Badge>
-                        <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                          {r.step_count}/{r.max_steps} 步
-                        </span>
-                      </div>
-
-                      <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-[var(--text-primary)]">
-                        {r.query}
-                      </p>
-
-                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--glass-border)] pt-2 text-[10px] text-[var(--text-muted)]">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono">{r.mode}</span>
-                          {r.offline_fallback && (
-                            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-600 dark:text-amber-300">
-                              离线
-                            </span>
-                          )}
+            <div className="mt-3">
+              {loadingRuns && runs.length === 0 ? (
+                <div className="space-y-2.5">
+                  {[0, 1, 2].map((i) => (
+                    <Skeleton key={i} className="h-20" />
+                  ))}
+                </div>
+              ) : runs.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[var(--glass-border)] py-10 text-center text-xs text-[var(--text-muted)]">
+                  暂无历史协同运行记录。
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-[540px] overflow-y-auto pr-0.5">
+                  {runs.map((r) => {
+                    const isSelected = activeRun?.run_id === r.run_id;
+                    const isLoadingItem = loadingRunId === r.run_id;
+                    return (
+                      <button
+                        key={r.run_id}
+                        type="button"
+                        onClick={() => void handleSelectRun(r.run_id)}
+                        disabled={isLoadingItem}
+                        className={cn(
+                          "w-full rounded-xl border p-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 disabled:opacity-50",
+                          isSelected
+                            ? "border-[#0071e3]/65 dark:border-[#0a84ff]/70 bg-[#0071e3]/[0.06] dark:bg-[#0a84ff]/[0.09]"
+                            : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)]",
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <Badge variant="mono" className="text-[10px]">
+                            {r.run_id}
+                          </Badge>
+                          <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                            {r.step_count}/{r.max_steps} 步
+                          </span>
                         </div>
-                        <div className="flex items-center gap-2 font-mono tabular-nums">
-                          <span>{r.total_latency_ms.toFixed(0)}ms</span>
-                          <span>{formatShortTime(r.created_at)}</span>
+                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-[var(--text-primary)]">
+                          {r.query}
+                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                          <span>{r.mode}</span>
+                          <span>
+                            {r.total_latency_ms.toFixed(0)}ms · {formatShortTime(r.created_at)}
+                          </span>
                         </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </LiquidGlassCard>
         </aside>
       </div>

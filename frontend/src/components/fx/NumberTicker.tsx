@@ -17,17 +17,18 @@ export function NumberTicker({
   suffix = "",
   className,
 }: NumberTickerProps) {
+  const safeValue = Number.isFinite(value) ? value : 0;
   const prefersReduced = useReducedMotion();
-  const spring = useSpring(value, { stiffness: 120, damping: 20, mass: 0.65 });
-  const [display, setDisplay] = useState<string>(() => value.toFixed(decimals));
+  const spring = useSpring(safeValue, { stiffness: 150, damping: 24, mass: 0.6 });
+  const [display, setDisplay] = useState<string>(() => safeValue.toFixed(decimals));
 
   useEffect(() => {
     if (prefersReduced) {
-      setDisplay(value.toFixed(decimals));
+      setDisplay(safeValue.toFixed(decimals));
       return;
     }
-    spring.set(value);
-  }, [decimals, prefersReduced, spring, value]);
+    spring.set(safeValue);
+  }, [decimals, prefersReduced, safeValue, spring]);
 
   useEffect(() => {
     if (prefersReduced) return;
