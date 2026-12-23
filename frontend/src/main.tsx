@@ -1,6 +1,14 @@
+import "@fontsource-variable/inter";
+import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/500.css";
+import "@fontsource/jetbrains-mono/600.css";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { MotionConfig } from "motion/react";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { TooltipProvider } from "./components/ui/tooltip";
+import { ThemeProvider } from "./context/ThemeContext";
 import "./styles.css";
 
 const rootEl = document.getElementById("root");
@@ -10,6 +18,14 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary>
+      <ThemeProvider>
+        <MotionConfig reducedMotion="user">
+          <TooltipProvider delayDuration={240}>
+            <App />
+          </TooltipProvider>
+        </MotionConfig>
+      </ThemeProvider>
+    </ErrorBoundary>
   </StrictMode>,
 );
