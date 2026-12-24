@@ -1025,6 +1025,8 @@ def ingest_http_telemetry(
             current=payload.current,
             rpm=payload.rpm,
             ts=ts,
+            extra=payload.resolved_extra_metrics(),
+            evaluated_core_metrics=payload.provided_core_metrics(),
         )
         prune_telemetry_history(
             session,

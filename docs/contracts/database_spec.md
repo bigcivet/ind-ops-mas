@@ -287,3 +287,34 @@ with SessionLocal() as session:
 | `completed_by` | `VARCHAR(64)` | NULLABLE | 完工闭环操作人用户名（认证状态下强绑定当前用户） |
 | `completed_at` | `UTCDateTime` | NULLABLE | 完工闭环时间（UTC） |
 | `sop_doc_id` | `VARCHAR(64)` | FK -> `sop_documents.doc_id` (SET NULL), NULLABLE, INDEX | 若完工时勾选「沉淀为设备专属 SOP」，关联生成的 `sop_documents.doc_id` |
+
+---
+
+## 9. 自定义设备物模型扩展表与遥测扩展列（PR #21）
+
+> `init_db()` 幂等创建 `device_metrics` 表并检查 SQLite `PRAGMA table_info(telemetry_records)` 自动执行 `ALTER TABLE telemetry_records ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'`，对既有历史数据库零数据丢失平滑迁移，且继续保留 `audit_logs` 防篡改触发器与既有 4 核心指标（`temperature`/`vibration`/`current`/`rpm`）100% 向后兼容。
+
+### 9.1 `telemetry_records` 新增扩展列
+
+| 字段 | 类型 | 约束 / 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `extra_json` | `TEXT` | NOT NULL, DEFAULT `'{}'` | JSON 字典存储该帧采集的扩展数值指标（仅保留经校验的有限数值键，如 `{"oil_pressure": 18.6, "humidity": 52.0}`） |
+
+### 9.2 `device_metrics`（设备物模型指标定义表）
+
+| 字段 | 类型 | 约束 / 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `id` | `INTEGER` | PK, AUTOINCREMENT | 自增主键 |
+| `device_id` | `VARCHAR(64)` | FK -> `devices.device_id` (CASCADE), NOT NULL, INDEX | 关联设备 ID，复合唯一约束 `(device_id, metric_key)` 与排序索引 `ix_device_metrics_device_sort(device_id, sort_order)` |
+| `metric_key` | `VARCHAR(48)` | NOT NULL, 唯一(同设备) | 指标唯一键，正则 `^[a-z][a-z0-9_]{1,47}$`，严禁原型键与保留字 |
+| `display_name` | `VARCHAR(64)` | NOT NULL, CHECK 非空白 | 中文/展示名称（自动发现时优先匹配内置工业词典，如 `oil_pressure` → `液压油压`） |
+| `unit` | `VARCHAR(24)` | NOT NULL, DEFAULT `''` | 计量单位（如 `MPa`、`%`、`V`、`kW`） |
+| `min_threshold` | `FLOAT` | NULLABLE | 可选告警下限阈值（与 `max_threshold` 共存时满足 `min_threshold < max_threshold`） |
+| `max_threshold` | `FLOAT` | NULLABLE | 可选告警上限阈值 |
+| `precision` | `INTEGER` | NOT NULL, DEFAULT `1`, CHECK `[0, 3]` | 小数显示精度位数 |
+| `visible` | `BOOLEAN` | NOT NULL, DEFAULT `1` | 前端曲线/监控卡片显隐开关（支持隐藏内置核心指标） |
+| `source` | `VARCHAR(16)` | NOT NULL, CHECK `('builtin', 'custom', 'discovered')` | 指标来源：内置核心覆盖 / 管理员自定义 / 遥测推送自动发现 |
+| `sort_order` | `INTEGER` | NOT NULL, DEFAULT `100` | 展示排序权重（内置核心默认 `10/20/30/40`） |
+| `last_value` | `FLOAT` | NULLABLE | 最近一次采集数值快照 |
+| `last_seen_at` | `UTCDateTime` | NULLABLE | 最近一次收到该指标数据的时间（UTC） |
+| `created_at` / `updated_at` | `UTCDateTime` | NOT NULL | 创建与更新时间（UTC） |

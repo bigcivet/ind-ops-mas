@@ -6,12 +6,12 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from ind_ops_mas.contracts.common import (
@@ -31,7 +31,16 @@ from ind_ops_mas.contracts.mqtt import (
     TelemetryPayload,
     parse_mqtt_topic,
 )
-from ind_ops_mas.db.models import Alert, Device, TelemetryRecord
+from ind_ops_mas.db.models import Alert, Device, DeviceMetric, TelemetryRecord
+from ind_ops_mas.thing_model import (
+    BUILTIN_METRIC_KEYS,
+    MAX_CUSTOM_METRICS_PER_DEVICE,
+    RESERVED_PAYLOAD_ENVELOPE_KEYS,
+    coerce_finite_metric_number,
+    default_display_name_for_metric,
+    extract_extra_metrics,
+    is_valid_extra_metric_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +76,19 @@ _SEVERITY_RANK: Final[dict[str, int]] = {
     AlertSeverity.WARNING.value: 2,
     AlertSeverity.CRITICAL.value: 3,
 }
+
+
+@dataclass(frozen=True)
+class CustomMetricReading:
+    """Single extension thing-model metric reading and its configured alert thresholds."""
+
+    metric_key: str
+    display_name: str
+    unit: str
+    value: float
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    precision: int = 1
 
 
 @dataclass(frozen=True)
@@ -119,23 +141,31 @@ def compute_health_and_anomaly(
     rpm_min_threshold: float | None = None,
     rpm_max_threshold: float | None = None,
     device_status: DeviceStatus | str = DeviceStatus.RUNNING,
+    custom_metrics: Sequence[CustomMetricReading] = (),
+    evaluated_core_metrics: frozenset[str] | set[str] | None = None,
 ) -> HealthAssessment:
     """Evaluate telemetry metrics against rated device thresholds to score health.
 
     Pure local deterministic computation yielding a 0..100 health score and
-    structured threshold breaches.
+    structured threshold breaches across both the 4 core metrics and any
+    configured custom thing-model extension metrics.
     """
     status_enum = (
         device_status
         if isinstance(device_status, DeviceStatus)
         else DeviceStatus(str(device_status))
     )
+    core_scope = (
+        frozenset(BUILTIN_METRIC_KEYS)
+        if evaluated_core_metrics is None
+        else frozenset(evaluated_core_metrics)
+    )
 
     breaches: list[ThresholdBreach] = []
     penalty = 0.0
 
     # Temperature check
-    if temp_threshold > 0:
+    if "temperature" in core_scope and temp_threshold > 0:
         temp_ratio = temperature / temp_threshold
         if temp_ratio > 1.0:
             sev = AlertSeverity.CRITICAL if temp_ratio >= 1.15 else AlertSeverity.WARNING
@@ -157,7 +187,7 @@ def compute_health_and_anomaly(
             penalty += (temp_ratio - 0.85) * 40.0
 
     # Vibration check
-    if vibration_threshold > 0:
+    if "vibration" in core_scope and vibration_threshold > 0:
         vib_ratio = vibration / vibration_threshold
         if vib_ratio > 1.0:
             sev = AlertSeverity.CRITICAL if vib_ratio >= 1.30 else AlertSeverity.WARNING
@@ -179,7 +209,7 @@ def compute_health_and_anomaly(
             penalty += (vib_ratio - 0.82) * 35.0
 
     # Current check
-    if current_threshold > 0:
+    if "current" in core_scope and current_threshold > 0:
         curr_ratio = current / current_threshold
         if curr_ratio > 1.0:
             sev = AlertSeverity.CRITICAL if curr_ratio >= 1.20 else AlertSeverity.WARNING
@@ -201,7 +231,10 @@ def compute_health_and_anomaly(
             penalty += (curr_ratio - 0.85) * 35.0
 
     # RPM drop / stall check (device-level rpm_min_threshold overrides type nominal default)
-    if status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE):
+    if (
+        "rpm" in core_scope
+        and status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE)
+    ):
         effective_min_rpm: float | None = None
         if rpm_min_threshold is not None and rpm_min_threshold > 0:
             effective_min_rpm = float(rpm_min_threshold)
@@ -249,6 +282,54 @@ def compute_health_and_anomaly(
                     message=(
                         f"设备转速 {rpm:.0f} RPM 超过额定上限 {rpm_max_threshold:.0f} RPM "
                         f"({over_ratio * 100:.0f}%)，存在超速风险。"
+                    ),
+                )
+            )
+
+    # Custom / auto-discovered thing-model extension metric threshold checks
+    for cm in custom_metrics:
+        prec = max(0, min(3, int(cm.precision)))
+        unit_suffix = f" {cm.unit}" if cm.unit else ""
+        if cm.max_threshold is not None and cm.value > cm.max_threshold:
+            if cm.max_threshold > 0:
+                ratio = cm.value / cm.max_threshold
+                sev = AlertSeverity.CRITICAL if ratio >= 1.15 else AlertSeverity.WARNING
+                penalty += min(40.0, 20.0 + (ratio - 1.0) * 100.0)
+            else:
+                span = max(abs(cm.max_threshold), 1.0)
+                overshoot = (cm.value - cm.max_threshold) / span
+                sev = AlertSeverity.CRITICAL if overshoot >= 0.15 else AlertSeverity.WARNING
+                penalty += min(40.0, 20.0 + overshoot * 100.0)
+            breaches.append(
+                ThresholdBreach(
+                    category=f"custom_{cm.metric_key}",
+                    metric_name=cm.metric_key,
+                    metric_value=round(cm.value, prec),
+                    threshold_value=round(cm.max_threshold, prec),
+                    severity=sev,
+                    message=(
+                        f"设备扩展指标「{cm.display_name}」({cm.metric_key}) 当前值 "
+                        f"{cm.value:.{prec}f}{unit_suffix} 超过上限阈值 "
+                        f"{cm.max_threshold:.{prec}f}{unit_suffix}。"
+                    ),
+                )
+            )
+        elif cm.min_threshold is not None and cm.value < cm.min_threshold:
+            denom = max(abs(cm.min_threshold), 1.0)
+            undershoot = (cm.min_threshold - cm.value) / denom
+            sev = AlertSeverity.CRITICAL if undershoot >= 0.15 else AlertSeverity.WARNING
+            penalty += min(40.0, 20.0 + undershoot * 100.0)
+            breaches.append(
+                ThresholdBreach(
+                    category=f"custom_{cm.metric_key}",
+                    metric_name=cm.metric_key,
+                    metric_value=round(cm.value, prec),
+                    threshold_value=round(cm.min_threshold, prec),
+                    severity=sev,
+                    message=(
+                        f"设备扩展指标「{cm.display_name}」({cm.metric_key}) 当前值 "
+                        f"{cm.value:.{prec}f}{unit_suffix} 低于下限阈值 "
+                        f"{cm.min_threshold:.{prec}f}{unit_suffix}。"
                     ),
                 )
             )
@@ -368,49 +449,124 @@ class MqttTelemetryIngestor:
         return parse_mqtt_topic(topic, prefix=self._topic_prefix)
 
     @staticmethod
+    def _latest_core_fallback(session: Session, device_id: str) -> dict[str, float]:
+        latest = session.scalar(
+            select(TelemetryRecord)
+            .where(TelemetryRecord.device_id == device_id)
+            .order_by(desc(TelemetryRecord.ts), desc(TelemetryRecord.id))
+            .limit(1)
+        )
+        if latest is None:
+            return {"temperature": 0.0, "vibration": 0.0, "current": 0.0, "rpm": 0.0}
+        return {
+            "temperature": float(latest.temperature),
+            "vibration": float(latest.vibration),
+            "current": float(latest.current),
+            "rpm": float(latest.rpm),
+        }
+
+    @classmethod
     def _normalize_telemetry_dict(
+        cls,
         raw: dict[str, Any],
         *,
+        session: Session | None = None,
         topic_line_id: str,
         topic_device_id: str,
-    ) -> dict[str, Any]:
-        """Allow external devices to omit device_id/line_id/health_score/ts in JSON."""
+    ) -> tuple[dict[str, Any], set[str] | None]:
+        """Normalize external MQTT telemetry JSON and extract sanitized ``extra`` metrics."""
         data = dict(raw)
         if "timestamp" in data and "ts" not in data:
             data["ts"] = data.pop("timestamp")
         else:
             data.pop("timestamp", None)
         data.pop("status_hint", None)
-        data.pop("extra", None)
+        raw_extra = data.pop("extra", None)
+
+        top_level_unknown: dict[str, Any] = {}
+        for key in list(data.keys()):
+            if key not in RESERVED_PAYLOAD_ENVELOPE_KEYS:
+                top_level_unknown[key] = data.pop(key)
+
+        sanitized_extra = extract_extra_metrics(
+            raw_extra if isinstance(raw_extra, Mapping) else None,
+            top_level=top_level_unknown,
+        )
+        data["extra"] = sanitized_extra
         data.setdefault("device_id", topic_device_id)
         data.setdefault("line_id", topic_line_id)
         data.setdefault("health_score", 100.0)
-        return data
+
+        provided_core = {
+            k for k in BUILTIN_METRIC_KEYS if k in data and data[k] is not None
+        }
+        evaluated_core: set[str] | None = None
+        if len(provided_core) < len(BUILTIN_METRIC_KEYS) and (provided_core or sanitized_extra):
+            fallback = (
+                cls._latest_core_fallback(session, str(data["device_id"]))
+                if session is not None
+                else {"temperature": 0.0, "vibration": 0.0, "current": 0.0, "rpm": 0.0}
+            )
+            for core_key in BUILTIN_METRIC_KEYS:
+                if core_key not in provided_core:
+                    data[core_key] = fallback[core_key]
+            evaluated_core = provided_core
+
+        return data, evaluated_core
 
     def ingest_http_telemetry(
         self,
         session: Session,
         device: Device,
         *,
-        temperature: float,
-        vibration: float,
-        current: float,
-        rpm: float,
+        temperature: float | None = None,
+        vibration: float | None = None,
+        current: float | None = None,
+        rpm: float | None = None,
         ts: datetime | None = None,
+        extra: Mapping[str, Any] | None = None,
+        evaluated_core_metrics: set[str] | None = None,
     ) -> MqttIngestResult:
         """Ingest HTTP-pushed telemetry through the exact same pipeline as MQTT telemetry."""
+        raw_core: dict[str, float | None] = {
+            "temperature": temperature,
+            "vibration": vibration,
+            "current": current,
+            "rpm": rpm,
+        }
+        provided = {k for k, v in raw_core.items() if v is not None}
+        if len(provided) < len(BUILTIN_METRIC_KEYS):
+            fallback = self._latest_core_fallback(session, device.device_id)
+            resolved_core = {
+                k: float(v) if v is not None else fallback[k]
+                for k, v in raw_core.items()
+            }
+            eff_core_scope: set[str] | None = (
+                set(evaluated_core_metrics) if evaluated_core_metrics is not None else provided
+            )
+        else:
+            resolved_core = {k: float(v) for k, v in raw_core.items() if v is not None}
+            eff_core_scope = evaluated_core_metrics
+
+        sanitized_extra = extract_extra_metrics(extra if isinstance(extra, Mapping) else None)
         payload = TelemetryPayload(
             device_id=device.device_id,
             line_id=device.line_id,
             ts=ts or utc_now(),
-            temperature=temperature,
-            vibration=vibration,
-            current=current,
-            rpm=rpm,
+            temperature=resolved_core["temperature"],
+            vibration=resolved_core["vibration"],
+            current=resolved_core["current"],
+            rpm=resolved_core["rpm"],
             health_score=100.0,
             is_anomaly=False,
+            extra=sanitized_extra,
         )
-        return self._ingest_telemetry(session, payload, allow_cross_protocol=True)
+        return self._ingest_telemetry(
+            session,
+            payload,
+            allow_cross_protocol=True,
+            evaluated_core_metrics=eff_core_scope,
+        )
 
     def ingest_message(
         self,
@@ -434,12 +590,14 @@ class MqttTelemetryIngestor:
         parsed_topic = self._resolve_topic(session, topic)
 
         if parsed_topic.channel == MqttChannel.TELEMETRY:
+            evaluated_core: set[str] | None = None
             if isinstance(payload, TelemetryPayload):
                 model = payload
             else:
                 decoded = _decode_raw_payload(payload)
-                normalized = self._normalize_telemetry_dict(
+                normalized, evaluated_core = self._normalize_telemetry_dict(
                     decoded,
+                    session=session,
                     topic_line_id=parsed_topic.line_id,
                     topic_device_id=parsed_topic.device_id,
                 )
@@ -449,6 +607,7 @@ class MqttTelemetryIngestor:
                 session,
                 model,
                 allow_cross_protocol=allow_cross_protocol,
+                evaluated_core_metrics=evaluated_core,
             )
 
         if parsed_topic.channel == MqttChannel.STATUS:
@@ -580,6 +739,7 @@ class MqttTelemetryIngestor:
         payload: TelemetryPayload,
         *,
         allow_cross_protocol: bool = False,
+        evaluated_core_metrics: set[str] | None = None,
     ) -> MqttIngestResult:
         device = self._get_registered_device(session, payload.device_id)
         if not allow_cross_protocol:
@@ -602,6 +762,98 @@ class MqttTelemetryIngestor:
             else default_curr
         )
 
+        # Dual-track IIoT thing-model synchronization (auto-discovery + custom metric evaluation)
+        existing_metrics = list(
+            session.scalars(
+                select(DeviceMetric).where(DeviceMetric.device_id == device.device_id)
+            ).all()
+        )
+        metrics_by_key: dict[str, DeviceMetric] = {
+            row.metric_key: row for row in existing_metrics
+        }
+        non_builtin_count = sum(1 for row in existing_metrics if row.source != "builtin")
+
+        core_values = {
+            "temperature": payload.temperature,
+            "vibration": payload.vibration,
+            "current": payload.current,
+            "rpm": payload.rpm,
+        }
+        active_core_keys = (
+            set(BUILTIN_METRIC_KEYS)
+            if evaluated_core_metrics is None
+            else set(evaluated_core_metrics)
+        )
+        for core_key in active_core_keys:
+            builtin_row = metrics_by_key.get(core_key)
+            if builtin_row is not None:
+                builtin_row.last_value = float(core_values[core_key])
+                builtin_row.last_seen_at = payload.ts
+                builtin_row.updated_at = payload.ts
+
+        persisted_extra: dict[str, float] = {}
+        custom_readings: list[CustomMetricReading] = []
+        cap_warned = False
+
+        for raw_key, raw_val in payload.extra.items():
+            if not is_valid_extra_metric_key(raw_key):
+                continue
+            num_val = coerce_finite_metric_number(raw_val)
+            if num_val is None:
+                continue
+
+            metric_row = metrics_by_key.get(raw_key)
+            if metric_row is not None:
+                metric_row.last_value = num_val
+                metric_row.last_seen_at = payload.ts
+                metric_row.updated_at = payload.ts
+                persisted_extra[raw_key] = num_val
+            elif non_builtin_count < MAX_CUSTOM_METRICS_PER_DEVICE:
+                metric_row = DeviceMetric(
+                    device_id=device.device_id,
+                    metric_key=raw_key,
+                    display_name=default_display_name_for_metric(raw_key),
+                    unit="",
+                    min_threshold=None,
+                    max_threshold=None,
+                    precision=1,
+                    visible=True,
+                    source="discovered",
+                    sort_order=100 + non_builtin_count,
+                    last_value=num_val,
+                    last_seen_at=payload.ts,
+                    created_at=payload.ts,
+                    updated_at=payload.ts,
+                )
+                session.add(metric_row)
+                metrics_by_key[raw_key] = metric_row
+                non_builtin_count += 1
+                persisted_extra[raw_key] = num_val
+            else:
+                if not cap_warned:
+                    logger.warning(
+                        "Device %r reached max custom/discovered metrics cap (%d); ignoring excess keys.",
+                        device.device_id,
+                        MAX_CUSTOM_METRICS_PER_DEVICE,
+                    )
+                    cap_warned = True
+                continue
+
+            if metric_row.source != "builtin" and (
+                metric_row.min_threshold is not None or metric_row.max_threshold is not None
+            ):
+                custom_readings.append(
+                    CustomMetricReading(
+                        metric_key=metric_row.metric_key,
+                        display_name=metric_row.display_name,
+                        unit=metric_row.unit or "",
+                        value=num_val,
+                        min_threshold=metric_row.min_threshold,
+                        max_threshold=metric_row.max_threshold,
+                        precision=metric_row.precision,
+                    )
+                )
+
         assessment = compute_health_and_anomaly(
             temperature=payload.temperature,
             vibration=payload.vibration,
@@ -614,6 +866,8 @@ class MqttTelemetryIngestor:
             rpm_min_threshold=device.rpm_min_threshold,
             rpm_max_threshold=device.rpm_max_threshold,
             device_status=device.status,
+            custom_metrics=custom_readings,
+            evaluated_core_metrics=evaluated_core_metrics,
         )
 
         effective_anomaly = payload.is_anomaly or assessment.is_anomaly
@@ -633,6 +887,7 @@ class MqttTelemetryIngestor:
             rpm=payload.rpm,
             health_score=effective_health,
             is_anomaly=effective_anomaly,
+            extra_json=json.dumps(persisted_extra, ensure_ascii=False, sort_keys=True),
         )
         session.add(record)
         session.flush()
@@ -853,6 +1108,7 @@ class MqttTelemetryIngestor:
 __all__ = [
     "DEFAULT_NOMINAL_RPM_BY_TYPE",
     "DEFAULT_THRESHOLDS_BY_TYPE",
+    "CustomMetricReading",
     "HealthAssessment",
     "MqttIngestResult",
     "MqttTelemetryIngestor",

@@ -348,7 +348,7 @@ class DiagnosticsAgent:
         if report.anomaly_result is not None:
             for finding in report.anomaly_result.findings:
                 if finding.exceeded:
-                    parts.append(_METRIC_CN.get(finding.metric, finding.metric))
+                    parts.append(finding.display_name or _METRIC_CN.get(finding.metric, finding.metric))
                     parts.append(finding.metric)
             if report.anomaly_result.severity == AlertSeverity.CRITICAL:
                 parts.append("紧急停机")
@@ -394,11 +394,18 @@ class DiagnosticsAgent:
         # Build root-cause summary
         if exceeded:
             metric_text = "、".join(
-                f"{_METRIC_CN.get(f.metric, f.metric)}({f.current_value}>{f.threshold})"
+                f"{f.display_name or _METRIC_CN.get(f.metric, f.metric)}"
+                f"({f.current_value}{' ' + f.unit if f.unit else ''}"
+                f"{'<' if f.current_value < f.threshold else '>'}"
+                f"{f.threshold}{' ' + f.unit if f.unit else ''})"
                 for f in exceeded
             )
             cause_hints = "；".join(
-                _METRIC_CAUSE_HINT.get(f.metric, f"{f.metric} 越限异常") for f in exceeded
+                _METRIC_CAUSE_HINT.get(
+                    f.metric,
+                    f"{f.display_name or f.metric} 越限异常",
+                )
+                for f in exceeded
             )
             report.root_cause_summary = f"检出 {metric_text} 越限，疑似原因为：{cause_hints}。"
         elif scoped_alerts:

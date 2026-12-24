@@ -74,6 +74,7 @@ from ind_ops_mas.mcp_servers.external_mcp import (
 )
 from ind_ops_mas.mcp_servers.gateway import custom_mcp_row_to_status_item
 from ind_ops_mas.security import UserRole, decrypt_secret, redact_secret, resolve_master_key
+from ind_ops_mas.thing_model import parse_extra_json
 
 router = APIRouter()
 
@@ -292,6 +293,7 @@ def get_device_telemetry(
                 rpm=row.rpm,
                 health_score=row.health_score,
                 is_anomaly=row.is_anomaly,
+                extra=parse_extra_json(row.extra_json),
             )
             for row in rows
         ]

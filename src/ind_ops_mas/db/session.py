@@ -33,6 +33,10 @@ _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("sop_doc_id", "VARCHAR(64) REFERENCES sop_documents(doc_id) ON DELETE SET NULL"),
 )
 
+_SQLITE_TELEMETRY_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("extra_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
 _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
     """
     CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
@@ -74,6 +78,16 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                     "ON workorders (sop_doc_id)"
                 )
             )
+
+        existing_tel_cols = {
+            str(row[1])
+            for row in conn.execute(text("PRAGMA table_info(telemetry_records)")).all()
+        }
+        for col_name, col_ddl in _SQLITE_TELEMETRY_MIGRATION_COLUMNS:
+            if col_name not in existing_tel_cols:
+                conn.execute(
+                    text(f"ALTER TABLE telemetry_records ADD COLUMN {col_name} {col_ddl}")
+                )
 
         # Backfill empty ingest_token / mqtt_topic / protocol on legacy rows safely
         device_rows = conn.execute(

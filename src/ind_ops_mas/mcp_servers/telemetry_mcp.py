@@ -31,8 +31,13 @@ from ind_ops_mas.contracts.mcp_tools import (
     TelemetryPoint,
     validate_readonly_sql,
 )
-from ind_ops_mas.db.models import Alert, Device, TelemetryRecord
-from ind_ops_mas.mqtt.ingestor import DEFAULT_NOMINAL_RPM_BY_TYPE, compute_health_and_anomaly
+from ind_ops_mas.db.models import Alert, Device, DeviceMetric, TelemetryRecord
+from ind_ops_mas.mqtt.ingestor import (
+    DEFAULT_NOMINAL_RPM_BY_TYPE,
+    CustomMetricReading,
+    compute_health_and_anomaly,
+)
+from ind_ops_mas.thing_model import parse_extra_json
 
 _ALLOWED_AUTHORIZER_ACTIONS: Final[frozenset[int]] = frozenset(
     {
@@ -296,6 +301,7 @@ class TelemetryMcpService:
                 rpm=row.rpm,
                 health_score=row.health_score,
                 is_anomaly=row.is_anomaly,
+                extra=parse_extra_json(row.extra_json),
             )
             for row in rows
         ]
@@ -326,6 +332,16 @@ class TelemetryMcpService:
                     .where(TelemetryRecord.device_id == req.device_id)
                     .order_by(TelemetryRecord.ts.desc(), TelemetryRecord.id.desc())
                     .limit(req.window_size)
+                ).all()
+            )
+            custom_metric_rows = list(
+                session.scalars(
+                    select(DeviceMetric)
+                    .where(
+                        DeviceMetric.device_id == req.device_id,
+                        DeviceMetric.source != "builtin",
+                    )
+                    .order_by(DeviceMetric.sort_order.asc(), DeviceMetric.metric_key.asc())
                 ).all()
             )
 
@@ -359,6 +375,24 @@ class TelemetryMcpService:
             )
 
         latest = rows[0]
+        latest_extra = parse_extra_json(latest.extra_json)
+        custom_readings: list[CustomMetricReading] = []
+        custom_metric_meta: dict[str, DeviceMetric] = {}
+        for cm_row in custom_metric_rows:
+            if cm_row.metric_key in latest_extra:
+                custom_metric_meta[cm_row.metric_key] = cm_row
+                custom_readings.append(
+                    CustomMetricReading(
+                        metric_key=cm_row.metric_key,
+                        display_name=cm_row.display_name,
+                        unit=cm_row.unit or "",
+                        value=latest_extra[cm_row.metric_key],
+                        min_threshold=cm_row.min_threshold,
+                        max_threshold=cm_row.max_threshold,
+                        precision=cm_row.precision,
+                    )
+                )
+
         assessment = compute_health_and_anomaly(
             temperature=latest.temperature,
             vibration=latest.vibration,
@@ -371,6 +405,7 @@ class TelemetryMcpService:
             rpm_min_threshold=device.rpm_min_threshold,
             rpm_max_threshold=device.rpm_max_threshold,
             device_status=device.status,
+            custom_metrics=custom_readings,
         )
         iso_score, stat_deviations = _compute_isolation_anomaly_score(rows)
 
@@ -381,26 +416,60 @@ class TelemetryMcpService:
                 current_value=round(latest.temperature, 2),
                 threshold=round(device.temp_threshold, 2),
                 exceeded=latest.temperature > device.temp_threshold,
+                display_name="温度",
+                unit="°C",
             ),
             AnomalyMetricFinding(
                 metric="vibration",
                 current_value=round(latest.vibration, 3),
                 threshold=round(device.vibration_threshold, 3),
                 exceeded=latest.vibration > device.vibration_threshold,
+                display_name="振动",
+                unit="mm/s",
             ),
             AnomalyMetricFinding(
                 metric="current",
                 current_value=round(latest.current, 2),
                 threshold=round(device.current_threshold, 2),
                 exceeded=latest.current > device.current_threshold,
+                display_name="电流",
+                unit="A",
             ),
             AnomalyMetricFinding(
                 metric="rpm",
                 current_value=round(latest.rpm, 1),
                 threshold=min_rpm,
                 exceeded=rpm_breached,
+                display_name="转速",
+                unit="RPM",
             ),
         ]
+
+        breach_by_metric = {b.metric_name: b for b in assessment.breaches}
+        for cm in custom_readings:
+            if cm.min_threshold is None and cm.max_threshold is None:
+                continue
+            prec = max(0, min(3, int(cm.precision)))
+            breach = breach_by_metric.get(cm.metric_key)
+            if breach is not None:
+                ref_threshold = breach.threshold_value
+                exceeded_flag = True
+            else:
+                ref_threshold = round(
+                    cm.max_threshold if cm.max_threshold is not None else float(cm.min_threshold),
+                    prec,
+                )
+                exceeded_flag = False
+            findings.append(
+                AnomalyMetricFinding(
+                    metric=cm.metric_key,
+                    current_value=round(cm.value, prec),
+                    threshold=ref_threshold,
+                    exceeded=exceeded_flag,
+                    display_name=cm.display_name,
+                    unit=cm.unit or None,
+                )
+            )
 
         stat_anomaly = iso_score >= 0.72 and len(stat_deviations) > 0
         window_anomaly_ratio = sum(1 for r in rows if r.is_anomaly) / len(rows)
@@ -415,10 +484,18 @@ class TelemetryMcpService:
         health_score = round(max(0.0, min(100.0, assessment.health_score - iso_penalty)), 2)
 
         if not is_anomaly:
+            custom_brief = ""
+            if custom_readings:
+                extra_parts = [
+                    f"{cm.display_name} {cm.value:.{max(0, min(3, int(cm.precision)))}f}"
+                    f"{' ' + cm.unit if cm.unit else ''}"
+                    for cm in custom_readings[:4]
+                ]
+                custom_brief = f"、扩展指标（{'、'.join(extra_parts)}）"
             summary = (
                 f"设备 {device.device_id} 近 {len(rows)} 条遥测运行平稳，各项指标均在额定阈值内"
                 f"（温度 {latest.temperature:.1f}°C、振动 {latest.vibration:.2f} mm/s、"
-                f"电流 {latest.current:.1f} A、转速 {latest.rpm:.0f} RPM），"
+                f"电流 {latest.current:.1f} A、转速 {latest.rpm:.0f} RPM{custom_brief}），"
                 f"综合健康分 {health_score:.1f}，孤立评分 {iso_score:.2f}。"
             )
             if stat_deviations:
@@ -430,11 +507,19 @@ class TelemetryMcpService:
             if device.status == DeviceStatus.OFFLINE.value:
                 parts.append("设备处于 offline 状态（通信中断）")
             if assessment.breaches:
-                breached_names = "、".join(
-                    f"{b.metric_name}={b.metric_value}(阈值 {b.threshold_value})"
-                    for b in assessment.breaches
-                )
-                parts.append(f"阈值越限指标：{breached_names}")
+                breached_labels: list[str] = []
+                for b in assessment.breaches:
+                    cm_meta = custom_metric_meta.get(b.metric_name)
+                    if cm_meta is not None:
+                        u = f" {cm_meta.unit}" if cm_meta.unit else ""
+                        breached_labels.append(
+                            f"{cm_meta.display_name}({b.metric_name})={b.metric_value}{u}(阈值 {b.threshold_value}{u})"
+                        )
+                    else:
+                        breached_labels.append(
+                            f"{b.metric_name}={b.metric_value}(阈值 {b.threshold_value})"
+                        )
+                parts.append(f"阈值越限指标：{'、'.join(breached_labels)}")
             if stat_deviations:
                 parts.append(
                     f"孤立统计偏离特征：{', '.join(stat_deviations)}（孤立异常分 {iso_score:.2f}）"
