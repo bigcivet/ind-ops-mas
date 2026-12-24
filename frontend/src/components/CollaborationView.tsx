@@ -9,7 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Activity,
   AlertTriangle,
@@ -33,6 +33,13 @@ import {
   isTriggerOutsideViewport,
   type FloatingCoords,
 } from "../lib/floating";
+import {
+  APPLE_EASE,
+  APPLE_POPOVER_TRANSITION,
+  APPLE_PRESS_TAP,
+  APPLE_SPRING,
+  appleStaggerDelay,
+} from "../lib/motion";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AgentRole,
@@ -45,6 +52,7 @@ import type {
   UserRole,
 } from "../types/api";
 import { AnimatedBeamFlow } from "./fx/AnimatedBeamFlow";
+import { AppleSurface } from "./fx/AppleSurface";
 import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
@@ -130,7 +138,6 @@ const PRESET_PROMPTS = [
 ];
 
 const MAX_QUERY_LEN = 2000;
-const EASE = [0.22, 1, 0.36, 1] as const;
 
 function formatMs(ms: number | null | undefined, decimals = 1): string {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
@@ -147,12 +154,14 @@ export function CollaborationView({
   onJumpToMonitor,
   onJumpToMcp,
 }: CollaborationViewProps) {
+  const prefersReduced = useReducedMotion();
   const canRun = userRole === "admin" || userRole === "operator";
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [loadingSummary, setLoadingSummary] = useState<boolean>(true);
 
   const [query, setQuery] = useState<string>(initialQuery || "");
+  const [composerFocused, setComposerFocused] = useState<boolean>(false);
   const [deviceId, setDeviceId] = useState<string>(initialDeviceId ?? "cnc-01");
   const [mode, setMode] = useState<RunMode>("multi_agent");
   const [maxSteps, setMaxSteps] = useState<number>(6);
@@ -578,7 +587,12 @@ export function CollaborationView({
           isHomeIdle ? "pt-6 sm:pt-10" : "pt-1",
         )}
       >
-        <DotMatrixThinkingOrb active={running} size={isHomeIdle ? 92 : 52} />
+        <DotMatrixThinkingOrb
+          active={running}
+          thinking={running}
+          focused={composerFocused}
+          size={isHomeIdle ? 92 : 52}
+        />
 
         <div className="mt-4 flex items-center gap-2 text-[10.5px] font-medium uppercase tracking-[0.22em] text-[var(--text-muted)]">
           <span>MULTI-AGENT INDUSTRIAL O&amp;M</span>
@@ -608,9 +622,15 @@ export function CollaborationView({
           CLEAN APPLE / LINEAR COMMAND COMPOSER (NO COLORED BOTTOM STRIP)
          ================================================================ */}
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-        <div
+        <AppleSurface
           data-composer-shell="true"
           data-running={running ? "true" : undefined}
+          onFocus={() => setComposerFocused(true)}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setComposerFocused(false);
+            }
+          }}
           className="minimal-composer relative rounded-[26px] p-4 sm:p-5"
         >
           <div className="relative z-10">
@@ -635,7 +655,7 @@ export function CollaborationView({
                   ref={presetTriggerRef}
                   type="button"
                   disabled={running || !canRun}
-                  whileTap={{ scale: 0.92 }}
+                  whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
                   aria-label={presetsOpen ? "收起快捷故障场景" : "展开快捷故障场景"}
                   aria-haspopup="menu"
                   aria-expanded={presetsOpen}
@@ -654,7 +674,7 @@ export function CollaborationView({
                 >
                   <motion.span
                     animate={{ rotate: presetsOpen ? 45 : 0 }}
-                    transition={{ type: "spring", stiffness: 420, damping: 28 }}
+                    transition={APPLE_SPRING}
                     className="flex items-center justify-center"
                   >
                     <Plus className="h-4 w-4" />
@@ -716,7 +736,7 @@ export function CollaborationView({
               </div>
             </div>
           </div>
-        </div>
+        </AppleSurface>
 
         {!canRun && (
           <div
@@ -761,18 +781,33 @@ export function CollaborationView({
                 aria-label="快捷故障场景"
                 data-preset-menu="true"
                 data-side={presetCoords.side}
-                initial={{
-                  opacity: 0,
-                  y: presetCoords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
+                initial={
+                  prefersReduced
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        y: presetCoords.side === "bottom" ? -4 : 4,
+                        scale: 0.97,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: prefersReduced
+                    ? { duration: 0.1 }
+                    : APPLE_POPOVER_TRANSITION.enter,
                 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{
-                  opacity: 0,
-                  y: presetCoords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
-                }}
-                transition={{ duration: 0.14, ease: EASE }}
+                exit={
+                  prefersReduced
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        y: presetCoords.side === "bottom" ? -3 : 3,
+                        scale: 0.97,
+                        transition: APPLE_POPOVER_TRANSITION.exit,
+                      }
+                }
                 style={{
                   position: "fixed",
                   left: presetCoords.left,
@@ -835,9 +870,16 @@ export function CollaborationView({
           ) : (
             <div className="grid grid-cols-1 gap-6 border-t border-[var(--glass-hairline)] pt-7 sm:grid-cols-3 sm:gap-8">
               {/* Naked Stat 1: Priority Alert */}
-              <div
+              <motion.div
                 role="button"
                 tabIndex={0}
+                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{
+                  duration: 0.28,
+                  delay: appleStaggerDelay(0, 0.035),
+                  ease: APPLE_EASE,
+                }}
                 onClick={() => {
                   if (topAlert && canRun) {
                     const q = `${topAlert.device_id} 触发 ${topAlert.category} 告警（${topAlert.message}），请协同诊断根因、检索 SOP 并起草维修工单`;
@@ -873,14 +915,21 @@ export function CollaborationView({
                 </p>
                 <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
                   <span>{topAlert ? (canRun ? "一键诊断" : "查看监控") : "查看监控"}</span>
-                  <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
                 </span>
-              </div>
+              </motion.div>
 
               {/* Naked Stat 2: Pending Approvals */}
-              <div
+              <motion.div
                 role="button"
                 tabIndex={0}
+                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{
+                  duration: 0.28,
+                  delay: appleStaggerDelay(1, 0.035),
+                  ease: APPLE_EASE,
+                }}
                 onClick={onJumpToApprovals}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -907,14 +956,21 @@ export function CollaborationView({
                 </p>
                 <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
                   <span>进入审批</span>
-                  <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
                 </span>
-              </div>
+              </motion.div>
 
               {/* Naked Stat 3: Plant Health */}
-              <div
+              <motion.div
                 role="button"
                 tabIndex={0}
+                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{
+                  duration: 0.28,
+                  delay: appleStaggerDelay(2, 0.035),
+                  ease: APPLE_EASE,
+                }}
                 onClick={onJumpToMonitor}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -939,9 +995,9 @@ export function CollaborationView({
                 </p>
                 <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
                   <span>查看曲线</span>
-                  <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
                 </span>
-              </div>
+              </motion.div>
             </div>
           )}
 
@@ -972,7 +1028,7 @@ export function CollaborationView({
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: "auto" }}
                     exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2, ease: EASE }}
+                    transition={{ duration: 0.2, ease: APPLE_EASE }}
                     className="overflow-hidden"
                   >
                     <div className="mt-2.5 space-y-1.5 rounded-2xl border border-[var(--glass-border)] bg-[var(--surface-card)] p-2">
@@ -1013,12 +1069,12 @@ export function CollaborationView({
          ================================================================ */}
       {activeRun && (
         <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.22, ease: EASE }}
+          initial={prefersReduced ? false : { opacity: 0, y: 10, scale: 0.995 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.24, ease: APPLE_EASE }}
           className="space-y-4"
         >
-          <div className="liquid-glass-elevated rounded-2xl p-5 sm:p-6">
+          <AppleSurface className="liquid-glass-elevated rounded-2xl p-5 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[var(--glass-hairline)]">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold text-[var(--text-primary)]">
@@ -1146,9 +1202,9 @@ export function CollaborationView({
                 </div>
               </div>
             )}
-          </div>
+          </AppleSurface>
 
-          <div className="liquid-glass rounded-2xl p-5">
+          <AppleSurface className="liquid-glass rounded-2xl p-5">
             <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-[var(--text-primary)]">
                 协同调用链与 MCP 工具审计
@@ -1231,7 +1287,7 @@ export function CollaborationView({
                                   initial={{ opacity: 0, height: 0 }}
                                   animate={{ opacity: 1, height: "auto" }}
                                   exit={{ opacity: 0, height: 0 }}
-                                  transition={{ duration: 0.18, ease: EASE }}
+                                  transition={{ duration: 0.18, ease: APPLE_EASE }}
                                   className="overflow-hidden"
                                 >
                                   <div className="border-t border-[var(--glass-hairline)] px-2.5 py-2">
@@ -1255,7 +1311,7 @@ export function CollaborationView({
                 </div>
               ))}
             </div>
-          </div>
+          </AppleSurface>
         </motion.div>
       )}
     </div>

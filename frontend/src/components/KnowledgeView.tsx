@@ -8,6 +8,7 @@ import {
   type DragEvent,
   type FormEvent,
 } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
   BookOpen,
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { cn, formatDateTime } from "../lib/utils";
 import type {
   DeviceItem,
@@ -40,6 +42,7 @@ import type {
   ProductionLineItem,
   UserRole,
 } from "../types/api";
+import { AppleSurface } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -161,6 +164,7 @@ export function KnowledgeView({
   onClearInitialDevice,
   onJumpToMcp,
 }: KnowledgeViewProps) {
+  const prefersReduced = useReducedMotion();
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
 
@@ -1007,7 +1011,8 @@ export function KnowledgeView({
       </div>
 
       {/* Compact Single-Line Knowledge Posture Summary Bar */}
-      <section
+      <AppleSurface
+        as="section"
         data-kb-summary-bar="true"
         className="liquid-glass-elevated flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl px-5 py-3.5"
       >
@@ -1085,7 +1090,7 @@ export function KnowledgeView({
             </button>
           )}
         </div>
-      </section>
+      </AppleSurface>
 
       {/* Error Banner */}
       {errorMsg && (
@@ -1180,13 +1185,21 @@ export function KnowledgeView({
                 data-kb-filter-tab={tab.id}
                 onClick={() => setScopeFilter(tab.id)}
                 className={cn(
-                  "rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   active
-                    ? "liquid-pill-active text-[var(--text-primary)]"
+                    ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                 )}
               >
-                {tab.label}
+                {active && (
+                  <motion.span
+                    layoutId="kb-scope-filter-pill"
+                    transition={APPLE_SPRING}
+                    aria-hidden="true"
+                    className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
               </button>
             );
           })}
@@ -1216,7 +1229,10 @@ export function KnowledgeView({
       </div>
 
       {/* SOP Manual List */}
-      <section className="liquid-glass-elevated overflow-hidden rounded-2xl">
+      <AppleSurface
+        as="section"
+        className="liquid-glass-elevated overflow-hidden rounded-2xl"
+      >
         {loading && docs.length === 0 ? (
           <div className="space-y-2 p-4">
             {[0, 1, 2, 3, 4].map((i) => (
@@ -1260,8 +1276,8 @@ export function KnowledgeView({
             )}
           </div>
         ) : (
-          <div className="divide-y divide-[var(--glass-hairline)]">
-            {filteredDocs.map((doc) => {
+          <div key={scopeFilter} className="divide-y divide-[var(--glass-hairline)]">
+            {filteredDocs.map((doc, idx) => {
               const fmt = getOwn(FORMAT_META, doc.file_format) ?? FORMAT_META.txt;
               const FmtIcon = fmt.icon;
               const scopeKey = doc.is_builtin ? "builtin" : doc.scope_type;
@@ -1270,8 +1286,15 @@ export function KnowledgeView({
               const isBusy = Boolean(getOwn(busyDocIds, doc.doc_id));
 
               return (
-                <div
+                <motion.div
                   key={doc.doc_id}
+                  initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.22,
+                    delay: appleStaggerDelay(idx, 0.028),
+                    ease: APPLE_EASE,
+                  }}
                   data-kb-doc-row={doc.doc_id}
                   className={cn(
                     "flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]",
@@ -1397,12 +1420,12 @@ export function KnowledgeView({
                       </>
                     )}
                   </div>
-                </div>
+                </motion.div>
               );
             })}
           </div>
         )}
-      </section>
+      </AppleSurface>
 
       {/* ================================================================
           DIALOG 1: Upload File / Create Text SOP Manual (Dual-Mode Tabs)

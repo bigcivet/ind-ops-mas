@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Activity,
   AlertCircle,
@@ -40,6 +40,11 @@ import {
   isTriggerOutsideViewport,
   type FloatingCoords,
 } from "../lib/floating";
+import {
+  APPLE_EASE,
+  APPLE_POPOVER_TRANSITION,
+  appleStaggerDelay,
+} from "../lib/motion";
 import { cn, formatDateTime } from "../lib/utils";
 import type {
   McpDiscoveredToolItem,
@@ -50,6 +55,7 @@ import type {
   McpTransportType,
   UserRole,
 } from "../types/api";
+import { useAppleSpotlight } from "./fx/AppleSurface";
 import { RippleButton } from "./fx/RippleButton";
 import {
   Dialog,
@@ -420,6 +426,8 @@ export function McpServersView({
   onStatusChanged,
   onOpenLlmConfig,
 }: McpServersViewProps) {
+  const prefersReduced = useReducedMotion();
+  const cardSpotlight = useAppleSpotlight<HTMLDivElement>();
   const isAdmin = userRole === "admin";
   const [servers, setServers] = useState<McpServerStatusItem[]>([]);
   const [serverStats, setServerStats] = useState<Record<string, InvocationStats>>({});
@@ -1039,18 +1047,33 @@ export function McpServersView({
                 aria-label={`${activePopover.toolName} 工具契约详情`}
                 data-mcp-tool-popover="true"
                 data-side={popoverCoords.side}
-                initial={{
-                  opacity: 0,
-                  y: popoverCoords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
+                initial={
+                  prefersReduced
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        y: popoverCoords.side === "bottom" ? -4 : 4,
+                        scale: 0.97,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: prefersReduced
+                    ? { duration: 0.1 }
+                    : APPLE_POPOVER_TRANSITION.enter,
                 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{
-                  opacity: 0,
-                  y: popoverCoords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
-                }}
-                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                exit={
+                  prefersReduced
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        y: popoverCoords.side === "bottom" ? -3 : 3,
+                        scale: 0.97,
+                        transition: APPLE_POPOVER_TRANSITION.exit,
+                      }
+                }
                 style={{
                   position: "fixed",
                   left: popoverCoords.left,
@@ -1323,7 +1346,7 @@ export function McpServersView({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 items-stretch">
-            {builtinServers.map((srv) => {
+            {builtinServers.map((srv, idx) => {
               const meta = getOwn(BUILTIN_SERVER_META, srv.server_name) ?? {
                 title: srv.display_name || srv.server_name,
                 icon: Blocks,
@@ -1335,13 +1358,23 @@ export function McpServersView({
               const stat = getOwn(serverStats, srv.server_name);
 
               return (
-                <div
+                <motion.div
                   key={srv.server_name}
+                  initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.26,
+                    delay: appleStaggerDelay(idx, 0.035),
+                    ease: APPLE_EASE,
+                  }}
+                  onPointerMove={cardSpotlight.onPointerMove}
+                  onPointerLeave={cardSpotlight.onPointerLeave}
+                  data-apple-surface="true"
                   data-mcp-server-card={srv.server_name}
                   data-builtin="true"
                   data-enabled={srv.enabled ? "true" : "false"}
                   className={cn(
-                    "liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-all duration-300",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,filter,border-color] duration-300",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
@@ -1510,7 +1543,7 @@ export function McpServersView({
                       })}
                     </div>
                   </div>
-                </div>
+                </motion.div>
               );
             })}
           </div>
@@ -1563,7 +1596,7 @@ export function McpServersView({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-stretch">
-            {externalServers.map((srv) => {
+            {externalServers.map((srv, idx) => {
               const isToggling = Boolean(getOwn(togglingServers, srv.server_name));
               const isProbing = Boolean(getOwn(probingServers, srv.server_name));
               const isHitlWrite =
@@ -1581,14 +1614,24 @@ export function McpServersView({
                   : srv.tools;
 
               return (
-                <div
+                <motion.div
                   key={srv.server_name}
+                  initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.26,
+                    delay: appleStaggerDelay(idx, 0.035),
+                    ease: APPLE_EASE,
+                  }}
+                  onPointerMove={cardSpotlight.onPointerMove}
+                  onPointerLeave={cardSpotlight.onPointerLeave}
+                  data-apple-surface="true"
                   data-mcp-server-card={srv.server_name}
                   data-builtin="false"
                   data-enabled={srv.enabled ? "true" : "false"}
                   data-health-status={srv.last_health_status}
                   className={cn(
-                    "liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-all duration-300",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,filter,border-color] duration-300",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
@@ -1833,7 +1876,7 @@ export function McpServersView({
                       </div>
                     </div>
                   )}
-                </div>
+                </motion.div>
               );
             })}
           </div>

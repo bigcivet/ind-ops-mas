@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   DeviceConnectionResponse,
@@ -36,6 +37,7 @@ import type {
   ProductionLineItem,
   UserRole,
 } from "../types/api";
+import { AppleSurface, useAppleSpotlight } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -96,6 +98,8 @@ export function AssetIngestView({
   onJumpToMonitor,
   onJumpToKnowledge,
 }: AssetIngestViewProps) {
+  const prefersReduced = useReducedMotion();
+  const lineSpotlight = useAppleSpotlight<HTMLDivElement>();
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
 
@@ -803,7 +807,8 @@ export function AssetIngestView({
       </div>
 
       {/* Section 1: Unified Protocol Data-Plane Live Status Bar */}
-      <section
+      <AppleSurface
+        as="section"
         data-ingest-status-bar="true"
         className="liquid-glass-elevated rounded-2xl p-5 space-y-4"
       >
@@ -920,7 +925,7 @@ export function AssetIngestView({
             </div>
           </div>
         )}
-      </section>
+      </AppleSurface>
 
       {errorMsg && (
         <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
@@ -1005,11 +1010,21 @@ export function AssetIngestView({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {lines.map((line) => {
+            {lines.map((line, idx) => {
               const isSelected = selectedLineFilter === line.line_id;
               return (
-                <div
+                <motion.div
                   key={line.line_id}
+                  initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.24,
+                    delay: appleStaggerDelay(idx, 0.032),
+                    ease: APPLE_EASE,
+                  }}
+                  onPointerMove={lineSpotlight.onPointerMove}
+                  onPointerLeave={lineSpotlight.onPointerLeave}
+                  data-apple-surface="true"
                   data-line-card={line.line_id}
                   onClick={() =>
                     setSelectedLineFilter((prev) =>
@@ -1027,7 +1042,7 @@ export function AssetIngestView({
                     }
                   }}
                   className={cn(
-                    "liquid-glass group relative flex flex-col justify-between rounded-2xl p-4 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "apple-surface liquid-glass group relative flex flex-col justify-between rounded-2xl p-4 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                     isSelected
                       ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
                       : "hover:border-[var(--glass-border-strong)]",
@@ -1080,7 +1095,7 @@ export function AssetIngestView({
                       告警 {line.alert_count}
                     </span>
                   </div>
-                </div>
+                </motion.div>
               );
             })}
           </div>
@@ -1117,21 +1132,29 @@ export function AssetIngestView({
                   type="button"
                   onClick={() => setProtocolFilter(opt.id)}
                   className={cn(
-                    "rounded-full px-3 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                    "relative rounded-full px-3 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                     opt.id !== "all" && "font-mono",
                     active
-                      ? "liquid-pill-active text-[var(--text-primary)]"
+                      ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                   )}
                 >
-                  {opt.label}
+                  {active && (
+                    <motion.span
+                      layoutId="assets-protocol-pill"
+                      transition={APPLE_SPRING}
+                      aria-hidden="true"
+                      className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                    />
+                  )}
+                  <span className="relative z-10">{opt.label}</span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        <div className="liquid-glass-elevated overflow-hidden rounded-2xl">
+        <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
           {loading && devices.length === 0 ? (
             <div className="space-y-2 p-4">
               {[0, 1, 2, 3].map((i) => (
@@ -1156,12 +1179,19 @@ export function AssetIngestView({
             </div>
           ) : (
             <div className="divide-y divide-[var(--glass-hairline)]">
-              {filteredDevices.map((dev) => {
+              {filteredDevices.map((dev, idx) => {
                 const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                 const isHttp = dev.protocol === "http";
                 return (
-                  <div
+                  <motion.div
                     key={dev.device_id}
+                    initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{
+                      duration: 0.22,
+                      delay: appleStaggerDelay(idx, 0.028),
+                      ease: APPLE_EASE,
+                    }}
                     data-asset-device-row={dev.device_id}
                     className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]"
                   >
@@ -1276,12 +1306,12 @@ export function AssetIngestView({
                         )}
                       </div>
                     </div>
-                  </div>
+                  </motion.div>
                 );
               })}
             </div>
           )}
-        </div>
+        </AppleSurface>
 
         {!canWrite && (
           <p className="px-1 text-xs text-[var(--text-muted)]">

@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Activity,
   Blocks,
@@ -50,6 +50,12 @@ import {
   isTriggerOutsideViewport,
   type FloatingCoords,
 } from "./lib/floating";
+import {
+  APPLE_POPOVER_TRANSITION,
+  APPLE_PRESS_TAP,
+  APPLE_SPRING,
+  APPLE_VIEW_TRANSITION,
+} from "./lib/motion";
 import { cn } from "./lib/utils";
 import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
@@ -109,8 +115,6 @@ function getRoleDisplay(role: UserRole) {
     : ROLE_DISPLAY.viewer;
 }
 
-const VIEW_EASE = [0.22, 1, 0.36, 1] as const;
-
 interface AuthState {
   checking: boolean;
   authRequired: boolean;
@@ -121,6 +125,7 @@ interface AuthState {
 
 export function App() {
   const { theme, toggleTheme } = useTheme();
+  const prefersReduced = useReducedMotion();
   const [auth, setAuth] = useState<AuthState>({
     checking: true,
     authRequired: false,
@@ -652,11 +657,11 @@ export function App() {
             </span>
           </button>
 
-          {/* Center Column: Pure Text Navigation Links (Constant font-medium, Zero Width Jitter) */}
+          {/* Center Column: Pure Text Navigation Links + Apple Liquid Pill (Constant Width, 0.000px Shift) */}
           <nav
             aria-label="主导航"
             role="tablist"
-            className="hidden md:flex justify-self-center items-center gap-4 lg:gap-5"
+            className="hidden md:flex justify-self-center items-center gap-0.5 lg:gap-1"
           >
             {visibleNavItems.map((item) => {
               const isActive = activeTab === item.id;
@@ -669,13 +674,23 @@ export function App() {
                   data-tab-id={item.id}
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    "relative py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded",
+                    "relative px-2 lg:px-2.5 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
                     isActive
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                   )}
                 >
-                  <span className="inline-flex items-center gap-1.5">
+                  {isActive && (
+                    <motion.span
+                      layoutId="apple-nav-pill"
+                      transition={APPLE_SPRING}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-full bg-black/[0.045] dark:bg-white/[0.06] ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.07]"
+                    >
+                      <span className="absolute inset-x-3 -bottom-[1px] h-[1.5px] rounded-full bg-gradient-to-r from-transparent via-[var(--text-primary)]/85 to-transparent" />
+                    </motion.span>
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
                     <span>{item.label}</span>
                     {item.id === "approvals" && pendingApprovals > 0 && (
                       <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
@@ -683,13 +698,6 @@ export function App() {
                       </span>
                     )}
                   </span>
-                  {isActive && (
-                    <motion.span
-                      layoutId="editorial-nav-dot"
-                      transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                      className="absolute inset-x-0 -bottom-[2px] mx-auto h-[2px] w-4 rounded-full bg-[var(--text-primary)]"
-                    />
-                  )}
                 </button>
               );
             })}
@@ -722,7 +730,10 @@ export function App() {
                 >
                   <span className="relative flex h-1.5 w-1.5">
                     {overallHealthy && (
-                      <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+                      <>
+                        <span className="apple-status-ring-outer absolute inline-flex h-full w-full rounded-full bg-emerald-400/75" />
+                        <span className="apple-status-ring-inner absolute inline-flex h-full w-full rounded-full bg-emerald-400/45" />
+                      </>
                     )}
                     <span
                       className={cn(
@@ -793,7 +804,7 @@ export function App() {
 
             <motion.button
               type="button"
-              whileTap={{ scale: 0.92 }}
+              whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
               onClick={toggleTheme}
               aria-label={
                 theme === "dark" ? "切换至浅色珍珠白模式" : "切换至深色纯黑模式"
@@ -890,10 +901,33 @@ export function App() {
                 role="menu"
                 aria-label="当前账户菜单"
                 data-user-menu-portal="true"
-                initial={{ opacity: 0, y: -4, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -4, scale: 0.98 }}
-                transition={{ duration: 0.14, ease: VIEW_EASE }}
+                initial={
+                  prefersReduced
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        y: userMenuCoords.side === "bottom" ? -4 : 4,
+                        scale: 0.97,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: prefersReduced
+                    ? { duration: 0.1 }
+                    : APPLE_POPOVER_TRANSITION.enter,
+                }}
+                exit={
+                  prefersReduced
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        y: userMenuCoords.side === "bottom" ? -3 : 3,
+                        scale: 0.97,
+                        transition: APPLE_POPOVER_TRANSITION.exit,
+                      }
+                }
                 style={{
                   position: "fixed",
                   left: userMenuCoords.left,
@@ -971,10 +1005,32 @@ export function App() {
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.18, ease: VIEW_EASE }}
+            initial={
+              prefersReduced
+                ? { opacity: 0 }
+                : { opacity: 0, y: 10, scale: 0.994, filter: "blur(4px)" }
+            }
+            animate={
+              prefersReduced
+                ? { opacity: 1, transition: { duration: 0.1 } }
+                : {
+                    opacity: 1,
+                    y: 0,
+                    scale: 1,
+                    filter: "blur(0px)",
+                    transition: APPLE_VIEW_TRANSITION.enter,
+                  }
+            }
+            exit={
+              prefersReduced
+                ? { opacity: 0, transition: { duration: 0.08 } }
+                : {
+                    opacity: 0,
+                    y: -4,
+                    filter: "blur(2px)",
+                    transition: APPLE_VIEW_TRANSITION.exit,
+                  }
+            }
           >
             {activeTab === "home" && (
               <CollaborationView
@@ -1099,8 +1155,8 @@ export function App() {
               >
                 {isActive && (
                   <motion.span
-                    layoutId="mobile-dock-pill"
-                    transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                    layoutId="apple-mobile-dock-pill"
+                    transition={APPLE_SPRING}
                     className="liquid-pill-active absolute inset-0 rounded-xl"
                   />
                 )}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
   Eye,
@@ -13,8 +14,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { cn, formatDateTime } from "../lib/utils";
 import type { UserItem, UserRole } from "../types/api";
+import { AppleSurface } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -64,7 +67,9 @@ function getRoleMeta(role: UserRole) {
 }
 
 export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps) {
+  const prefersReduced = useReducedMotion();
   const [users, setUsers] = useState<UserItem[]>([]);
+  const [roleFilter, setRoleFilter] = useState<"all" | UserRole>("all");
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -146,6 +151,11 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
     }
     return { total: users.length, admin, operator, viewer };
   }, [users]);
+
+  const filteredUsers = useMemo(() => {
+    if (roleFilter === "all") return users;
+    return users.filter((u) => u.role === roleFilter);
+  }, [roleFilter, users]);
 
   const isSelf = (u: UserItem | null): boolean =>
     Boolean(u && currentUser && u.user_id === currentUser.user_id);
@@ -323,7 +333,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
       </div>
 
       {/* Compact Summary Bar */}
-      <div className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+      <AppleSurface className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400">
             <Users className="h-3.5 w-3.5" />
@@ -373,6 +383,60 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
             />
           </div>
         </div>
+      </AppleSurface>
+
+      {/* Role Segmented Filter with Apple Spring layoutId Pill */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="按角色筛选用户"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+        >
+          {(
+            [
+              { id: "all", label: "全部", count: counts.total },
+              { id: "admin", label: "管理员", count: counts.admin },
+              { id: "operator", label: "运维员", count: counts.operator },
+              { id: "viewer", label: "只读", count: counts.viewer },
+            ] as const
+          ).map((opt) => {
+            const active = roleFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-user-role-filter={opt.id}
+                onClick={() => setRoleFilter(opt.id)}
+                className={cn(
+                  "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  active
+                    ? "text-[var(--text-primary)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                )}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="users-role-filter-pill"
+                    transition={APPLE_SPRING}
+                    aria-hidden="true"
+                    className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                  />
+                )}
+                <span className="relative z-10">{opt.label}</span>
+                <span
+                  className={cn(
+                    "relative z-10 font-mono text-[10.5px] tabular-nums",
+                    active ? "text-[var(--text-secondary)]" : "opacity-65",
+                  )}
+                >
+                  {opt.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {errorMsg && (
@@ -388,26 +452,33 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
       )}
 
       {/* Clean Aligned User List */}
-      <div className="liquid-glass-elevated overflow-hidden rounded-2xl">
+      <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
         {loading && users.length === 0 ? (
           <div className="space-y-2 p-4">
             {[0, 1, 2].map((i) => (
               <Skeleton key={i} className="h-16 rounded-xl" />
             ))}
           </div>
-        ) : users.length === 0 ? (
+        ) : filteredUsers.length === 0 ? (
           <div className="py-14 text-center text-xs text-[var(--text-muted)]">
-            暂无用户记录。
+            当前筛选条件下暂无用户记录。
           </div>
         ) : (
-          <div className="divide-y divide-[var(--glass-hairline)]">
-            {users.map((user) => {
+          <div key={roleFilter} className="divide-y divide-[var(--glass-hairline)]">
+            {filteredUsers.map((user, idx) => {
               const roleInfo = getRoleMeta(user.role);
               const selfRow = isSelf(user);
               const isToggling = Boolean(togglingMap[user.user_id]);
               return (
-                <div
+                <motion.div
                   key={user.user_id}
+                  initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{
+                    duration: 0.22,
+                    delay: appleStaggerDelay(idx, 0.028),
+                    ease: APPLE_EASE,
+                  }}
                   data-user-row={user.username}
                   className={cn(
                     "flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]",
@@ -487,12 +558,12 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                       <Trash2 className="h-3 w-3" />
                     </button>
                   </div>
-                </div>
+                </motion.div>
               );
             })}
           </div>
         )}
-      </div>
+      </AppleSurface>
 
       {/* Create / Edit User Dialog */}
       <Dialog
@@ -568,13 +639,21 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                       disabled={disabled}
                       onClick={() => setRoleInput(r)}
                       className={cn(
-                        "rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-40",
+                        "relative rounded-xl border px-2.5 py-2 text-center text-xs font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-40",
                         selected
-                          ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)] text-[var(--text-primary)]"
+                          ? "border-transparent text-[var(--text-primary)]"
                           : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                       )}
                     >
-                      {meta.label}
+                      {selected && (
+                        <motion.span
+                          layoutId="user-modal-role-pill"
+                          transition={APPLE_SPRING}
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 rounded-xl border border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
+                        />
+                      )}
+                      <span className="relative z-10">{meta.label}</span>
                     </button>
                   );
                 })}

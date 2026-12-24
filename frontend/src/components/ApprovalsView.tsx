@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
   Check,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { cn, formatDateTime } from "../lib/utils";
 import type {
   ApprovalActionType,
@@ -22,6 +23,7 @@ import type {
   UserItem,
   UserRole,
 } from "../types/api";
+import { AppleSurface, useAppleSpotlight } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -367,6 +369,8 @@ export function ApprovalsView({
   userRole,
   onApprovalsChanged,
 }: ApprovalsViewProps) {
+  const prefersReduced = useReducedMotion();
+  const cardSpotlight = useAppleSpotlight<HTMLElement>();
   const canDecide = userRole === "admin" || userRole === "operator";
   const boundReviewer = currentUser?.username ?? null;
 
@@ -571,7 +575,7 @@ export function ApprovalsView({
                   {active && (
                     <motion.span
                       layoutId="approval-filter-pill"
-                      transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                      transition={APPLE_SPRING}
                       className="liquid-pill-active absolute inset-0 rounded-full"
                     />
                   )}
@@ -602,7 +606,7 @@ export function ApprovalsView({
       </div>
 
       {/* HITL Security Posture Summary Bar */}
-      <div
+      <AppleSurface
         data-hitl-summary-bar="true"
         className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3"
       >
@@ -652,7 +656,7 @@ export function ApprovalsView({
             />
           </div>
         </div>
-      </div>
+      </AppleSurface>
 
       {!canDecide && (
         <div
@@ -691,7 +695,7 @@ export function ApprovalsView({
       ) : (
         <div className="space-y-4">
           <AnimatePresence mode="popLayout" initial={false}>
-            {approvals.map((item) => {
+            {approvals.map((item, idx) => {
               const isPending = item.status === "pending";
               const actionInfo =
                 getOwn(ACTION_META, item.action_type) ?? ACTION_META.draft_workorder;
@@ -710,13 +714,24 @@ export function ApprovalsView({
                 <motion.article
                   key={item.approval_id}
                   layout
-                  initial={{ opacity: 0, y: 8 }}
+                  initial={prefersReduced ? false : { opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.985, y: -4 }}
-                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  exit={
+                    prefersReduced
+                      ? { opacity: 0, transition: { duration: 0.1 } }
+                      : { opacity: 0, scale: 0.985, y: -4 }
+                  }
+                  transition={{
+                    duration: 0.24,
+                    delay: appleStaggerDelay(idx, 0.03),
+                    ease: APPLE_EASE,
+                  }}
+                  onPointerMove={cardSpotlight.onPointerMove}
+                  onPointerLeave={cardSpotlight.onPointerLeave}
+                  data-apple-surface="true"
                   data-approval-card={item.approval_id}
                   data-accent-tone={accent.toneName}
-                  className="liquid-glass-elevated relative overflow-hidden rounded-[22px] p-5 pl-6 sm:p-6 sm:pl-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[22px] p-5 pl-6 sm:p-6 sm:pl-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
                 >
                   {/* 2px Semantic Inner-Edge Light Strip + Whisper-Soft Edge Bleed */}
                   <span
@@ -936,7 +951,7 @@ export function ApprovalsView({
                         initial={{ opacity: 0, height: 0 }}
                         animate={{ opacity: 1, height: "auto" }}
                         exit={{ opacity: 0, height: 0 }}
-                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                        transition={{ duration: 0.18, ease: APPLE_EASE }}
                         className="relative z-10 overflow-hidden"
                       >
                         <div className="relative mt-3">
@@ -1059,9 +1074,9 @@ export function ApprovalsView({
         <DialogContent className="max-w-[440px] rounded-[28px] p-6 sm:p-7">
           {modalState && (
             <motion.div
-              initial={{ opacity: 0, scale: 0.97, y: 4 }}
+              initial={prefersReduced ? false : { opacity: 0, scale: 0.97, y: 4 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.18, ease: APPLE_EASE }}
               className="space-y-5"
             >
               <div className="flex flex-col items-center text-center">
