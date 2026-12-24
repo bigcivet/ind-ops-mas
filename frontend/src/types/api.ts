@@ -17,6 +17,7 @@ export type UserRole = "admin" | "operator" | "viewer";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type AlertStatus = "open" | "acknowledged" | "resolved";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type AuditLogStatus = "success" | "error" | "blocked";
 export type WorkorderPriority = "low" | "medium" | "high" | "urgent";
 export type WorkorderStatus =
   | "pending_approval"
@@ -52,6 +53,40 @@ export interface ApiErrorResponse {
   message: string;
   detail?: Record<string, unknown> | null;
   trace_id?: string | null;
+}
+
+export interface AuditLogItem {
+  id: number;
+  trace_id: string;
+  caller_agent: string;
+  server_name: string;
+  tool_name: string;
+  args_summary: string;
+  status: AuditLogStatus;
+  result_summary: string;
+  error_message?: string | null;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface AuditLogListResponse {
+  items: AuditLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  available_servers: string[];
+  available_agents: string[];
+  status_counts: Record<string, number>;
+}
+
+export interface AuditLogQueryParams {
+  limit?: number;
+  offset?: number;
+  server_name?: string;
+  tool_name?: string;
+  caller_agent?: string;
+  status?: AuditLogStatus;
+  keyword?: string;
 }
 
 export interface HealthResponse {
