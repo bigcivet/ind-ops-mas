@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ind_ops_mas.contracts.common import (
     DEVICE_ID_PATTERN,
@@ -107,6 +107,26 @@ class TelemetryPayload(BaseModel):
     rpm: float = Field(ge=0.0, le=30000.0, description="Rotational speed in RPM.")
     health_score: float = Field(ge=0.0, le=100.0, description="Normalized health score (0-100).")
     is_anomaly: bool = False
+    extra: dict[str, float] = Field(
+        default_factory=dict,
+        description="Sanitized finite numeric extension metrics for thing-model telemetry.",
+    )
+
+    @field_validator("temperature", "vibration", "current", "rpm", "health_score", mode="before")
+    @classmethod
+    def _reject_bool_core_metrics(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Core telemetry metric must be a numeric value, not boolean."
+            )
+        return value
+
+    @field_validator("extra", mode="before")
+    @classmethod
+    def _coerce_none_extra(cls, value: object) -> object:
+        if value is None:
+            return {}
+        return value
 
 
 class DeviceStatusPayload(BaseModel):

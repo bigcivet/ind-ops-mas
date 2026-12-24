@@ -146,6 +146,7 @@ ROLE_PERMISSIONS: Final[dict[UserRole, tuple[str, ...]]] = {
         "lines:delete",
         "devices:write",
         "devices:thresholds",
+        "devices:metrics",
         "devices:delete",
         "devices:credentials",
         "mcp:toggle",

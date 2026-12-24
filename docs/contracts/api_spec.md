@@ -275,3 +275,28 @@
 - `PATCH /api/devices/{device_id}`：当请求显式传入且试图修改上述任一阈值（或对前 3 项核心非空阈值显式传 `null`）时，非 `admin` 一律返回 `403 FORBIDDEN`（中文提示 `"修改设备告警阈值仅限系统管理员操作，请联系管理员进行变更。"`）；`admin` 或匿名兼容模式对前 3 项非空阈值显式传 `null` 时严格返回 `422 VALIDATION_ERROR`；`operator` 修改设备名称、产线、协议、模拟器开关等非阈值字段保持允许；
 - `POST /api/devices`：`operator` 可使用系统预置机型默认阈值创建设备，若传入任意非 `None` 自定义阈值覆盖则返回 `403 FORBIDDEN`；`admin` 允许自定义阈值；
 - 凡发生阈值设定或修改，均原子写入只追加 `audit_logs`（`server_name="asset-api"`, `tool_name="update_device_thresholds"`，记录 `{device_id, changed_by, action, changes: {field: {old, new}}}`）。
+
+---
+
+## 8. IIoT 自定义设备物模型双轨接口规范（PR #21）
+
+> 在 100% 保持既有 4 个核心指标（`temperature`、`vibration`、`current`、`rpm`）向后兼容的基础上，支持 **轨道 A（HTTP/MQTT 遥测推送未知有限数值字段自动发现）** 与 **轨道 B（管理员人工自定义/编辑/显隐/阈值配置）**，并打通统一异常检测、告警去重（`custom_{metric_key}`）及 `telemetry-mcp` AI 诊断可见性。
+
+### 8.1 物模型指标管理接口总表与 RBAC 权限矩阵
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 物模型清单 | `GET` | `/api/devices/{device_id}/metrics` | 全角色 | — → `DeviceMetricListResponse`（动态合并 4 个内置核心指标 + 自定义/自动发现指标，含 `total`、`builtin_count`、`custom_count`、`discovered_count`、`last_value`、`last_seen_at`；内置 4 指标按需延迟物化，读取请以此接口为准） |
+| 新增自定义指标 | `POST` | `/api/devices/{device_id}/metrics` | `admin` | `DeviceMetricCreateRequest` → `DeviceMetricItem` (`201`，内置重名/已存在/并发冲突/超 24 上限返 `409`，非法键/原型键/NUL/`min>=max` 返 `422`，写 `audit_logs`) |
+| 编辑指标配置 | `PATCH` | `/api/devices/{device_id}/metrics/{metric_key}` | `admin` | `DeviceMetricUpdateRequest` → `DeviceMetricItem`（内置核心指标 `temperature`/`vibration`/`current` 仅支持上限阈值，传非空 `min_threshold` 返 `422`；内置阈值与 `PATCH /api/devices/{device_id}` 双向原子同步；`discovered` 指标完善配置后升级为 `custom`；变更前后写入 `audit_logs`） |
+| 删除扩展指标 | `DELETE` | `/api/devices/{device_id}/metrics/{metric_key}` | `admin` | — → `DeviceMetricDeleteResponse`（禁止删除内置 4 核心指标返 `409 Conflict`；写 `audit_logs`） |
+
+### 8.2 统一入库与遥测返回扩展约定
+
+- **`POST /api/ingest/http/{device_id}`** 与 **MQTT 订阅入库** 共用同一管线：
+  - HTTP 单帧请求体上限 **`64 KiB`（65536 字节）**，超限返回 `413 PAYLOAD_TOO_LARGE`；单帧扩展键总数上限 **`128` 键**，超限返回 `422 VALIDATION_ERROR`；
+  - 支持在 `extra` 对象或顶层未知键中携带任意合规有限数值指标（`int`/`float`，拒绝超大整数如 `10**310` 溢出与 `NaN`/`Inf` 返回 `422`，MQTT 核心字段同样严格拒绝 Python `bool`，自动过滤原型键 `__proto__`/`constructor`/`prototype` 与非法键名）；支持完整 4 核心字段、4 核心 + 扩展字段或纯自定义字段（空荷载或越界核心值仍返 `422`）；
+  - 未知合法键在 `BEGIN IMMEDIATE` 写锁保护与 `24` 指标上限内原子自动发现为 `source="discovered"`，超过上限静默忽略防 DoS 刷表且零 `500`；
+  - 扩展指标配置 `min_threshold` / `max_threshold` 后，入库越限时自动扣减设备健康分、标记 `is_anomaly=true`，并在 `alerts` 表按 `(device_id, f"custom_{metric_key}")` 原地去重生成/更新含中文指标名、数值、单位与阈值的告警。
+- **`GET /api/devices/{device_id}/telemetry`** 与 **`telemetry-mcp.get_device_telemetry`**：每条 `TelemetryPoint` 完整返回已解析的 `extra: dict[str, float]`；
+- **`telemetry-mcp.detect_device_anomaly`**：同步评估并透出扩展指标越限发现（`findings`）与中文摘要，且对纯自定义扩展指标设备（核心占位全 0）不产生假阳性 `rpm_drop` 误报，同时完整保留真实停机/失速设备的 `critical rpm_drop` 检测。

@@ -8,7 +8,10 @@ import time
 from typing import Annotated, Final, Literal, cast
 from uuid import uuid4
 
+import anyio
 from fastapi import APIRouter, Path, Request, status
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 from sqlalchemy import desc, func, select, update
 from sqlalchemy.orm import Session
 
@@ -19,6 +22,7 @@ from ind_ops_mas.api.auth import (
 )
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.api import (
+    MAX_HTTP_TELEMETRY_BODY_BYTES,
     AuthMeResponse,
     DeviceConnectionResponse,
     DeviceCreatedResponse,
@@ -55,11 +59,13 @@ from ind_ops_mas.db.models import (
     Alert,
     AuditLog,
     Device,
+    DeviceMetric,
     ProductionLine,
     TelemetryRecord,
     User,
     UserSession,
 )
+from ind_ops_mas.db.session import begin_sqlite_immediate_if_needed
 from ind_ops_mas.mqtt.ingestor import (
     MqttTelemetryIngestor,
     default_thresholds_for_device_type,
@@ -73,6 +79,7 @@ from ind_ops_mas.security import (
     permissions_for_role,
     verify_password,
 )
+from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS
 
 extended_router = APIRouter()
 
@@ -732,6 +739,7 @@ def update_device(
     t0 = time.perf_counter()
 
     with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
         device = session.scalar(select(Device).where(Device.device_id == device_id))
         if device is None:
             raise ApiServiceError(
@@ -855,6 +863,32 @@ def update_device(
         device.updated_at = now
 
         if threshold_changes:
+            existing_builtin_metrics = list(
+                session.scalars(
+                    select(DeviceMetric).where(
+                        DeviceMetric.device_id == device.device_id,
+                        DeviceMetric.metric_key.in_(BUILTIN_METRIC_KEYS),
+                    )
+                ).all()
+            )
+            for metric_row in existing_builtin_metrics:
+                if metric_row.metric_key == "temperature":
+                    metric_row.min_threshold = None
+                    metric_row.max_threshold = float(device.temp_threshold)
+                    metric_row.updated_at = now
+                elif metric_row.metric_key == "vibration":
+                    metric_row.min_threshold = None
+                    metric_row.max_threshold = float(device.vibration_threshold)
+                    metric_row.updated_at = now
+                elif metric_row.metric_key == "current":
+                    metric_row.min_threshold = None
+                    metric_row.max_threshold = float(device.current_threshold)
+                    metric_row.updated_at = now
+                elif metric_row.metric_key == "rpm":
+                    metric_row.min_threshold = device.rpm_min_threshold
+                    metric_row.max_threshold = device.rpm_max_threshold
+                    metric_row.updated_at = now
+
             actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
             session.add(
                 AuditLog(
@@ -981,19 +1015,13 @@ def get_device_connection(
 # ---------------------------------------------------------------------------
 
 
-@extended_router.post(
-    "/api/ingest/http/{device_id}",
-    response_model=HttpTelemetryIngestResponse,
-    tags=["ingest"],
-)
-def ingest_http_telemetry(
-    request: Request,
-    device_id: Annotated[str, Path(pattern=DEVICE_ID_PATTERN)],
+def _execute_http_ingest_sync(
+    *,
+    runtime: ApiRuntime,
+    device_id: str,
+    provided_token: str | None,
     payload: HttpTelemetryIngestRequest,
 ) -> HttpTelemetryIngestResponse:
-    """Authenticate device token and ingest telemetry via the unified ingestion pipeline."""
-    runtime = _get_runtime(request)
-    provided_token = extract_device_token(request)
     ingestor = MqttTelemetryIngestor(
         runtime.session_factory,
         topic_prefix=runtime.settings.mqtt_topic_prefix,
@@ -1001,6 +1029,7 @@ def ingest_http_telemetry(
     ts = payload.timestamp or utc_now()
 
     with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
         device = session.scalar(select(Device).where(Device.device_id == device_id))
         if device is None:
             raise ApiServiceError(
@@ -1025,6 +1054,8 @@ def ingest_http_telemetry(
             current=payload.current,
             rpm=payload.rpm,
             ts=ts,
+            extra=payload.resolved_extra_metrics(),
+            evaluated_core_metrics=payload.provided_core_metrics(),
         )
         prune_telemetry_history(
             session,
@@ -1047,6 +1078,78 @@ def ingest_http_telemetry(
         alerts_updated=res.alerts_updated,
         device_status=current_status,
         ts=ts,
+    )
+
+
+@extended_router.post(
+    "/api/ingest/http/{device_id}",
+    response_model=HttpTelemetryIngestResponse,
+    tags=["ingest"],
+)
+async def ingest_http_telemetry(
+    request: Request,
+    device_id: Annotated[str, Path(pattern=DEVICE_ID_PATTERN)],
+) -> HttpTelemetryIngestResponse:
+    """Authenticate device token and ingest telemetry via the unified ingestion pipeline."""
+    content_length_raw = request.headers.get("content-length")
+    if content_length_raw is not None:
+        try:
+            if int(content_length_raw.strip()) > MAX_HTTP_TELEMETRY_BODY_BYTES:
+                raise ApiServiceError(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    f"单帧遥测载荷超过 {MAX_HTTP_TELEMETRY_BODY_BYTES} 字节（64 KiB）上限，请精简上报字段。",
+                    detail={"max_bytes": MAX_HTTP_TELEMETRY_BODY_BYTES},
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > MAX_HTTP_TELEMETRY_BODY_BYTES:
+            raise ApiServiceError(
+                413,
+                "PAYLOAD_TOO_LARGE",
+                f"单帧遥测载荷超过 {MAX_HTTP_TELEMETRY_BODY_BYTES} 字节（64 KiB）上限，请精简上报字段。",
+                detail={"max_bytes": MAX_HTTP_TELEMETRY_BODY_BYTES},
+            )
+        chunks.append(chunk)
+    raw_body = b"".join(chunks)
+
+    try:
+        parsed_body = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            f"Invalid JSON telemetry payload: {exc}",
+            detail={"device_id": device_id},
+        ) from exc
+
+    if not isinstance(parsed_body, dict):
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            "Telemetry JSON payload must be an object.",
+            detail={"device_id": device_id},
+        )
+
+    try:
+        payload = HttpTelemetryIngestRequest.model_validate(parsed_body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
+
+    runtime = _get_runtime(request)
+    provided_token = extract_device_token(request)
+    return await anyio.to_thread.run_sync(
+        lambda: _execute_http_ingest_sync(
+            runtime=runtime,
+            device_id=device_id,
+            provided_token=provided_token,
+            payload=payload,
+        )
     )
 
 

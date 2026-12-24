@@ -33,6 +33,10 @@ _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("sop_doc_id", "VARCHAR(64) REFERENCES sop_documents(doc_id) ON DELETE SET NULL"),
 )
 
+_SQLITE_TELEMETRY_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("extra_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
 _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
     """
     CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
@@ -74,6 +78,16 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                     "ON workorders (sop_doc_id)"
                 )
             )
+
+        existing_tel_cols = {
+            str(row[1])
+            for row in conn.execute(text("PRAGMA table_info(telemetry_records)")).all()
+        }
+        for col_name, col_ddl in _SQLITE_TELEMETRY_MIGRATION_COLUMNS:
+            if col_name not in existing_tel_cols:
+                conn.execute(
+                    text(f"ALTER TABLE telemetry_records ADD COLUMN {col_name} {col_ddl}")
+                )
 
         # Backfill empty ingest_token / mqtt_topic / protocol on legacy rows safely
         device_rows = conn.execute(
@@ -275,9 +289,25 @@ def init_db(db_url: str | None = None, *, echo: bool = False) -> Engine:
     return engine
 
 
+def begin_sqlite_immediate_if_needed(session: Session) -> None:
+    """Serialize SQLite write transactions early to prevent TOCTOU races and busy deadlocks."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    conn = session.connection()
+    dbapi_conn = getattr(conn.connection, "dbapi_connection", conn.connection)
+    if not getattr(dbapi_conn, "in_transaction", False):
+        session.execute(text("BEGIN IMMEDIATE"))
+
+
 def get_session_factory(engine: Engine) -> sessionmaker[Session]:
     """Build a configured SQLAlchemy 2.0 sessionmaker bound to the given engine."""
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
 
 
-__all__ = ["create_db_engine", "get_session_factory", "init_db"]
+__all__ = [
+    "begin_sqlite_immediate_if_needed",
+    "create_db_engine",
+    "get_session_factory",
+    "init_db",
+]

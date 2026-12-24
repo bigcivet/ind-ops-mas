@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     TypeDecorator,
+    UniqueConstraint,
 )
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -157,6 +158,83 @@ class Device(Base):
         back_populates="device",
         cascade="all, delete-orphan",
     )
+    metrics: Mapped[list[DeviceMetric]] = relationship(
+        back_populates="device",
+        cascade="all, delete-orphan",
+    )
+
+
+class DeviceMetric(Base):
+    """Per-device IIoT thing-model metric definition (built-in override, custom, or discovered)."""
+
+    __tablename__ = "device_metrics"
+    __table_args__ = (
+        UniqueConstraint("device_id", "metric_key", name="uq_device_metrics_device_key"),
+        Index("ix_device_metrics_device_sort", "device_id", "sort_order"),
+        CheckConstraint(
+            "source IN ('builtin', 'custom', 'discovered')",
+            name="ck_device_metrics_source",
+        ),
+        CheckConstraint(
+            "precision >= 0 AND precision <= 3",
+            name="ck_device_metrics_precision",
+        ),
+        CheckConstraint(
+            "min_threshold IS NULL OR max_threshold IS NULL OR min_threshold < max_threshold",
+            name="ck_device_metrics_threshold_range",
+        ),
+        CheckConstraint(
+            "length(trim(display_name)) > 0",
+            name="ck_device_metrics_display_name",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    device_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("devices.device_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    metric_key: Mapped[str] = mapped_column(String(48), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    unit: Mapped[str] = mapped_column(String(24), nullable=False, default="", server_default="")
+    min_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    max_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    precision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    visible: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
+    source: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="custom",
+        server_default="custom",
+    )
+    sort_order: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=100,
+        server_default="100",
+    )
+    last_value: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    last_seen_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    device: Mapped[Device] = relationship(back_populates="metrics")
 
 
 class TelemetryRecord(Base):
@@ -187,6 +265,12 @@ class TelemetryRecord(Base):
     rpm: Mapped[float] = mapped_column(Float, nullable=False)
     health_score: Mapped[float] = mapped_column(Float, nullable=False)
     is_anomaly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    extra_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="{}",
+        server_default="{}",
+    )
 
     device: Mapped[Device] = relationship(back_populates="telemetry_records")
 
@@ -767,6 +851,7 @@ __all__ = [
     "Base",
     "CustomMcpServer",
     "Device",
+    "DeviceMetric",
     "LlmRuntimeConfig",
     "ProductionLine",
     "SopChunk",

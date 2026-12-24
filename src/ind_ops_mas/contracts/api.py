@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from ind_ops_mas.contracts.agents import (
     MAX_AGENT_STEPS,
@@ -33,16 +34,24 @@ from ind_ops_mas.contracts.mcp_tools import (
     TelemetryPoint,
 )
 from ind_ops_mas.security import UserRole
+from ind_ops_mas.thing_model import (
+    METRIC_KEY_PATTERN,
+    extract_extra_metrics,
+    validate_metric_key,
+)
 
 USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
 MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
 MCP_SERVER_NAME_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9_-]{1,63}$"
+MAX_HTTP_TELEMETRY_BODY_BYTES: Final[int] = 65_536
+MAX_HTTP_TELEMETRY_EXTRA_KEYS: Final[int] = 128
 DeviceProtocol = Literal["mqtt", "http"]
 McpTransportType = Literal["streamable_http", "http_jsonrpc", "sse"]
 McpPermissionMode = Literal["read_only", "hitl_write"]
 McpHealthStatus = Literal["unknown", "online", "error"]
 LlmProvider = Literal["deepseek", "qwen", "openai", "siliconflow", "ollama", "custom"]
 LlmConfigSource = Literal["custom", "env", "offline"]
+MetricSource = Literal["builtin", "custom", "discovered"]
 
 # Frozen REST endpoint map shared between backend FastAPI and frontend Web UI.
 API_ROUTES: Final[dict[str, tuple[str, str]]] = {
@@ -644,17 +653,99 @@ class DeviceTokenRotateResponse(BaseModel):
 
 
 class HttpTelemetryIngestRequest(BaseModel):
-    """Request body for ``POST /api/ingest/http/{device_id}``."""
+    """Request body for ``POST /api/ingest/http/{device_id}``.
 
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    Supports both the 4 core telemetry fields and arbitrary extension numeric
+    metrics inside ``extra`` or top-level unknown keys for IIoT auto-discovery.
+    """
 
-    temperature: float = Field(ge=-40.0, le=250.0)
-    vibration: float = Field(ge=0.0, le=100.0)
-    current: float = Field(ge=0.0, le=500.0)
-    rpm: float = Field(ge=0.0, le=30000.0)
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+
+    temperature: float | None = Field(default=None, ge=-40.0, le=250.0)
+    vibration: float | None = Field(default=None, ge=0.0, le=100.0)
+    current: float | None = Field(default=None, ge=0.0, le=500.0)
+    rpm: float | None = Field(default=None, ge=0.0, le=30000.0)
     timestamp: datetime | None = None
     status_hint: DeviceStatus | None = None
     extra: dict[str, Any] | None = None
+    _cached_extra_metrics: dict[str, float] | None = PrivateAttr(default=None)
+
+    @field_validator("temperature", "vibration", "current", "rpm", mode="before")
+    @classmethod
+    def _reject_bool_core_metrics(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Core telemetry metric must be a finite number, not a boolean."
+            )
+        if isinstance(value, int):
+            try:
+                num = float(value)
+            except (OverflowError, ValueError) as exc:
+                raise ValueError("Core telemetry metric must be a finite number.") from exc
+            if not math.isfinite(num):
+                raise ValueError("Core telemetry metric must be a finite number.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_metrics_presence_and_finiteness(self) -> HttpTelemetryIngestRequest:
+        total_extra_keys = (len(self.extra) if isinstance(self.extra, dict) else 0) + (
+            len(self.model_extra) if isinstance(self.model_extra, dict) else 0
+        )
+        if total_extra_keys > MAX_HTTP_TELEMETRY_EXTRA_KEYS:
+            raise ValueError(
+                f"Telemetry payload exceeds maximum allowed extension keys ({MAX_HTTP_TELEMETRY_EXTRA_KEYS})."
+            )
+
+        for container in (self.extra, self.model_extra):
+            if isinstance(container, dict):
+                for val in container.values():
+                    if isinstance(val, bool):
+                        continue
+                    if isinstance(val, float):
+                        if not math.isfinite(val):
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            )
+                    elif isinstance(val, int):
+                        try:
+                            num = float(val)
+                        except (OverflowError, ValueError) as exc:
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            ) from exc
+                        if not math.isfinite(num):
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            )
+
+        has_core = any(
+            getattr(self, field_name) is not None
+            for field_name in ("temperature", "vibration", "current", "rpm")
+        )
+        sanitized_extra = extract_extra_metrics(self.extra, top_level=self.model_extra)
+        self._cached_extra_metrics = sanitized_extra
+        if not has_core and not sanitized_extra:
+            raise ValueError(
+                "Telemetry payload must provide at least one core metric or valid numeric extra metric."
+            )
+        return self
+
+    def provided_core_metrics(self) -> set[str]:
+        """Return the subset of core metric names explicitly provided in this request."""
+        return {
+            field_name
+            for field_name in ("temperature", "vibration", "current", "rpm")
+            if getattr(self, field_name) is not None
+        }
+
+    def resolved_extra_metrics(self) -> dict[str, float]:
+        """Return sanitized finite numeric extension metrics merged from top-level and ``extra``."""
+        if self._cached_extra_metrics is None:
+            self._cached_extra_metrics = extract_extra_metrics(
+                self.extra,
+                top_level=self.model_extra,
+            )
+        return dict(self._cached_extra_metrics)
 
 
 class HttpTelemetryIngestResponse(BaseModel):
@@ -1044,9 +1135,145 @@ class WorkorderCompleteResponse(BaseModel):
     created_sop_title: str | None = None
 
 
+# ---------------------------------------------------------------------------
+# IIoT Custom Device Thing-Model Metric Contracts (PR #21)
+# ---------------------------------------------------------------------------
+
+
+class DeviceMetricItem(BaseModel):
+    """Single built-in, custom, or auto-discovered thing-model metric descriptor."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    metric_key: str = Field(pattern=METRIC_KEY_PATTERN)
+    display_name: str = Field(min_length=1, max_length=64)
+    unit: str = Field(default="", max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    precision: int = Field(default=1, ge=0, le=3)
+    visible: bool = True
+    source: MetricSource
+    sort_order: int = 100
+    is_builtin: bool = False
+    last_value: float | None = None
+    last_seen_at: datetime | None = None
+
+
+class DeviceMetricListResponse(BaseModel):
+    """Response body for ``GET /api/devices/{device_id}/metrics``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    total: int = Field(ge=0)
+    builtin_count: int = Field(ge=0)
+    custom_count: int = Field(ge=0)
+    discovered_count: int = Field(ge=0)
+    items: list[DeviceMetricItem] = Field(default_factory=list)
+
+
+class DeviceMetricCreateRequest(BaseModel):
+    """Request body for ``POST /api/devices/{device_id}/metrics`` (admin only)."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    metric_key: str = Field(min_length=2, max_length=48)
+    display_name: str = Field(min_length=1, max_length=64)
+    unit: str = Field(default="", max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    precision: int = Field(default=1, ge=0, le=3)
+    visible: bool = True
+    sort_order: int = Field(default=100, ge=0, le=10000)
+
+    @field_validator("metric_key")
+    @classmethod
+    def _validate_metric_key(cls, value: str) -> str:
+        return validate_metric_key(value, allow_builtin=True)
+
+    @field_validator("display_name", "unit")
+    @classmethod
+    def _reject_nul_text(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Text field must not contain NUL bytes.")
+        return value
+
+    @field_validator("min_threshold", "max_threshold", "precision", "sort_order", mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Numeric field must not be a boolean."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_threshold_range(self) -> DeviceMetricCreateRequest:
+        if (
+            self.min_threshold is not None
+            and self.max_threshold is not None
+            and self.min_threshold >= self.max_threshold
+        ):
+            raise ValueError("min_threshold must be strictly less than max_threshold.")
+        return self
+
+
+class DeviceMetricUpdateRequest(BaseModel):
+    """Request body for ``PATCH /api/devices/{device_id}/metrics/{metric_key}`` (admin only)."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=64)
+    unit: str | None = Field(default=None, max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    precision: int | None = Field(default=None, ge=0, le=3)
+    visible: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=10000)
+
+    @field_validator("display_name", "unit")
+    @classmethod
+    def _reject_nul_optional_text(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Text field must not contain NUL bytes.")
+        return value
+
+    @field_validator("min_threshold", "max_threshold", "precision", "sort_order", mode="before")
+    @classmethod
+    def _reject_bool_optional_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Numeric field must not be a boolean."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_threshold_range(self) -> DeviceMetricUpdateRequest:
+        if (
+            self.min_threshold is not None
+            and self.max_threshold is not None
+            and self.min_threshold >= self.max_threshold
+        ):
+            raise ValueError("min_threshold must be strictly less than max_threshold.")
+        return self
+
+
+class DeviceMetricDeleteResponse(BaseModel):
+    """Response body for ``DELETE /api/devices/{device_id}/metrics/{metric_key}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    deleted_metric_key: str
+
+
 __all__ = [
     "API_ROUTES",
+    "MAX_HTTP_TELEMETRY_BODY_BYTES",
+    "MAX_HTTP_TELEMETRY_EXTRA_KEYS",
     "MCP_SERVER_NAME_PATTERN",
+    "METRIC_KEY_PATTERN",
     "MQTT_TOPIC_PATTERN",
     "USERNAME_PATTERN",
     "AgentRunDetailResponse",
@@ -1071,6 +1298,11 @@ __all__ = [
     "DeviceDeleteResponse",
     "DeviceItem",
     "DeviceListResponse",
+    "DeviceMetricCreateRequest",
+    "DeviceMetricDeleteResponse",
+    "DeviceMetricItem",
+    "DeviceMetricListResponse",
+    "DeviceMetricUpdateRequest",
     "DeviceProtocol",
     "DeviceTelemetryResponse",
     "DeviceTokenRotateResponse",
@@ -1108,6 +1340,7 @@ __all__ = [
     "McpServerToggleRequest",
     "McpServerToggleResponse",
     "McpTransportType",
+    "MetricSource",
     "ProductionLineCreateRequest",
     "ProductionLineDeleteResponse",
     "ProductionLineItem",

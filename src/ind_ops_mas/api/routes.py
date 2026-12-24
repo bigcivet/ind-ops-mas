@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Path, Query, Request
 from pydantic import TypeAdapter
-from sqlalchemy import desc, func, select, text, update
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.orm import Session
 
 from ind_ops_mas import __version__
@@ -68,12 +68,14 @@ from ind_ops_mas.db.models import (
     TelemetryRecord,
     Workorder,
 )
+from ind_ops_mas.db.session import begin_sqlite_immediate_if_needed
 from ind_ops_mas.mcp_servers.external_mcp import (
     invoke_external_mcp_tool,
     parse_discovered_tools_json,
 )
 from ind_ops_mas.mcp_servers.gateway import custom_mcp_row_to_status_item
 from ind_ops_mas.security import UserRole, decrypt_secret, redact_secret, resolve_master_key
+from ind_ops_mas.thing_model import parse_extra_json
 
 router = APIRouter()
 
@@ -138,13 +140,7 @@ def _parse_strict_payload_json(raw: str, approval_id: str) -> dict[str, Any]:
 
 def _begin_sqlite_immediate_if_needed(session: Session) -> None:
     """Serialize SQLite write transactions early to prevent TOCTOU races and busy deadlocks."""
-    bind = session.get_bind()
-    if bind.dialect.name != "sqlite":
-        return
-    conn = session.connection()
-    dbapi_conn = getattr(conn.connection, "dbapi_connection", conn.connection)
-    if not getattr(dbapi_conn, "in_transaction", False):
-        session.execute(text("BEGIN IMMEDIATE"))
+    begin_sqlite_immediate_if_needed(session)
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +288,7 @@ def get_device_telemetry(
                 rpm=row.rpm,
                 health_score=row.health_score,
                 is_anomaly=row.is_anomaly,
+                extra=parse_extra_json(row.extra_json),
             )
             for row in rows
         ]

@@ -382,6 +382,7 @@ class TelemetryPoint(BaseModel):
     rpm: float
     health_score: float = Field(ge=0.0, le=100.0)
     is_anomaly: bool
+    extra: dict[str, float] = Field(default_factory=dict)
 
 
 class GetDeviceTelemetryOutput(BaseModel):
@@ -412,6 +413,8 @@ class AnomalyMetricFinding(BaseModel):
     current_value: float
     threshold: float
     exceeded: bool
+    display_name: str | None = Field(default=None, max_length=64)
+    unit: str | None = Field(default=None, max_length=24)
 
 
 class DetectDeviceAnomalyOutput(BaseModel):
