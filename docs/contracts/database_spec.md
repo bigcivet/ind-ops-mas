@@ -318,3 +318,8 @@ with SessionLocal() as session:
 | `last_value` | `FLOAT` | NULLABLE | 最近一次采集数值快照 |
 | `last_seen_at` | `UTCDateTime` | NULLABLE | 最近一次收到该指标数据的时间（UTC） |
 | `created_at` / `updated_at` | `UTCDateTime` | NOT NULL | 创建与更新时间（UTC） |
+
+> **内置 4 指标按需延迟物化与双向同步约定**：
+> - `temperature`、`vibration`、`current`、`rpm` 四个内置核心指标采用**按需延迟物化**策略：在管理员首次通过 `PATCH /api/devices/{device_id}/metrics/{metric_key}` 修改显隐、展示名或阈值前，默认不向 `device_metrics` 插入冗余行，其生效阈值以 `devices` 表为准；完整物模型查询请以 `GET /api/devices/{device_id}/metrics`（或联合 `devices` 表）为准。
+> - `temperature`、`vibration`、`current` 仅支持上限阈值（对应 `devices.temp_threshold`/`vibration_threshold`/`current_threshold`），不允许设置下限 `min_threshold`；`rpm` 支持 `min_threshold`（`rpm_min_threshold`）与 `max_threshold`（`rpm_max_threshold`）。
+> - `PATCH /api/devices/{device_id}` 与 `PATCH /api/devices/{device_id}/metrics/{builtin}` 在同一 SQLite `BEGIN IMMEDIATE` 写事务内双向原子同步 `devices` 表与已物化的 `device_metrics` 内置行，杜绝双源漂移。

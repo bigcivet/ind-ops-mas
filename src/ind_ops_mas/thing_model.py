@@ -162,12 +162,15 @@ def is_valid_extra_metric_key(key: Any) -> bool:
 
 
 def coerce_finite_metric_number(value: Any) -> float | None:
-    """Convert int/float (excluding bool and NaN/Inf) to a finite float, or return None."""
+    """Convert int/float (excluding bool and NaN/Inf/overflow) to a finite float, or return None."""
     if isinstance(value, bool):
         return None
     if not isinstance(value, (int, float)):
         return None
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError):
+        return None
     if not math.isfinite(numeric):
         return None
     return numeric

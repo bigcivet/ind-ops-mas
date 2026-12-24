@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from ind_ops_mas.contracts.common import (
@@ -32,6 +33,7 @@ from ind_ops_mas.contracts.mqtt import (
     parse_mqtt_topic,
 )
 from ind_ops_mas.db.models import Alert, Device, DeviceMetric, TelemetryRecord
+from ind_ops_mas.db.session import begin_sqlite_immediate_if_needed
 from ind_ops_mas.thing_model import (
     BUILTIN_METRIC_KEYS,
     MAX_CUSTOM_METRICS_PER_DEVICE,
@@ -404,6 +406,7 @@ class MqttTelemetryIngestor:
                 "call ingest_message(session, ...) instead."
             )
         with self._session_factory() as session:
+            begin_sqlite_immediate_if_needed(session)
             result = self.ingest_message(
                 session,
                 topic,
@@ -741,6 +744,7 @@ class MqttTelemetryIngestor:
         allow_cross_protocol: bool = False,
         evaluated_core_metrics: set[str] | None = None,
     ) -> MqttIngestResult:
+        begin_sqlite_immediate_if_needed(session)
         device = self._get_registered_device(session, payload.device_id)
         if not allow_cross_protocol:
             self._enforce_mqtt_protocol(device, channel=MqttChannel.TELEMETRY)
@@ -809,7 +813,7 @@ class MqttTelemetryIngestor:
                 metric_row.updated_at = payload.ts
                 persisted_extra[raw_key] = num_val
             elif non_builtin_count < MAX_CUSTOM_METRICS_PER_DEVICE:
-                metric_row = DeviceMetric(
+                new_metric_row = DeviceMetric(
                     device_id=device.device_id,
                     metric_key=raw_key,
                     display_name=default_display_name_for_metric(raw_key),
@@ -825,10 +829,38 @@ class MqttTelemetryIngestor:
                     created_at=payload.ts,
                     updated_at=payload.ts,
                 )
-                session.add(metric_row)
-                metrics_by_key[raw_key] = metric_row
-                non_builtin_count += 1
-                persisted_extra[raw_key] = num_val
+                try:
+                    with session.begin_nested():
+                        session.add(new_metric_row)
+                        session.flush()
+                    metric_row = new_metric_row
+                    metrics_by_key[raw_key] = metric_row
+                    non_builtin_count += 1
+                    persisted_extra[raw_key] = num_val
+                except IntegrityError:
+                    metric_row = session.scalar(
+                        select(DeviceMetric).where(
+                            DeviceMetric.device_id == device.device_id,
+                            DeviceMetric.metric_key == raw_key,
+                        )
+                    )
+                    non_builtin_count = int(
+                        session.scalar(
+                            select(func.count(DeviceMetric.id)).where(
+                                DeviceMetric.device_id == device.device_id,
+                                DeviceMetric.source != "builtin",
+                            )
+                        )
+                        or 0
+                    )
+                    if metric_row is not None:
+                        metric_row.last_value = num_val
+                        metric_row.last_seen_at = payload.ts
+                        metric_row.updated_at = payload.ts
+                        metrics_by_key[raw_key] = metric_row
+                        persisted_extra[raw_key] = num_val
+                    else:
+                        continue
             else:
                 if not cap_warned:
                     logger.warning(

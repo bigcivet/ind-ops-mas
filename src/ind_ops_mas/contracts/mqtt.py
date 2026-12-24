@@ -112,6 +112,15 @@ class TelemetryPayload(BaseModel):
         description="Sanitized finite numeric extension metrics for thing-model telemetry.",
     )
 
+    @field_validator("temperature", "vibration", "current", "rpm", "health_score", mode="before")
+    @classmethod
+    def _reject_bool_core_metrics(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Core telemetry metric must be a numeric value, not boolean."
+            )
+        return value
+
     @field_validator("extra", mode="before")
     @classmethod
     def _coerce_none_extra(cls, value: object) -> object:

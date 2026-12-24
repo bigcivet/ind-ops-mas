@@ -6,7 +6,7 @@ import math
 from datetime import datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from ind_ops_mas.contracts.agents import (
     MAX_AGENT_STEPS,
@@ -43,6 +43,8 @@ from ind_ops_mas.thing_model import (
 USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
 MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
 MCP_SERVER_NAME_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9_-]{1,63}$"
+MAX_HTTP_TELEMETRY_BODY_BYTES: Final[int] = 65_536
+MAX_HTTP_TELEMETRY_EXTRA_KEYS: Final[int] = 128
 DeviceProtocol = Literal["mqtt", "http"]
 McpTransportType = Literal["streamable_http", "http_jsonrpc", "sse"]
 McpPermissionMode = Literal["read_only", "hitl_write"]
@@ -666,6 +668,7 @@ class HttpTelemetryIngestRequest(BaseModel):
     timestamp: datetime | None = None
     status_hint: DeviceStatus | None = None
     extra: dict[str, Any] | None = None
+    _cached_extra_metrics: dict[str, float] | None = PrivateAttr(default=None)
 
     @field_validator("temperature", "vibration", "current", "rpm", mode="before")
     @classmethod
@@ -674,20 +677,53 @@ class HttpTelemetryIngestRequest(BaseModel):
             raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
                 "Core telemetry metric must be a finite number, not a boolean."
             )
+        if isinstance(value, int):
+            try:
+                num = float(value)
+            except (OverflowError, ValueError) as exc:
+                raise ValueError("Core telemetry metric must be a finite number.") from exc
+            if not math.isfinite(num):
+                raise ValueError("Core telemetry metric must be a finite number.")
         return value
 
     @model_validator(mode="after")
     def _validate_metrics_presence_and_finiteness(self) -> HttpTelemetryIngestRequest:
+        total_extra_keys = (len(self.extra) if isinstance(self.extra, dict) else 0) + (
+            len(self.model_extra) if isinstance(self.model_extra, dict) else 0
+        )
+        if total_extra_keys > MAX_HTTP_TELEMETRY_EXTRA_KEYS:
+            raise ValueError(
+                f"Telemetry payload exceeds maximum allowed extension keys ({MAX_HTTP_TELEMETRY_EXTRA_KEYS})."
+            )
+
         for container in (self.extra, self.model_extra):
             if isinstance(container, dict):
                 for val in container.values():
-                    if isinstance(val, float) and not math.isfinite(val):
-                        raise ValueError("Telemetry extension metric values must be finite numbers.")
+                    if isinstance(val, bool):
+                        continue
+                    if isinstance(val, float):
+                        if not math.isfinite(val):
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            )
+                    elif isinstance(val, int):
+                        try:
+                            num = float(val)
+                        except (OverflowError, ValueError) as exc:
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            ) from exc
+                        if not math.isfinite(num):
+                            raise ValueError(
+                                "Telemetry extension metric values must be finite numbers."
+                            )
+
         has_core = any(
             getattr(self, field_name) is not None
             for field_name in ("temperature", "vibration", "current", "rpm")
         )
-        sanitized_extra = self.resolved_extra_metrics()
+        sanitized_extra = extract_extra_metrics(self.extra, top_level=self.model_extra)
+        self._cached_extra_metrics = sanitized_extra
         if not has_core and not sanitized_extra:
             raise ValueError(
                 "Telemetry payload must provide at least one core metric or valid numeric extra metric."
@@ -704,7 +740,12 @@ class HttpTelemetryIngestRequest(BaseModel):
 
     def resolved_extra_metrics(self) -> dict[str, float]:
         """Return sanitized finite numeric extension metrics merged from top-level and ``extra``."""
-        return extract_extra_metrics(self.extra, top_level=self.model_extra)
+        if self._cached_extra_metrics is None:
+            self._cached_extra_metrics = extract_extra_metrics(
+                self.extra,
+                top_level=self.model_extra,
+            )
+        return dict(self._cached_extra_metrics)
 
 
 class HttpTelemetryIngestResponse(BaseModel):
@@ -1229,6 +1270,8 @@ class DeviceMetricDeleteResponse(BaseModel):
 
 __all__ = [
     "API_ROUTES",
+    "MAX_HTTP_TELEMETRY_BODY_BYTES",
+    "MAX_HTTP_TELEMETRY_EXTRA_KEYS",
     "MCP_SERVER_NAME_PATTERN",
     "METRIC_KEY_PATTERN",
     "MQTT_TOPIC_PATTERN",

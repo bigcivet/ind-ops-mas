@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Path, Request, status
 from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ind_ops_mas.api.auth import resolve_auth_context
@@ -24,6 +25,7 @@ from ind_ops_mas.contracts.api import (
 )
 from ind_ops_mas.contracts.common import DEVICE_ID_PATTERN, utc_now
 from ind_ops_mas.db.models import AuditLog, Device, DeviceMetric, TelemetryRecord
+from ind_ops_mas.db.session import begin_sqlite_immediate_if_needed
 from ind_ops_mas.security import UserRole
 from ind_ops_mas.thing_model import (
     BUILTIN_METRIC_SPEC_BY_KEY,
@@ -112,7 +114,8 @@ def _build_builtin_item(
         last_ts = override.last_seen_at
 
     # Device threshold columns remain the single source of truth for core 4 metrics.
-    effective_min = dev_min if metric_key == "rpm" else (override.min_threshold if override else None)
+    # Core temperature/vibration/current only support upper-bound thresholds.
+    effective_min = dev_min if metric_key == "rpm" else None
     effective_max = dev_max
 
     return DeviceMetricItem(
@@ -273,6 +276,7 @@ def create_device_metric(
         )
 
     with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
         _require_device(session, device_id)
 
         existing = session.scalar(
@@ -327,8 +331,18 @@ def create_device_metric(
             created_at=now,
             updated_at=now,
         )
-        session.add(row)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(row)
+                session.flush()
+        except IntegrityError as exc:
+            session.rollback()
+            raise ApiServiceError(
+                409,
+                "CONFLICT",
+                f"设备 '{device_id}' 已存在指标 '{payload.metric_key}'。",
+                detail={"device_id": device_id, "metric_key": payload.metric_key},
+            ) from exc
 
         item = _row_to_metric_item(row)
         actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
@@ -345,7 +359,16 @@ def create_device_metric(
             t0=t0,
             created_at=now,
         )
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            raise ApiServiceError(
+                409,
+                "CONFLICT",
+                f"设备 '{device_id}' 已存在指标 '{payload.metric_key}'。",
+                detail={"device_id": device_id, "metric_key": payload.metric_key},
+            ) from exc
         return item
 
 
@@ -368,6 +391,7 @@ def update_device_metric(
     fields_set = payload.model_fields_set
 
     with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
         device = _require_device(session, device_id)
         now = utc_now()
         actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
@@ -406,6 +430,18 @@ def update_device_metric(
 
             # Core threshold constraints & synchronization with Device table (single source of truth)
             if clean_key in ("temperature", "vibration", "current"):
+                if "min_threshold" in fields_set and payload.min_threshold is not None:
+                    raise ApiServiceError(
+                        422,
+                        "VALIDATION_ERROR",
+                        f"内置核心指标 '{clean_key}' 仅支持上限阈值，不支持设置下限阈值 min_threshold。",
+                        detail={
+                            "device_id": device_id,
+                            "metric_key": clean_key,
+                            "field": "min_threshold",
+                        },
+                    )
+                next_min = None
                 if "max_threshold" in fields_set:
                     if next_max is None:
                         raise ApiServiceError(
@@ -422,13 +458,6 @@ def update_device_metric(
                             f"内置指标 '{clean_key}' 上限阈值必须在 (0, {upper_limit}] 范围内。",
                             detail={"metric_key": clean_key, "max_threshold": next_max},
                         )
-                if next_min is not None and next_max is not None and next_min >= next_max:
-                    raise ApiServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "min_threshold must be strictly less than max_threshold.",
-                        detail={"min_threshold": next_min, "max_threshold": next_max},
-                    )
             else:  # rpm
                 if next_min is not None and (next_min < 0.0 or next_min > 30000.0):
                     raise ApiServiceError(
@@ -475,7 +504,7 @@ def update_device_metric(
                 device.updated_at = now
 
             if override is None:
-                override = DeviceMetric(
+                candidate_override = DeviceMetric(
                     device_id=device_id,
                     metric_key=clean_key,
                     display_name=(
@@ -497,16 +526,40 @@ def update_device_metric(
                     created_at=now,
                     updated_at=now,
                 )
-                session.add(override)
+                try:
+                    with session.begin_nested():
+                        session.add(candidate_override)
+                        session.flush()
+                    override = candidate_override
+                except IntegrityError:
+                    override = session.scalar(
+                        select(DeviceMetric).where(
+                            DeviceMetric.device_id == device_id,
+                            DeviceMetric.metric_key == clean_key,
+                        )
+                    )
+                    if override is None:
+                        raise
+                    if payload.display_name is not None:
+                        override.display_name = payload.display_name
+                    if payload.unit is not None:
+                        override.unit = payload.unit
+                    override.min_threshold = next_min
+                    override.max_threshold = next_max
+                    if payload.precision is not None:
+                        override.precision = payload.precision
+                    if payload.visible is not None:
+                        override.visible = payload.visible
+                    if payload.sort_order is not None:
+                        override.sort_order = payload.sort_order
+                    override.updated_at = now
             else:
                 if payload.display_name is not None:
                     override.display_name = payload.display_name
                 if payload.unit is not None:
                     override.unit = payload.unit
-                if "min_threshold" in fields_set:
-                    override.min_threshold = next_min
-                if "max_threshold" in fields_set:
-                    override.max_threshold = next_max
+                override.min_threshold = next_min
+                override.max_threshold = next_max
                 if payload.precision is not None:
                     override.precision = payload.precision
                 if payload.visible is not None:
@@ -622,6 +675,7 @@ def delete_device_metric(
     clean_key = _validate_path_metric_key(metric_key)
 
     with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
         _require_device(session, device_id)
 
         if clean_key in BUILTIN_METRIC_SPEC_BY_KEY:

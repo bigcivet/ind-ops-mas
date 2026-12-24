@@ -7,10 +7,12 @@ import math
 import socket
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import func, inspect, select, text
 
 from ind_ops_mas.api import create_app
@@ -26,6 +28,7 @@ from ind_ops_mas.contracts import (
     HttpTelemetryIngestResponse,
     LoginResponse,
     SqlGuardrailError,
+    TelemetryPayload,
 )
 from ind_ops_mas.db import (
     Alert,
@@ -37,7 +40,7 @@ from ind_ops_mas.db import (
     init_db,
 )
 from ind_ops_mas.mcp_servers import TelemetryMcpService, execute_readonly_sql
-from ind_ops_mas.mqtt import SimpleMqttClient
+from ind_ops_mas.mqtt import MqttTelemetryIngestor, SimpleMqttClient
 from ind_ops_mas.thing_model import MAX_CUSTOM_METRICS_PER_DEVICE
 
 
@@ -996,3 +999,497 @@ def test_operator_bearer_blocked_on_metrics_write_even_when_auth_required_false(
         )
         assert r.status_code == 403
         assert ApiErrorResponse.model_validate(r.json()).error_code == "FORBIDDEN"
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #21 Red-Team Review Regression Suite (P0-1~3, P1-1~3, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_concurrent_discovery_cap_and_metrics_crud_zero_500(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "thing_model_concurrency.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+
+        dev_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "race-dev-01",
+                "name": "并发竞态压测节点",
+                "line_id": "line-a",
+                "device_type": "hydraulic_pump",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+            headers=admin_hdrs,
+        )
+        assert dev_resp.status_code == 201
+        tok = dev_resp.json()["ingest_token"]
+
+        # 1. Concurrent same-key HTTP auto-discovery: 8 threads -> all 200, 0 x 500, exactly 1 row
+        def _push_same_key(idx: int) -> int:
+            r = client.post(
+                "/api/ingest/http/race-dev-01",
+                json={
+                    "temperature": 55.0,
+                    "vibration": 2.0,
+                    "current": 15.0,
+                    "rpm": 1750.0,
+                    "extra": {"concurrent_oil_p": 10.0 + idx * 0.1},
+                },
+                headers={"X-Device-Token": tok},
+            )
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            same_statuses = list(pool.map(_push_same_key, range(8)))
+        assert all(code == 200 for code in same_statuses), same_statuses
+
+        # 2. Boundary 23/24 + 6 threads pushing distinct new keys -> DB count strictly <= 24 (== 24)
+        seed_22 = {f"cap_seed_{i:02d}": float(i) for i in range(22)}
+        r_seed = client.post(
+            "/api/ingest/http/race-dev-01",
+            json={"extra": seed_22},
+            headers={"X-Device-Token": tok},
+        )
+        assert r_seed.status_code == 200
+
+        with app.state.runtime.session_factory() as session:
+            cnt_before = session.scalar(
+                select(func.count(DeviceMetric.id)).where(
+                    DeviceMetric.device_id == "race-dev-01",
+                    DeviceMetric.source != "builtin",
+                )
+            )
+            assert cnt_before == 23
+
+        def _push_distinct_key(idx: int) -> int:
+            r = client.post(
+                "/api/ingest/http/race-dev-01",
+                json={"extra": {f"race_extra_{idx}": float(idx) + 1.0}},
+                headers={"X-Device-Token": tok},
+            )
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            distinct_statuses = list(pool.map(_push_distinct_key, range(6)))
+        assert all(code == 200 for code in distinct_statuses), distinct_statuses
+
+        with app.state.runtime.session_factory() as session:
+            cnt_after = session.scalar(
+                select(func.count(DeviceMetric.id)).where(
+                    DeviceMetric.device_id == "race-dev-01",
+                    DeviceMetric.source != "builtin",
+                )
+            )
+            assert cnt_after == MAX_CUSTOM_METRICS_PER_DEVICE == 24
+
+        # 3. Concurrent POST /metrics with same key on cnc-01 -> exactly 1x 201 + rest 409, zero 500
+        def _post_same_metric(_idx: int) -> int:
+            r = client.post(
+                "/api/devices/cnc-01/metrics",
+                json={"metric_key": "race_custom_m", "display_name": "并发指标"},
+                headers=admin_hdrs,
+            )
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            post_statuses = list(pool.map(_post_same_metric, range(6)))
+        assert post_statuses.count(201) == 1, post_statuses
+        assert post_statuses.count(409) == 5, post_statuses
+
+        # 4. Concurrent first-time PATCH on builtin metric -> all 200, zero 500, single DB row
+        def _patch_builtin_first(idx: int) -> int:
+            r = client.patch(
+                "/api/devices/cnc-01/metrics/temperature",
+                json={"display_name": f"主轴温度-{idx}", "max_threshold": 78.0 + idx * 0.1},
+                headers=admin_hdrs,
+            )
+            return r.status_code
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            patch_statuses = list(pool.map(_patch_builtin_first, range(6)))
+        assert all(code == 200 for code in patch_statuses), patch_statuses
+
+        with app.state.runtime.session_factory() as session:
+            temp_rows = list(
+                session.scalars(
+                    select(DeviceMetric).where(
+                        DeviceMetric.device_id == "cnc-01",
+                        DeviceMetric.metric_key == "temperature",
+                    )
+                ).all()
+            )
+            assert len(temp_rows) == 1
+
+
+def test_p0_2_huge_json_integer_overflow_guard_http_and_mqtt(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "thing_model_overflow.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        dev_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "ovf-dev-01",
+                "name": "超大整数红队测试设备",
+                "line_id": "line-a",
+                "device_type": "hydraulic_pump",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+        )
+        assert dev_resp.status_code == 201
+        tok = dev_resp.json()["ingest_token"]
+
+        huge_int_str = "1" + ("0" * 310)
+        # HTTP top-level, extra, and core field huge integer MUST all return 422 (zero 500)
+        for raw_json in (
+            f'{{"oil_pressure": {huge_int_str}}}',
+            f'{{"temperature": 55.0, "vibration": 2.0, "current": 12.0, "rpm": 1750.0, "extra": {{"oil_pressure": {huge_int_str}}}}}',
+            f'{{"temperature": {huge_int_str}, "vibration": 2.0, "current": 12.0, "rpm": 1750.0}}',
+        ):
+            r = client.post(
+                "/api/ingest/http/ovf-dev-01",
+                content=raw_json.encode("utf-8"),
+                headers={"X-Device-Token": tok, "Content-Type": "application/json"},
+            )
+            assert r.status_code == 422, f"Expected 422, got {r.status_code}: {r.text}"
+
+        # MQTT path safely ignores overflowed extra field while persisting valid fields cleanly
+        ingestor = MqttTelemetryIngestor(app.state.runtime.session_factory)
+        mqtt_raw = (
+            '{"temperature": 60.0, "vibration": 2.1, "current": 18.0, "rpm": 3000.0, '
+            f'"huge_top": {huge_int_str}, '
+            f'"extra": {{"oil_pressure": 14.5, "huge_nested": {huge_int_str}}}}}'
+        )
+        res = ingestor.ingest_to_db("factory/line-a/cnc-01/telemetry", mqtt_raw)
+        assert res.telemetry_record_id is not None
+
+        tel = client.get("/api/devices/cnc-01/telemetry", params={"limit": 5}).json()
+        latest_extra = tel["records"][-1]["extra"]
+        assert latest_extra == {"oil_pressure": 14.5}
+
+        metrics = DeviceMetricListResponse.model_validate(
+            client.get("/api/devices/cnc-01/metrics").json()
+        )
+        keys = {m.metric_key for m in metrics.items}
+        assert "oil_pressure" in keys
+        assert "huge_top" not in keys
+        assert "huge_nested" not in keys
+
+
+def test_p0_3_and_p1_3_bidirectional_threshold_sync_and_core_min_rejection(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "thing_model_sync.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+
+        # P1-3: Core 3 metrics (temperature/vibration/current) reject non-null min_threshold -> 422
+        for core_key in ("temperature", "vibration", "current"):
+            r_min = client.patch(
+                f"/api/devices/cnc-01/metrics/{core_key}",
+                json={"min_threshold": 10.0},
+                headers=admin_hdrs,
+            )
+            assert r_min.status_code == 422, f"Expected 422 for {core_key} min_threshold"
+            assert ApiErrorResponse.model_validate(r_min.json()).error_code == "VALIDATION_ERROR"
+
+        # Materialize all 4 builtin rows via PATCH /metrics/{builtin}
+        assert (
+            client.patch(
+                "/api/devices/cnc-01/metrics/temperature",
+                json={"max_threshold": 77.0, "display_name": "主轴温度"},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/api/devices/cnc-01/metrics/vibration",
+                json={"max_threshold": 6.5},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/api/devices/cnc-01/metrics/current",
+                json={"max_threshold": 39.0},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.patch(
+                "/api/devices/cnc-01/metrics/rpm",
+                json={"min_threshold": 1100.0, "max_threshold": 3600.0},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
+        )
+
+        # P0-3: Now update all 5 thresholds via PATCH /api/devices/cnc-01
+        dev_patch = client.patch(
+            "/api/devices/cnc-01",
+            json={
+                "temp_threshold": 65.0,
+                "vibration_threshold": 5.2,
+                "current_threshold": 31.5,
+                "rpm_min_threshold": 900.0,
+                "rpm_max_threshold": 4100.0,
+            },
+            headers=admin_hdrs,
+        )
+        assert dev_patch.status_code == 200, dev_patch.text
+
+        # Verify 3-way consistency: devices table, physical device_metrics rows, and GET /metrics
+        with app.state.runtime.session_factory() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            assert dev is not None
+            assert dev.temp_threshold == 65.0
+            assert dev.vibration_threshold == 5.2
+            assert dev.current_threshold == 31.5
+            assert dev.rpm_min_threshold == 900.0
+            assert dev.rpm_max_threshold == 4100.0
+
+            rows = {
+                row.metric_key: row
+                for row in session.scalars(
+                    select(DeviceMetric).where(DeviceMetric.device_id == "cnc-01")
+                ).all()
+            }
+            assert rows["temperature"].max_threshold == 65.0
+            assert rows["temperature"].min_threshold is None
+            assert rows["vibration"].max_threshold == 5.2
+            assert rows["vibration"].min_threshold is None
+            assert rows["current"].max_threshold == 31.5
+            assert rows["current"].min_threshold is None
+            assert rows["rpm"].min_threshold == 900.0
+            assert rows["rpm"].max_threshold == 4100.0
+
+        metrics_list = DeviceMetricListResponse.model_validate(
+            client.get("/api/devices/cnc-01/metrics", headers=admin_hdrs).json()
+        )
+        m_map = {m.metric_key: m for m in metrics_list.items}
+        assert m_map["temperature"].max_threshold == 65.0
+        assert m_map["temperature"].min_threshold is None
+        assert m_map["vibration"].max_threshold == 5.2
+        assert m_map["current"].max_threshold == 31.5
+        assert m_map["rpm"].min_threshold == 900.0
+        assert m_map["rpm"].max_threshold == 4100.0
+
+        # Subsequent PATCH /metrics/temperature with {"visible": false} succeeds (zero 422 deadlock)
+        hide_temp = client.patch(
+            "/api/devices/cnc-01/metrics/temperature",
+            json={"visible": False},
+            headers=admin_hdrs,
+        )
+        assert hide_temp.status_code == 200, hide_temp.text
+        assert hide_temp.json()["visible"] is False
+
+
+def test_p1_1_mqtt_telemetry_payload_rejects_python_bool(tmp_path: Path) -> None:
+    for field_name in ("temperature", "vibration", "current", "rpm", "health_score"):
+        base = {
+            "device_id": "cnc-01",
+            "line_id": "line-a",
+            "temperature": 60.0,
+            "vibration": 2.0,
+            "current": 20.0,
+            "rpm": 2800.0,
+            "health_score": 95.0,
+            field_name: True,
+        }
+        with pytest.raises(ValidationError):
+            TelemetryPayload(**base)
+
+    engine = init_db(_sqlite_url(tmp_path / "mqtt_bool.db"))
+    try:
+        sf = get_session_factory(engine)
+        ingestor = MqttTelemetryIngestor(sf)
+        with pytest.raises(ValidationError):
+            ingestor.ingest_to_db(
+                "factory/line-a/cnc-01/telemetry",
+                json.dumps(
+                    {
+                        "temperature": True,
+                        "vibration": 2.0,
+                        "current": 20.0,
+                        "rpm": 2800.0,
+                    }
+                ),
+            )
+    finally:
+        engine.dispose()
+
+
+def test_p1_2_pure_custom_sensor_no_false_positive_rpm_drop_while_real_stall_detected(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "thing_model_pure_sensor.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        # 1. Pure custom sensor device (never reports core 4 metrics)
+        pure_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "pure-sensor-01",
+                "name": "纯扩展油压传感器 01",
+                "line_id": "line-a",
+                "device_type": "hydraulic_pump",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+        )
+        assert pure_resp.status_code == 201
+        pure_tok = pure_resp.json()["ingest_token"]
+
+        assert (
+            client.post(
+                "/api/devices/pure-sensor-01/metrics",
+                json={
+                    "metric_key": "oil_pressure",
+                    "display_name": "液压油压",
+                    "unit": "MPa",
+                    "min_threshold": 2.0,
+                    "max_threshold": 6.0,
+                },
+            ).status_code
+            == 201
+        )
+
+        # Push normal custom-only frame {"oil_pressure": 4.0}
+        r_ok = client.post(
+            "/api/ingest/http/pure-sensor-01",
+            json={"oil_pressure": 4.0},
+            headers={"X-Device-Token": pure_tok},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["is_anomaly"] is False
+
+        mcp_svc = TelemetryMcpService(app.state.runtime.session_factory)
+        det_ok = mcp_svc.detect_device_anomaly({"device_id": "pure-sensor-01"})
+        assert det_ok.is_anomaly is False
+        assert det_ok.severity == AlertSeverity.INFO
+        assert det_ok.health_score == 100.0
+        rpm_f = next(f for f in det_ok.findings if f.metric == "rpm")
+        assert rpm_f.exceeded is False
+
+        # Push breached custom-only frame {"oil_pressure": 7.5} -> detected accurately
+        r_hi = client.post(
+            "/api/ingest/http/pure-sensor-01",
+            json={"oil_pressure": 7.5},
+            headers={"X-Device-Token": pure_tok},
+        )
+        assert r_hi.status_code == 200
+        assert r_hi.json()["is_anomaly"] is True
+
+        det_hi = mcp_svc.detect_device_anomaly({"device_id": "pure-sensor-01"})
+        assert det_hi.is_anomaly is True
+        oil_f = next(f for f in det_hi.findings if f.metric == "oil_pressure")
+        assert oil_f.exceeded is True
+
+        # 2. Real device with genuine stall (temperature=52.0, vibration=1.2, current=5.0, rpm=0.0)
+        # MUST still trigger critical rpm_drop!
+        stall_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "real-motor-01",
+                "name": "真实主驱电机 01",
+                "line_id": "line-a",
+                "device_type": "induction_motor",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+        )
+        assert stall_resp.status_code == 201
+        stall_tok = stall_resp.json()["ingest_token"]
+
+        r_stall = client.post(
+            "/api/ingest/http/real-motor-01",
+            json={"temperature": 52.0, "vibration": 1.2, "current": 5.0, "rpm": 0.0},
+            headers={"X-Device-Token": stall_tok},
+        )
+        assert r_stall.status_code == 200
+        assert r_stall.json()["is_anomaly"] is True
+
+        det_stall = mcp_svc.detect_device_anomaly({"device_id": "real-motor-01"})
+        assert det_stall.is_anomaly is True
+        assert det_stall.severity == AlertSeverity.CRITICAL
+        stall_rpm_f = next(f for f in det_stall.findings if f.metric == "rpm")
+        assert stall_rpm_f.exceeded is True
+
+
+def test_p2_1_http_ingest_body_size_413_and_key_count_422(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "thing_model_limits.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        dev_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "limit-dev-01",
+                "name": "载荷上限测试节点",
+                "line_id": "line-a",
+                "device_type": "edge_sensor",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+        )
+        assert dev_resp.status_code == 201
+        tok = dev_resp.json()["ingest_token"]
+
+        # > 64 KiB body -> 413 PAYLOAD_TOO_LARGE
+        oversized_payload = json.dumps(
+            {
+                "temperature": 50.0,
+                "vibration": 1.0,
+                "current": 10.0,
+                "rpm": 1200.0,
+                "extra": {"padding_text": "A" * 70_000},
+            }
+        ).encode("utf-8")
+        assert len(oversized_payload) > 65_536
+        r_big = client.post(
+            "/api/ingest/http/limit-dev-01",
+            content=oversized_payload,
+            headers={"X-Device-Token": tok, "Content-Type": "application/json"},
+        )
+        assert r_big.status_code == 413, r_big.text
+        assert ApiErrorResponse.model_validate(r_big.json()).error_code == "PAYLOAD_TOO_LARGE"
+
+        # > 128 extension keys (well under 64 KiB) -> 422 VALIDATION_ERROR
+        too_many_keys = {f"k_{i:03d}": float(i) for i in range(130)}
+        r_keys = client.post(
+            "/api/ingest/http/limit-dev-01",
+            json={
+                "temperature": 50.0,
+                "vibration": 1.0,
+                "current": 10.0,
+                "rpm": 1200.0,
+                "extra": too_many_keys,
+            },
+            headers={"X-Device-Token": tok},
+        )
+        assert r_keys.status_code == 422, r_keys.text
+        assert ApiErrorResponse.model_validate(r_keys.json()).error_code == "VALIDATION_ERROR"

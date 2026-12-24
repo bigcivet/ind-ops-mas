@@ -37,7 +37,7 @@ from ind_ops_mas.mqtt.ingestor import (
     CustomMetricReading,
     compute_health_and_anomaly,
 )
-from ind_ops_mas.thing_model import parse_extra_json
+from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS, parse_extra_json
 
 _ALLOWED_AUTHORIZER_ACTIONS: Final[frozenset[int]] = frozenset(
     {
@@ -334,16 +334,17 @@ class TelemetryMcpService:
                     .limit(req.window_size)
                 ).all()
             )
-            custom_metric_rows = list(
+            all_metric_rows = list(
                 session.scalars(
                     select(DeviceMetric)
-                    .where(
-                        DeviceMetric.device_id == req.device_id,
-                        DeviceMetric.source != "builtin",
-                    )
+                    .where(DeviceMetric.device_id == req.device_id)
                     .order_by(DeviceMetric.sort_order.asc(), DeviceMetric.metric_key.asc())
                 ).all()
             )
+            builtin_overrides = {
+                row.metric_key: row for row in all_metric_rows if row.source == "builtin"
+            }
+            custom_metric_rows = [row for row in all_metric_rows if row.source != "builtin"]
 
         nominal_rpm = DEFAULT_NOMINAL_RPM_BY_TYPE.get(device.device_type, 1500.0)
         min_rpm = (
@@ -393,6 +394,27 @@ class TelemetryMcpService:
                     )
                 )
 
+        is_pure_custom_frame = (
+            len(latest_extra) > 0
+            and latest.temperature == 0.0
+            and latest.vibration == 0.0
+            and latest.current == 0.0
+            and latest.rpm == 0.0
+        )
+        if is_pure_custom_frame:
+            evaluated_core_metrics: frozenset[str] = frozenset()
+        else:
+            active_core = set(BUILTIN_METRIC_KEYS)
+            for core_key in BUILTIN_METRIC_KEYS:
+                override = builtin_overrides.get(core_key)
+                if (
+                    override is not None
+                    and not override.visible
+                    and getattr(latest, core_key, None) == 0.0
+                ):
+                    active_core.discard(core_key)
+            evaluated_core_metrics = frozenset(active_core)
+
         assessment = compute_health_and_anomaly(
             temperature=latest.temperature,
             vibration=latest.vibration,
@@ -406,8 +428,11 @@ class TelemetryMcpService:
             rpm_max_threshold=device.rpm_max_threshold,
             device_status=device.status,
             custom_metrics=custom_readings,
+            evaluated_core_metrics=evaluated_core_metrics,
         )
-        iso_score, stat_deviations = _compute_isolation_anomaly_score(rows)
+        iso_score, stat_deviations = (
+            (0.0, []) if is_pure_custom_frame else _compute_isolation_anomaly_score(rows)
+        )
 
         rpm_breached = any(b.metric_name == "rpm" for b in assessment.breaches)
         findings = [
@@ -415,7 +440,10 @@ class TelemetryMcpService:
                 metric="temperature",
                 current_value=round(latest.temperature, 2),
                 threshold=round(device.temp_threshold, 2),
-                exceeded=latest.temperature > device.temp_threshold,
+                exceeded=(
+                    "temperature" in evaluated_core_metrics
+                    and latest.temperature > device.temp_threshold
+                ),
                 display_name="温度",
                 unit="°C",
             ),
@@ -423,7 +451,10 @@ class TelemetryMcpService:
                 metric="vibration",
                 current_value=round(latest.vibration, 3),
                 threshold=round(device.vibration_threshold, 3),
-                exceeded=latest.vibration > device.vibration_threshold,
+                exceeded=(
+                    "vibration" in evaluated_core_metrics
+                    and latest.vibration > device.vibration_threshold
+                ),
                 display_name="振动",
                 unit="mm/s",
             ),
@@ -431,7 +462,10 @@ class TelemetryMcpService:
                 metric="current",
                 current_value=round(latest.current, 2),
                 threshold=round(device.current_threshold, 2),
-                exceeded=latest.current > device.current_threshold,
+                exceeded=(
+                    "current" in evaluated_core_metrics
+                    and latest.current > device.current_threshold
+                ),
                 display_name="电流",
                 unit="A",
             ),

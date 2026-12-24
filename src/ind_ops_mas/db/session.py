@@ -289,9 +289,25 @@ def init_db(db_url: str | None = None, *, echo: bool = False) -> Engine:
     return engine
 
 
+def begin_sqlite_immediate_if_needed(session: Session) -> None:
+    """Serialize SQLite write transactions early to prevent TOCTOU races and busy deadlocks."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    conn = session.connection()
+    dbapi_conn = getattr(conn.connection, "dbapi_connection", conn.connection)
+    if not getattr(dbapi_conn, "in_transaction", False):
+        session.execute(text("BEGIN IMMEDIATE"))
+
+
 def get_session_factory(engine: Engine) -> sessionmaker[Session]:
     """Build a configured SQLAlchemy 2.0 sessionmaker bound to the given engine."""
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
 
 
-__all__ = ["create_db_engine", "get_session_factory", "init_db"]
+__all__ = [
+    "begin_sqlite_immediate_if_needed",
+    "create_db_engine",
+    "get_session_factory",
+    "init_db",
+]

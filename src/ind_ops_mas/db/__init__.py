@@ -28,7 +28,12 @@ from ind_ops_mas.db.seed import (
     seed_production_lines,
     seed_sample_devices,
 )
-from ind_ops_mas.db.session import create_db_engine, get_session_factory, init_db
+from ind_ops_mas.db.session import (
+    begin_sqlite_immediate_if_needed,
+    create_db_engine,
+    get_session_factory,
+    init_db,
+)
 
 __all__ = [
     "SAMPLE_DEVICES",
@@ -50,6 +55,7 @@ __all__ = [
     "User",
     "UserSession",
     "Workorder",
+    "begin_sqlite_immediate_if_needed",
     "create_db_engine",
     "get_session_factory",
     "init_db",
