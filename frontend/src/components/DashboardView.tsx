@@ -1439,7 +1439,7 @@ export function DashboardView({
                     className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
                   >
                     <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                    <span>物模型指标配置</span>
+                    <span>{userRole === "admin" ? "物模型指标配置" : "查看物模型指标"}</span>
                   </button>
                 )}
 

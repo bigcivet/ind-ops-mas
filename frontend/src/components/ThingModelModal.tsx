@@ -101,14 +101,40 @@ export function ThingModelModal({
   const [savingEditKey, setSavingEditKey] = useState<string | null>(null);
 
   // Inline visibility toggle & two-step delete state
-  const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [togglingKeys, setTogglingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
 
   const loadAbortRef = useRef<AbortController | null>(null);
+  const mutationControllersRef = useRef<Set<AbortController>>(new Set());
+  const togglingKeysRef = useRef<Set<string>>(new Set());
   const activeDeviceIdRef = useRef<string | null>(null);
 
+  const deviceId = device?.device_id ?? null;
+
+  const abortAllRequests = useCallback(() => {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    for (const controller of mutationControllersRef.current) {
+      controller.abort();
+    }
+    mutationControllersRef.current.clear();
+  }, []);
+
+  const registerMutationController = useCallback(() => {
+    const controller = new AbortController();
+    mutationControllersRef.current.add(controller);
+    return controller;
+  }, []);
+
+  const releaseMutationController = useCallback((controller: AbortController) => {
+    mutationControllersRef.current.delete(controller);
+  }, []);
+
   const resetFormStates = useCallback(() => {
+    setLoading(false);
+    setRefreshing(false);
+    setErrorMsg(null);
     setCreateOpen(false);
     setNewKey("");
     setNewName("");
@@ -122,13 +148,25 @@ export function ThingModelModal({
     setEditingKey(null);
     setEditError(null);
     setSavingEditKey(null);
-    setTogglingKey(null);
+    togglingKeysRef.current.clear();
+    setTogglingKeys(new Set());
     setConfirmDeleteKey(null);
     setDeletingKey(null);
   }, []);
 
+  const requestClose = useCallback(
+    (afterClose?: () => void) => {
+      abortAllRequests();
+      activeDeviceIdRef.current = null;
+      resetFormStates();
+      onOpenChange(false);
+      afterClose?.();
+    },
+    [abortAllRequests, onOpenChange, resetFormStates],
+  );
+
   const fetchMetrics = useCallback(
-    async (deviceId: string, manual = false) => {
+    async (targetDeviceId: string, manual = false) => {
       loadAbortRef.current?.abort();
       const controller = new AbortController();
       loadAbortRef.current = controller;
@@ -137,13 +175,21 @@ export function ThingModelModal({
       else setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await apiClient.getDeviceMetrics(deviceId, {
+        const res = await apiClient.getDeviceMetrics(targetDeviceId, {
           signal: controller.signal,
         });
-        if (controller.signal.aborted || activeDeviceIdRef.current !== deviceId) return;
+        if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+          return;
+        }
         setData(res);
       } catch (err) {
-        if (controller.signal.aborted || isAbortError(err)) return;
+        if (
+          controller.signal.aborted ||
+          isAbortError(err) ||
+          activeDeviceIdRef.current !== targetDeviceId
+        ) {
+          return;
+        }
         const msg =
           err instanceof ApiClientError
             ? `[${err.errorCode}] ${err.message}`
@@ -155,7 +201,7 @@ export function ThingModelModal({
         if (loadAbortRef.current === controller) {
           loadAbortRef.current = null;
         }
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && activeDeviceIdRef.current === targetDeviceId) {
           setLoading(false);
           setRefreshing(false);
         }
@@ -165,25 +211,25 @@ export function ThingModelModal({
   );
 
   useEffect(() => {
-    if (open && device) {
-      activeDeviceIdRef.current = device.device_id;
+    if (open && deviceId) {
+      abortAllRequests();
+      activeDeviceIdRef.current = deviceId;
       setData(null);
       resetFormStates();
-      void fetchMetrics(device.device_id, false);
+      void fetchMetrics(deviceId, false);
     } else {
-      loadAbortRef.current?.abort();
-      loadAbortRef.current = null;
+      abortAllRequests();
       activeDeviceIdRef.current = null;
       resetFormStates();
     }
-  }, [device, fetchMetrics, open, resetFormStates]);
+  }, [abortAllRequests, deviceId, fetchMetrics, open, resetFormStates]);
 
   useEffect(() => {
     return () => {
-      loadAbortRef.current?.abort();
-      loadAbortRef.current = null;
+      abortAllRequests();
+      activeDeviceIdRef.current = null;
     };
-  }, []);
+  }, [abortAllRequests]);
 
   const items = data?.items ?? [];
   const builtinItems = useMemo(() => items.filter((m) => m.is_builtin), [items]);
@@ -214,12 +260,22 @@ export function ThingModelModal({
   };
 
   const handleToggleVisible = async (item: DeviceMetricItem, nextVisible: boolean) => {
-    if (!isAdmin || !device || togglingKey === item.metric_key) return;
-    setTogglingKey(item.metric_key);
+    if (!isAdmin || !device || togglingKeysRef.current.has(item.metric_key)) return;
+    const targetDeviceId = device.device_id;
+    const metricKey = item.metric_key;
+    const controller = registerMutationController();
+    togglingKeysRef.current.add(metricKey);
+    setTogglingKeys(new Set(togglingKeysRef.current));
     try {
-      const updated = await apiClient.updateDeviceMetric(device.device_id, item.metric_key, {
-        visible: nextVisible,
-      });
+      const updated = await apiClient.updateDeviceMetric(
+        targetDeviceId,
+        metricKey,
+        { visible: nextVisible },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       setData((prev) =>
         prev
           ? {
@@ -235,22 +291,38 @@ export function ThingModelModal({
       );
       onMetricsChanged?.();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        activeDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       const msg =
         err instanceof ApiClientError
           ? `[${err.errorCode}] ${err.message}`
           : "切换指标显隐失败";
       toast.error(msg);
     } finally {
-      setTogglingKey(null);
+      releaseMutationController(controller);
+      if (
+        !controller.signal.aborted &&
+        activeDeviceIdRef.current === targetDeviceId &&
+        togglingKeysRef.current.delete(metricKey)
+      ) {
+        setTogglingKeys(new Set(togglingKeysRef.current));
+      }
     }
   };
 
   const handleSaveEdit = async (item: DeviceMetricItem) => {
     if (!isAdmin || !device || savingEditKey) return;
+    const targetDeviceId = device.device_id;
     const cleanName = editName.trim();
     const cleanUnit = editUnit.trim();
     const precisionNum = Number(editPrecision);
-    const sortOrderNum = Number(editSortOrder);
+    const trimmedSortOrder = editSortOrder.trim();
+    const sortOrderNum = Number(trimmedSortOrder);
 
     if (!cleanName || cleanName.length > 64) {
       setEditError("中文显示名不能为空，且不超过 64 个字符。");
@@ -264,8 +336,13 @@ export function ThingModelModal({
       setEditError("小数精度需为 0~3 的整数。");
       return;
     }
-    if (!Number.isInteger(sortOrderNum) || sortOrderNum < 0 || sortOrderNum > 10000) {
-      setEditError("排序权重需为 0~10000 的整数。");
+    if (
+      !trimmedSortOrder ||
+      !Number.isInteger(sortOrderNum) ||
+      sortOrderNum < 0 ||
+      sortOrderNum > 10000
+    ) {
+      setEditError("排序权重不能为空，且需为 0~10000 的整数。");
       return;
     }
 
@@ -313,14 +390,19 @@ export function ThingModelModal({
       ...(isUpperOnlyBuiltin ? {} : { min_threshold: parsedMin }),
     };
 
+    const controller = registerMutationController();
     setSavingEditKey(item.metric_key);
     setEditError(null);
     try {
       const updated = await apiClient.updateDeviceMetric(
-        device.device_id,
+        targetDeviceId,
         item.metric_key,
         payload,
+        { signal: controller.signal },
       );
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       const promoted = item.source === "discovered" && updated.source === "custom";
       setEditingKey(null);
       toast.success(
@@ -328,9 +410,19 @@ export function ThingModelModal({
           ? `已纳管「${updated.display_name}」并升级为自定义指标`
           : `已保存「${updated.display_name}」物模型配置`,
       );
-      await fetchMetrics(device.device_id, false);
+      await fetchMetrics(targetDeviceId, false);
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       onMetricsChanged?.();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        activeDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       const msg =
         err instanceof ApiClientError
           ? `[${err.errorCode}] ${err.message}`
@@ -340,12 +432,16 @@ export function ThingModelModal({
       setEditError(msg);
       toast.error(msg);
     } finally {
-      setSavingEditKey(null);
+      releaseMutationController(controller);
+      if (!controller.signal.aborted && activeDeviceIdRef.current === targetDeviceId) {
+        setSavingEditKey(null);
+      }
     }
   };
 
   const handleCreateMetric = async () => {
     if (!isAdmin || !device || creating) return;
+    const targetDeviceId = device.device_id;
     const keyCheck = validateClientMetricKey(newKey, { allowBuiltin: false });
     if (!keyCheck.ok) {
       setCreateError(keyCheck.error);
@@ -381,19 +477,27 @@ export function ThingModelModal({
       return;
     }
 
+    const controller = registerMutationController();
     setCreating(true);
     setCreateError(null);
     try {
-      const created = await apiClient.createDeviceMetric(device.device_id, {
-        metric_key: keyCheck.key,
-        display_name: cleanName,
-        unit: cleanUnit,
-        min_threshold: parsedMin,
-        max_threshold: parsedMax,
-        precision: precisionNum,
-        visible: newVisible,
-        sort_order: 100 + extensionCount * 10,
-      });
+      const created = await apiClient.createDeviceMetric(
+        targetDeviceId,
+        {
+          metric_key: keyCheck.key,
+          display_name: cleanName,
+          unit: cleanUnit,
+          min_threshold: parsedMin,
+          max_threshold: parsedMax,
+          precision: precisionNum,
+          visible: newVisible,
+          sort_order: 100 + extensionCount * 10,
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       toast.success(`已新增自定义指标「${created.display_name}」`, {
         description: `${created.metric_key} 已加入设备物模型与监控曲线。`,
       });
@@ -405,9 +509,19 @@ export function ThingModelModal({
       setNewMax("");
       setNewVisible(true);
       setCreateOpen(false);
-      await fetchMetrics(device.device_id, false);
+      await fetchMetrics(targetDeviceId, false);
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       onMetricsChanged?.();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        activeDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       const msg =
         err instanceof ApiClientError
           ? `[${err.errorCode}] ${err.message}`
@@ -417,28 +531,51 @@ export function ThingModelModal({
       setCreateError(msg);
       toast.error(msg);
     } finally {
-      setCreating(false);
+      releaseMutationController(controller);
+      if (!controller.signal.aborted && activeDeviceIdRef.current === targetDeviceId) {
+        setCreating(false);
+      }
     }
   };
 
   const handleDeleteMetric = async (item: DeviceMetricItem) => {
     if (!isAdmin || !device || deletingKey) return;
+    const targetDeviceId = device.device_id;
+    const controller = registerMutationController();
     setDeletingKey(item.metric_key);
     try {
-      await apiClient.deleteDeviceMetric(device.device_id, item.metric_key);
+      await apiClient.deleteDeviceMetric(targetDeviceId, item.metric_key, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       toast.success(`已删除扩展指标「${item.display_name}」`);
       setConfirmDeleteKey(null);
       if (editingKey === item.metric_key) setEditingKey(null);
-      await fetchMetrics(device.device_id, false);
+      await fetchMetrics(targetDeviceId, false);
+      if (controller.signal.aborted || activeDeviceIdRef.current !== targetDeviceId) {
+        return;
+      }
       onMetricsChanged?.();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        activeDeviceIdRef.current !== targetDeviceId
+      ) {
+        return;
+      }
       const msg =
         err instanceof ApiClientError
           ? `[${err.errorCode}] ${err.message}`
           : "删除扩展指标失败";
       toast.error(msg);
     } finally {
-      setDeletingKey(null);
+      releaseMutationController(controller);
+      if (!controller.signal.aborted && activeDeviceIdRef.current === targetDeviceId) {
+        setDeletingKey(null);
+      }
     }
   };
 
@@ -447,7 +584,7 @@ export function ThingModelModal({
     const isDeleting = deletingKey === item.metric_key;
     const isConfirmingDelete = confirmDeleteKey === item.metric_key;
     const isSaving = savingEditKey === item.metric_key;
-    const isToggling = togglingKey === item.metric_key;
+    const isToggling = togglingKeys.has(item.metric_key);
     const isUpperOnlyBuiltin = BUILTIN_UPPER_ONLY_KEYS.has(item.metric_key);
     const dec = clampPrecision(item.precision);
     const thresholdText = formatThresholdRangeText(
@@ -803,8 +940,11 @@ export function ThingModelModal({
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && (creating || savingEditKey || deletingKey)) return;
-        onOpenChange(nextOpen);
+        if (!nextOpen) {
+          requestClose();
+        } else {
+          onOpenChange(true);
+        }
       }}
     >
       <DialogContent
@@ -1187,9 +1327,8 @@ export function ThingModelModal({
                   data-thing-model-jump-monitor="true"
                   onClick={() => {
                     const lineId = device.line_id;
-                    const deviceId = device.device_id;
-                    onOpenChange(false);
-                    onJumpToMonitor(lineId, deviceId);
+                    const targetDeviceId = device.device_id;
+                    requestClose(() => onJumpToMonitor(lineId, targetDeviceId));
                   }}
                 >
                   <span>去监控看曲线</span>
@@ -1200,7 +1339,7 @@ export function ThingModelModal({
                 variant="apple"
                 size="sm"
                 data-thing-model-close-btn="true"
-                onClick={() => onOpenChange(false)}
+                onClick={() => requestClose()}
               >
                 完成
               </RippleButton>
