@@ -163,6 +163,15 @@
   font-variant-numeric: tabular-nums;
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* ==========================================================================
    Minimal Velvety Apple Glass Surfaces (inside @layer components so Tailwind
    utilities such as fixed / absolute / z-50 / border-* always take priority)

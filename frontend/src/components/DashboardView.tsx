@@ -18,6 +18,7 @@ import {
   Lock,
   MoreHorizontal,
   RefreshCw,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -39,6 +40,7 @@ import type {
   AlertItem,
   AlertSeverity,
   DeviceItem,
+  DeviceMetricItem,
   DeviceStatus,
   ProductionLineItem,
   TelemetryPoint,
@@ -59,6 +61,7 @@ interface DashboardViewProps {
   onJumpToMcp: () => void;
   onJumpToAssets: () => void;
   onJumpToKnowledge?: (deviceId?: string) => void;
+  onJumpToDeviceMetrics?: (deviceId: string) => void;
 }
 
 const LIVE_POLL_INTERVAL_MS = 2500;
@@ -100,9 +103,18 @@ function getOwn<T>(
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
 
-function formatAlertCategory(category: string): string {
-  const mapped = getOwn(ALERT_CATEGORY_LABELS, category.trim().toLowerCase());
+function formatAlertCategory(
+  category: string,
+  metricLabelMap?: ReadonlyMap<string, string>,
+): string {
+  const normalized = category.trim().toLowerCase();
+  const mapped = getOwn(ALERT_CATEGORY_LABELS, normalized);
   if (mapped) return mapped;
+  if (normalized.startsWith("custom_")) {
+    const key = normalized.slice(7);
+    const label = metricLabelMap?.get(key);
+    return label ? `${label}越限` : "扩展指标越限";
+  }
   return "设备告警";
 }
 
@@ -220,6 +232,7 @@ export function DashboardView({
   onJumpToMcp,
   onJumpToAssets,
   onJumpToKnowledge,
+  onJumpToDeviceMetrics,
 }: DashboardViewProps) {
   const prefersReduced = useReducedMotion();
   const canDiagnose = userRole === "admin" || userRole === "operator";
@@ -232,6 +245,8 @@ export function DashboardView({
     initialDeviceId ?? null,
   );
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
+  const [deviceMetrics, setDeviceMetrics] = useState<DeviceMetricItem[]>([]);
+  const [metricsLoadedForDevice, setMetricsLoadedForDevice] = useState<string | null>(null);
   const [sparklinesByDevice, setSparklinesByDevice] = useState<
     Record<string, TelemetryPoint[]>
   >(() => Object.create(null) as Record<string, TelemetryPoint[]>);
@@ -437,7 +452,7 @@ export function DashboardView({
       setErrorBanner(null);
       try {
         const targetDeviceId = selectedDeviceIdRef.current;
-        const [linesRes, devRes, alertRes, telRes] = await Promise.all([
+        const [linesRes, devRes, alertRes, telRes, metricsRes] = await Promise.all([
           apiClient.listLines({ signal }).catch((err) => {
             if (isAbortError(err)) throw err;
             return null;
@@ -448,6 +463,12 @@ export function DashboardView({
             ? apiClient.getDeviceTelemetry(targetDeviceId, {
                 limit: TELEMETRY_WINDOW_LIMIT,
                 signal,
+              })
+            : Promise.resolve(null),
+          manual && targetDeviceId
+            ? apiClient.getDeviceMetrics(targetDeviceId, { signal }).catch((err) => {
+                if (isAbortError(err)) throw err;
+                return null;
               })
             : Promise.resolve(null),
         ]);
@@ -466,6 +487,10 @@ export function DashboardView({
             next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
             return next;
           });
+        }
+        if (metricsRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
+          setDeviceMetrics(metricsRes.items);
+          setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
@@ -519,38 +544,59 @@ export function DashboardView({
   useEffect(() => {
     if (!selectedDeviceId) {
       setTelemetry([]);
+      setDeviceMetrics([]);
+      setMetricsLoadedForDevice(null);
       return;
     }
     const controller = new AbortController();
     setLoadingTelemetry(true);
-    apiClient
-      .getDeviceTelemetry(selectedDeviceId, {
-        limit: TELEMETRY_WINDOW_LIMIT,
-        signal: controller.signal,
-      })
-      .then((res) => {
-        if (!controller.signal.aborted) {
-          setTelemetry(res.records);
+
+    const loadDeviceStream = async () => {
+      try {
+        const [telResult, metricsResult] = await Promise.allSettled([
+          apiClient.getDeviceTelemetry(selectedDeviceId, {
+            limit: TELEMETRY_WINDOW_LIMIT,
+            signal: controller.signal,
+          }),
+          apiClient.getDeviceMetrics(selectedDeviceId, {
+            signal: controller.signal,
+          }),
+        ]);
+        if (controller.signal.aborted) return;
+
+        if (telResult.status === "fulfilled") {
+          setTelemetry(telResult.value.records);
           setSparklinesByDevice((prev) => {
             const next = Object.assign(
               Object.create(null) as Record<string, TelemetryPoint[]>,
               prev,
             );
-            next[selectedDeviceId] = sortTelemetryAsc(res.records).slice(-SPARKLINE_LIMIT);
+            next[selectedDeviceId] = sortTelemetryAsc(telResult.value.records).slice(
+              -SPARKLINE_LIMIT,
+            );
             return next;
           });
+        } else if (!isAbortError(telResult.reason)) {
+          setTelemetry([]);
+          const err = telResult.reason;
+          const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
+          const message = err instanceof Error ? err.message : "加载设备遥测数据失败";
+          setErrorBanner({ code, message });
         }
-      })
-      .catch((err) => {
-        if (controller.signal.aborted || isAbortError(err)) return;
-        setTelemetry([]);
-        const code = err instanceof ApiClientError ? err.errorCode : "NETWORK_ERROR";
-        const message = err instanceof Error ? err.message : "加载设备遥测数据失败";
-        setErrorBanner({ code, message });
-      })
-      .finally(() => {
+
+        if (metricsResult.status === "fulfilled") {
+          setDeviceMetrics(metricsResult.value.items);
+          setMetricsLoadedForDevice(selectedDeviceId);
+        } else if (!isAbortError(metricsResult.reason)) {
+          setDeviceMetrics([]);
+          setMetricsLoadedForDevice(null);
+        }
+      } finally {
         if (!controller.signal.aborted) setLoadingTelemetry(false);
-      });
+      }
+    };
+
+    void loadDeviceStream();
     return () => {
       controller.abort();
     };
@@ -586,7 +632,7 @@ export function DashboardView({
       const targetDeviceId = selectedDeviceIdRef.current;
 
       try {
-        const [linesRes, devRes, alertRes, telRes] = await Promise.all([
+        const [linesRes, devRes, alertRes, telRes, metricsRes] = await Promise.all([
           apiClient.listLines({ signal: controller.signal }).catch((err) => {
             if (isAbortError(err)) throw err;
             return null;
@@ -598,6 +644,14 @@ export function DashboardView({
                 limit: TELEMETRY_WINDOW_LIMIT,
                 signal: controller.signal,
               })
+            : Promise.resolve(null),
+          targetDeviceId
+            ? apiClient
+                .getDeviceMetrics(targetDeviceId, { signal: controller.signal })
+                .catch((err) => {
+                  if (isAbortError(err)) throw err;
+                  return null;
+                })
             : Promise.resolve(null),
         ]);
 
@@ -616,6 +670,10 @@ export function DashboardView({
             next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
             return next;
           });
+        }
+        if (metricsRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
+          setDeviceMetrics(metricsRes.items);
+          setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
@@ -747,6 +805,14 @@ export function DashboardView({
   const selectedStatus = selectedDevice
     ? (getOwn(STATUS_DOT, selectedDevice.status) ?? STATUS_DOT.running)
     : STATUS_DOT.running;
+
+  const metricLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of deviceMetrics) {
+      map.set(m.metric_key, m.display_name);
+    }
+    return map;
+  }, [deviceMetrics]);
 
   return (
     <div className="space-y-5">
@@ -1128,9 +1194,17 @@ export function DashboardView({
                 <TelemetryChart
                   device={selectedDevice}
                   records={telemetry}
+                  metrics={deviceMetrics}
+                  metricsLoadedForDevice={metricsLoadedForDevice}
                   loading={loadingTelemetry}
                   liveEnabled={liveEnabled}
+                  userRole={userRole}
                   onJumpToAssets={onJumpToAssets}
+                  onOpenThingModel={
+                    onJumpToDeviceMetrics
+                      ? () => onJumpToDeviceMetrics(selectedDevice.device_id)
+                      : onJumpToAssets
+                  }
                 />
               </div>
 
@@ -1152,7 +1226,7 @@ export function DashboardView({
                 ) : (
                   <div className="divide-y divide-[var(--glass-hairline)]">
                     {selectedDeviceAlerts.map((alert) => {
-                      const categoryLabel = formatAlertCategory(alert.category);
+                      const categoryLabel = formatAlertCategory(alert.category, metricLabelMap);
                       return (
                         <div
                           key={alert.alert_id}
@@ -1352,6 +1426,22 @@ export function DashboardView({
                     {otherDeviceAlerts.length}
                   </span>
                 </button>
+
+                {onJumpToDeviceMetrics && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-monitor-more-metrics="true"
+                    onClick={() => {
+                      closeMoreMenu(false);
+                      onJumpToDeviceMetrics(selectedDevice.device_id);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <span>物模型指标配置</span>
+                  </button>
+                )}
 
                 {onJumpToKnowledge && (
                   <button

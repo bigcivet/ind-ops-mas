@@ -21,12 +21,15 @@ import {
   RefreshCw,
   RotateCw,
   Send,
+  SlidersHorizontal,
   Trash2,
   Wifi,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
 import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
+import { validateClientMetricKey } from "../lib/thingModel";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   DeviceConnectionResponse,
@@ -52,9 +55,13 @@ import {
 } from "./ui/dialog";
 import { Skeleton } from "./ui/skeleton";
 import { Switch } from "./ui/switch";
+import { ThingModelModal } from "./ThingModelModal";
 
 interface AssetIngestViewProps {
   userRole: UserRole;
+  initialMetricsDeviceId?: string | null;
+  initialMetricsSeq?: number;
+  onClearInitialMetricsDevice?: () => void;
   onJumpToMonitor: (lineId?: string, deviceId?: string) => void;
   onJumpToKnowledge?: (deviceId: string) => void;
 }
@@ -96,6 +103,9 @@ function parseOptionalNumber(raw: string): number | null {
 
 export function AssetIngestView({
   userRole,
+  initialMetricsDeviceId,
+  initialMetricsSeq,
+  onClearInitialMetricsDevice,
   onJumpToMonitor,
   onJumpToKnowledge,
 }: AssetIngestViewProps) {
@@ -170,9 +180,23 @@ export function AssetIngestView({
   const [testVib, setTestVib] = useState<string>("3.4");
   const [testCurr, setTestCurr] = useState<string>("26.2");
   const [testRpm, setTestRpm] = useState<string>("2800");
+  const [testExtraFields, setTestExtraFields] = useState<
+    Array<{ id: number; key: string; value: string }>
+  >([]);
+  const [lastSentExtraCount, setLastSentExtraCount] = useState<number>(0);
   const [sendingTest, setSendingTest] = useState<boolean>(false);
   const [testReceipt, setTestReceipt] = useState<HttpTelemetryIngestResponse | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+
+  // Thing-Model Metrics Sheet State
+  const [metricsModalDevice, setMetricsModalDevice] = useState<{
+    device_id: string;
+    name: string;
+    line_id?: string;
+  } | null>(null);
+
+  const extraRowSeqRef = useRef<number>(1);
+  const handledMetricsSeqRef = useRef<number>(0);
 
   const loadAbortRef = useRef<AbortController | null>(null);
   const connAbortRef = useRef<AbortController | null>(null);
@@ -235,6 +259,37 @@ export function AssetIngestView({
   useEffect(() => {
     void loadAll(false);
   }, [loadAll]);
+
+  // Auto-open Thing Model Modal when jumping from DashboardView
+  useEffect(() => {
+    if (!initialMetricsDeviceId || !initialMetricsSeq) return;
+    if (handledMetricsSeqRef.current === initialMetricsSeq) return;
+    handledMetricsSeqRef.current = initialMetricsSeq;
+    const matched = devices.find((d) => d.device_id === initialMetricsDeviceId);
+    setMetricsModalDevice(
+      matched
+        ? { device_id: matched.device_id, name: matched.name, line_id: matched.line_id }
+        : { device_id: initialMetricsDeviceId, name: initialMetricsDeviceId },
+    );
+    onClearInitialMetricsDevice?.();
+  }, [devices, initialMetricsDeviceId, initialMetricsSeq, onClearInitialMetricsDevice]);
+
+  // Keep modal device display name synced once devices list arrives
+  useEffect(() => {
+    if (!metricsModalDevice) return;
+    const matched = devices.find((d) => d.device_id === metricsModalDevice.device_id);
+    if (
+      matched &&
+      (matched.name !== metricsModalDevice.name ||
+        matched.line_id !== metricsModalDevice.line_id)
+    ) {
+      setMetricsModalDevice({
+        device_id: matched.device_id,
+        name: matched.name,
+        line_id: matched.line_id,
+      });
+    }
+  }, [devices, metricsModalDevice]);
 
   // Silent background polling (3.5s) for live unified ingest telemetry counters
   useEffect(() => {
@@ -623,6 +678,8 @@ export function AssetIngestView({
     setTestVib("3.4");
     setTestCurr("26.2");
     setTestRpm("2800");
+    setTestExtraFields([]);
+    setLastSentExtraCount(0);
     setConnModalOpen(true);
 
     if (preloaded) {
@@ -708,6 +765,34 @@ export function AssetIngestView({
     }
   };
 
+  const handleAddExtraField = (presetKey = "", presetVal = "") => {
+    const nextId = extraRowSeqRef.current;
+    extraRowSeqRef.current += 1;
+    setTestExtraFields((prev) => [...prev, { id: nextId, key: presetKey, value: presetVal }]);
+  };
+
+  const handleUpdateExtraField = (id: number, field: "key" | "value", nextVal: string) => {
+    setTestExtraFields((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: nextVal } : row)),
+    );
+  };
+
+  const handleRemoveExtraField = (id: number) => {
+    setTestExtraFields((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleFillOilPressurePreset = () => {
+    setTestExtraFields((prev) => {
+      const existingIdx = prev.findIndex((r) => r.key.trim().toLowerCase() === "oil_pressure");
+      if (existingIdx >= 0) {
+        return prev.map((r, idx) => (idx === existingIdx ? { ...r, value: "4.8" } : r));
+      }
+      const nextId = extraRowSeqRef.current;
+      extraRowSeqRef.current += 1;
+      return [...prev, { id: nextId, key: "oil_pressure", value: "4.8" }];
+    });
+  };
+
   const handleSendTestHttpFrame = async () => {
     if (!connData || sendingTest) return;
     const temperature = Number(testTemp);
@@ -724,17 +809,48 @@ export function AssetIngestView({
       return;
     }
 
+    const extraPayload: Record<string, number> = Object.create(null);
+    let extraCount = 0;
+    for (const row of testExtraFields) {
+      const rawKey = row.key.trim();
+      const rawVal = row.value.trim();
+      if (!rawKey && !rawVal) continue;
+      const keyCheck = validateClientMetricKey(rawKey, { allowBuiltin: false });
+      if (!keyCheck.ok) {
+        setTestError(`扩展字段「${rawKey || "未命名"}」：${keyCheck.error}`);
+        return;
+      }
+      const numVal = Number(rawVal);
+      if (!rawVal || !Number.isFinite(numVal)) {
+        setTestError(`扩展字段「${keyCheck.key}」的数值必须为合法有限数字。`);
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(extraPayload, keyCheck.key)) {
+        extraCount += 1;
+      }
+      extraPayload[keyCheck.key] = numVal;
+    }
+
     setSendingTest(true);
     setTestError(null);
     try {
       const receipt = await apiClient.ingestHttpTelemetry(
         connData.device_id,
         connData.ingest_token,
-        { temperature, vibration, current, rpm },
+        {
+          temperature,
+          vibration,
+          current,
+          rpm,
+          ...(extraCount > 0 ? { extra: extraPayload } : {}),
+        },
       );
+      setLastSentExtraCount(extraCount);
       setTestReceipt(receipt);
       toast.success(
-        `HTTP 遥测帧入库成功（#${receipt.telemetry_record_id} · 健康分 ${receipt.health_score.toFixed(1)}）`,
+        extraCount > 0
+          ? `HTTP 遥测帧入库成功（含 ${extraCount} 项扩展指标 · 健康分 ${receipt.health_score.toFixed(1)}）`
+          : `HTTP 遥测帧入库成功（#${receipt.telemetry_record_id} · 健康分 ${receipt.health_score.toFixed(1)}）`,
       );
       void loadAll(false);
     } catch (err) {
@@ -1278,7 +1394,23 @@ export function AssetIngestView({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <RippleButton
+                          variant="glass"
+                          size="xs"
+                          data-device-metrics-btn={dev.device_id}
+                          title={`查看或配置 ${dev.device_id} 物模型指标`}
+                          onClick={() =>
+                            setMetricsModalDevice({
+                              device_id: dev.device_id,
+                              name: dev.name,
+                              line_id: dev.line_id,
+                            })
+                          }
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                          <span>物模型指标</span>
+                        </RippleButton>
                         {onJumpToKnowledge && (
                           <RippleButton
                             variant="glass"
@@ -2098,6 +2230,80 @@ export function AssetIngestView({
                   </label>
                 </div>
 
+                {/* Track A Auto-Discovery Extension Fields */}
+                <div
+                  data-http-extra-fields-section="true"
+                  className="space-y-2 border-t border-[var(--glass-hairline)] pt-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      附加扩展字段（自动发现测试 · 可选）
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-preset-extra-oil="true"
+                        onClick={handleFillOilPressurePreset}
+                        className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                      >
+                        + 填入液压油压 (oil_pressure = 4.8)
+                      </button>
+                      <button
+                        type="button"
+                        data-add-extra-field-btn="true"
+                        onClick={() => handleAddExtraField()}
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>添加字段</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {testExtraFields.length > 0 && (
+                    <div className="space-y-1.5">
+                      {testExtraFields.map((row, idx) => (
+                        <div
+                          key={row.id}
+                          data-extra-field-row={idx}
+                          className="grid grid-cols-[1fr_110px_28px] items-center gap-2"
+                        >
+                          <input
+                            type="text"
+                            maxLength={48}
+                            value={row.key}
+                            onChange={(e) =>
+                              handleUpdateExtraField(row.id, "key", e.target.value)
+                            }
+                            placeholder="字段键名，如 oil_pressure"
+                            data-extra-key-input={idx}
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            step="any"
+                            value={row.value}
+                            onChange={(e) =>
+                              handleUpdateExtraField(row.id, "value", e.target.value)
+                            }
+                            placeholder="数值"
+                            data-extra-val-input={idx}
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="移除扩展字段"
+                            onClick={() => handleRemoveExtraField(row.id)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <RippleButton
                     variant="apple"
@@ -2160,21 +2366,49 @@ export function AssetIngestView({
                         {testReceipt.alerts_updated.length}
                       </div>
                     </div>
-                    <div className="flex justify-end pt-1">
-                      <RippleButton
-                        variant="apple"
-                        size="xs"
-                        data-jump-monitor-after-test="true"
-                        onClick={() => {
-                          const targetLine = connData.line_id;
-                          const targetDev = connData.device_id;
-                          closeConnectionModal();
-                          onJumpToMonitor(targetLine, targetDev);
-                        }}
-                      >
-                        <span>去设备监控看曲线</span>
-                        <ArrowRight className="h-3 w-3" />
-                      </RippleButton>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-emerald-700/90 dark:text-emerald-300/90">
+                        {lastSentExtraCount > 0
+                          ? `已携带 ${lastSentExtraCount} 项扩展字段 · 未注册字段已自动发现为物模型指标`
+                          : "数据已实时写入遥测时序库"}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {lastSentExtraCount > 0 && (
+                          <RippleButton
+                            variant="glass"
+                            size="xs"
+                            data-open-metrics-after-test="true"
+                            onClick={() => {
+                              const targetDev = connData.device_id;
+                              const targetLine = connData.line_id;
+                              const targetName = connDeviceName || targetDev;
+                              closeConnectionModal();
+                              setMetricsModalDevice({
+                                device_id: targetDev,
+                                name: targetName,
+                                line_id: targetLine,
+                              });
+                            }}
+                          >
+                            <SlidersHorizontal className="h-3 w-3" />
+                            <span>查看物模型指标</span>
+                          </RippleButton>
+                        )}
+                        <RippleButton
+                          variant="apple"
+                          size="xs"
+                          data-jump-monitor-after-test="true"
+                          onClick={() => {
+                            const targetLine = connData.line_id;
+                            const targetDev = connData.device_id;
+                            closeConnectionModal();
+                            onJumpToMonitor(targetLine, targetDev);
+                          }}
+                        >
+                          <span>去设备监控看曲线</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </RippleButton>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2261,6 +2495,17 @@ export function AssetIngestView({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* Dialog 6: Dual-Track Device Thing-Model Metrics Configuration Sheet */}
+      <ThingModelModal
+        open={metricsModalDevice !== null}
+        onOpenChange={(open) => {
+          if (!open) setMetricsModalDevice(null);
+        }}
+        device={metricsModalDevice}
+        userRole={userRole}
+        onMetricsChanged={() => void loadAll(false)}
+        onJumpToMonitor={onJumpToMonitor}
+      />
     </div>
   );
 }
