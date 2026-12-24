@@ -17,6 +17,13 @@ export type UserRole = "admin" | "operator" | "viewer";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type AlertStatus = "open" | "acknowledged" | "resolved";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type WorkorderPriority = "low" | "medium" | "high" | "urgent";
+export type WorkorderStatus =
+  | "pending_approval"
+  | "approved"
+  | "in_progress"
+  | "resolved"
+  | "rejected";
 export type ApprovalActionType =
   | "draft_workorder"
   | "request_status_change"
@@ -241,6 +248,63 @@ export interface ApprovalDecisionResponse {
   review_comment?: string | null;
   decided_at: string;
   executed_effect?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance Workorder Execution Closure Contracts (PR #19 / #20)
+// ---------------------------------------------------------------------------
+
+export interface WorkorderItem {
+  workorder_id: string;
+  device_id: string;
+  device_name: string;
+  line_id?: string | null;
+  device_status: DeviceStatus;
+  active_alert_count: number;
+  alert_id?: string | null;
+  title: string;
+  description: string;
+  priority: WorkorderPriority;
+  status: WorkorderStatus;
+  created_by_agent: string;
+  resolution_notes: string;
+  replaced_parts: string;
+  started_by?: string | null;
+  started_at?: string | null;
+  completed_by?: string | null;
+  completed_at?: string | null;
+  sop_doc_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkorderListResponse {
+  total: number;
+  counts: Record<string, number>;
+  items: WorkorderItem[];
+}
+
+export interface WorkorderStartResponse {
+  workorder: WorkorderItem;
+}
+
+export interface WorkorderCompleteRequest {
+  resolution_notes: string;
+  replaced_parts?: string;
+  restore_device_running?: boolean;
+  resolve_related_alerts?: boolean;
+  save_as_sop?: boolean;
+  sop_title?: string | null;
+}
+
+export interface WorkorderCompleteResponse {
+  workorder: WorkorderItem;
+  device_restored: boolean;
+  previous_device_status: DeviceStatus;
+  current_device_status: DeviceStatus;
+  resolved_alerts_count: number;
+  created_sop_doc_id?: string | null;
+  created_sop_title?: string | null;
 }
 
 export interface McpDiscoveredToolItem {

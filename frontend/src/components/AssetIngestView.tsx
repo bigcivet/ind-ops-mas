@@ -14,6 +14,7 @@ import {
   Factory,
   KeyRound,
   Loader2,
+  Lock,
   Pencil,
   Plus,
   Radio,
@@ -102,6 +103,7 @@ export function AssetIngestView({
   const lineSpotlight = useAppleSpotlight<HTMLDivElement>();
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
+  const canEditThresholds = userRole === "admin";
 
   const [ingestStatus, setIngestStatus] = useState<IngestStatusResponse | null>(null);
   const [lines, setLines] = useState<ProductionLineItem[]>([]);
@@ -483,23 +485,31 @@ export function AssetIngestView({
       }
     }
 
-    const tempVal = parseOptionalNumber(devTempInput);
-    const vibVal = parseOptionalNumber(devVibInput);
-    const currVal = parseOptionalNumber(devCurrInput);
-    const rpmMinVal = parseOptionalNumber(devRpmMinInput);
-    const rpmMaxVal = parseOptionalNumber(devRpmMaxInput);
+    let tempVal: number | null = null;
+    let vibVal: number | null = null;
+    let currVal: number | null = null;
+    let rpmMinVal: number | null = null;
+    let rpmMaxVal: number | null = null;
 
-    if (
-      [tempVal, vibVal, currVal, rpmMinVal, rpmMaxVal].some(
-        (v) => v !== null && Number.isNaN(v),
-      )
-    ) {
-      toast.warning("高级阈值必须为合法数字。");
-      return;
-    }
-    if (rpmMinVal !== null && rpmMaxVal !== null && rpmMinVal >= rpmMaxVal) {
-      toast.warning("转速下限必须严格小于转速上限。");
-      return;
+    if (canEditThresholds) {
+      tempVal = parseOptionalNumber(devTempInput);
+      vibVal = parseOptionalNumber(devVibInput);
+      currVal = parseOptionalNumber(devCurrInput);
+      rpmMinVal = parseOptionalNumber(devRpmMinInput);
+      rpmMaxVal = parseOptionalNumber(devRpmMaxInput);
+
+      if (
+        [tempVal, vibVal, currVal, rpmMinVal, rpmMaxVal].some(
+          (v) => v !== null && Number.isNaN(v),
+        )
+      ) {
+        toast.warning("告警阈值必须为合法数字。");
+        return;
+      }
+      if (rpmMinVal !== null && rpmMaxVal !== null && rpmMinVal >= rpmMaxVal) {
+        toast.warning("转速下限必须严格小于转速上限。");
+        return;
+      }
     }
 
     setSavingDevice(true);
@@ -513,11 +523,15 @@ export function AssetIngestView({
           protocol: devProtocolInput,
           simulator_enabled: devSimInput,
           mqtt_topic: cleanTopic || null,
-          temp_threshold: tempVal,
-          vibration_threshold: vibVal,
-          current_threshold: currVal,
-          rpm_min_threshold: rpmMinVal,
-          rpm_max_threshold: rpmMaxVal,
+          ...(canEditThresholds
+            ? {
+                temp_threshold: tempVal,
+                vibration_threshold: vibVal,
+                current_threshold: currVal,
+                rpm_min_threshold: rpmMinVal,
+                rpm_max_threshold: rpmMaxVal,
+              }
+            : {}),
         });
         setDeviceModalMode(null);
         setJustCreatedConn({ device: res.device, connection: res.connection });
@@ -535,11 +549,15 @@ export function AssetIngestView({
           protocol: devProtocolInput,
           simulator_enabled: devSimInput,
           ...(topicChanged && cleanTopic ? { mqtt_topic: cleanTopic } : {}),
-          temp_threshold: tempVal ?? undefined,
-          vibration_threshold: vibVal ?? undefined,
-          current_threshold: currVal ?? undefined,
-          rpm_min_threshold: rpmMinVal,
-          rpm_max_threshold: rpmMaxVal,
+          ...(canEditThresholds
+            ? {
+                temp_threshold: tempVal ?? undefined,
+                vibration_threshold: vibVal ?? undefined,
+                current_threshold: currVal ?? undefined,
+                rpm_min_threshold: rpmMinVal,
+                rpm_max_threshold: rpmMaxVal,
+              }
+            : {}),
         });
         setDeviceModalMode(null);
         toast.success(`已更新设备 ${updated.device_id} 配置`);
@@ -1435,7 +1453,7 @@ export function AssetIngestView({
           if (!open && !savingDevice) setDeviceModalMode(null);
         }}
       >
-        <DialogContent className="max-h-[88vh] max-w-[540px] overflow-y-auto">
+        <DialogContent className="max-h-[90vh] max-w-[540px] overflow-y-auto p-5 sm:p-6">
           <DialogHeader>
             <DialogTitle>
               {deviceModalMode === "create"
@@ -1447,7 +1465,7 @@ export function AssetIngestView({
             </DialogDescription>
           </DialogHeader>
 
-          <div className="mt-4 space-y-4">
+          <div className="mt-3 space-y-3">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-[var(--text-secondary)]">
@@ -1571,7 +1589,7 @@ export function AssetIngestView({
             </div>
 
             {/* Simulator Toggle */}
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-3">
+            <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5">
               <div className="min-w-0">
                 <div className="text-xs font-medium text-[var(--text-primary)]">
                   内置协议模拟器自动发数
@@ -1588,14 +1606,172 @@ export function AssetIngestView({
               />
             </div>
 
-            {/* Collapsible Advanced Thresholds */}
+            {/* Alert Thresholds Section (Admin Editable + Audited / Operator Read-Only Locked) */}
+            <div
+              data-threshold-section="true"
+              data-threshold-locked={canEditThresholds ? "false" : "true"}
+              className="border-t border-[var(--glass-hairline)] pt-3.5 space-y-2.5"
+            >
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                    {!canEditThresholds && (
+                      <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <span>告警阈值配置</span>
+                  </span>
+                  {!canEditThresholds && (
+                    <span
+                      data-threshold-lock-badge="true"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]"
+                    >
+                      <Lock className="h-3 w-3 shrink-0" />
+                      <span>仅管理员可改</span>
+                    </span>
+                  )}
+                </div>
+                <p
+                  data-threshold-rbac-note="true"
+                  className="m-0 text-[11px] leading-relaxed text-[var(--text-muted)]"
+                >
+                  {canEditThresholds
+                    ? "仅管理员可调整 · 变更前后旧新值自动记入只追加审计日志"
+                    : "告警阈值仅限系统管理员修改，可正常调整设备名称/产线/协议"}
+                </p>
+              </div>
+
+              <div
+                className={cn(
+                  "space-y-2.5",
+                  !canEditThresholds && "opacity-75",
+                )}
+              >
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      温度上限 (°C)
+                    </span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      disabled={!canEditThresholds}
+                      readOnly={!canEditThresholds}
+                      value={devTempInput}
+                      onChange={(e) => {
+                        if (canEditThresholds) setDevTempInput(e.target.value);
+                      }}
+                      placeholder={canEditThresholds ? "默认 75" : "机型默认"}
+                      data-threshold-temp-input="true"
+                      className={cn(
+                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                        !canEditThresholds &&
+                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
+                      )}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      振动上限 (mm/s)
+                    </span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      disabled={!canEditThresholds}
+                      readOnly={!canEditThresholds}
+                      value={devVibInput}
+                      onChange={(e) => {
+                        if (canEditThresholds) setDevVibInput(e.target.value);
+                      }}
+                      placeholder={canEditThresholds ? "默认 6.0" : "机型默认"}
+                      data-threshold-vib-input="true"
+                      className={cn(
+                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                        !canEditThresholds &&
+                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
+                      )}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      电流上限 (A)
+                    </span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      disabled={!canEditThresholds}
+                      readOnly={!canEditThresholds}
+                      value={devCurrInput}
+                      onChange={(e) => {
+                        if (canEditThresholds) setDevCurrInput(e.target.value);
+                      }}
+                      placeholder={canEditThresholds ? "默认 38" : "机型默认"}
+                      data-threshold-curr-input="true"
+                      className={cn(
+                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                        !canEditThresholds &&
+                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
+                      )}
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      转速下限 (RPM，可选)
+                    </span>
+                    <input
+                      type="number"
+                      step="50"
+                      disabled={!canEditThresholds}
+                      readOnly={!canEditThresholds}
+                      value={devRpmMinInput}
+                      onChange={(e) => {
+                        if (canEditThresholds) setDevRpmMinInput(e.target.value);
+                      }}
+                      placeholder={canEditThresholds ? "留空不限" : "机型默认"}
+                      data-threshold-rpm-min-input="true"
+                      className={cn(
+                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                        !canEditThresholds &&
+                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
+                      )}
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      转速上限 (RPM，可选)
+                    </span>
+                    <input
+                      type="number"
+                      step="50"
+                      disabled={!canEditThresholds}
+                      readOnly={!canEditThresholds}
+                      value={devRpmMaxInput}
+                      onChange={(e) => {
+                        if (canEditThresholds) setDevRpmMaxInput(e.target.value);
+                      }}
+                      placeholder={canEditThresholds ? "留空不限" : "机型默认"}
+                      data-threshold-rpm-max-input="true"
+                      className={cn(
+                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                        !canEditThresholds &&
+                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
+                      )}
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Collapsible Custom MQTT Topic */}
             <div className="border-t border-[var(--glass-hairline)] pt-3">
               <button
                 type="button"
                 onClick={() => setDevAdvancedOpen((v) => !v)}
                 className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
-                <span>高级阈值与 MQTT Topic 配置（可选）</span>
+                <span>自定义 MQTT Topic（可选）</span>
                 <ChevronDown
                   className={cn(
                     "h-3.5 w-3.5 transition-transform",
@@ -1613,10 +1789,10 @@ export function AssetIngestView({
                     transition={{ duration: 0.16 }}
                     className="overflow-hidden"
                   >
-                    <div className="mt-3 space-y-3">
+                    <div className="mt-2.5">
                       <label className="block space-y-1">
                         <span className="text-[11px] text-[var(--text-muted)]">
-                          自定义 MQTT Topic（留空自动生成）
+                          MQTT 主题路径（留空自动按产线与设备编号生成）
                         </span>
                         <input
                           type="text"
@@ -1626,77 +1802,6 @@ export function AssetIngestView({
                           className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
                         />
                       </label>
-
-                      <div className="grid grid-cols-3 gap-2">
-                        <label className="block space-y-1">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            温度上限 (°C)
-                          </span>
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={devTempInput}
-                            onChange={(e) => setDevTempInput(e.target.value)}
-                            placeholder="默认 75"
-                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
-                          />
-                        </label>
-                        <label className="block space-y-1">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            振动上限 (mm/s)
-                          </span>
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={devVibInput}
-                            onChange={(e) => setDevVibInput(e.target.value)}
-                            placeholder="默认 6.0"
-                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
-                          />
-                        </label>
-                        <label className="block space-y-1">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            电流上限 (A)
-                          </span>
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={devCurrInput}
-                            onChange={(e) => setDevCurrInput(e.target.value)}
-                            placeholder="默认 38"
-                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
-                          />
-                        </label>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="block space-y-1">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            转速下限 (RPM，可选)
-                          </span>
-                          <input
-                            type="number"
-                            step="50"
-                            value={devRpmMinInput}
-                            onChange={(e) => setDevRpmMinInput(e.target.value)}
-                            placeholder="留空不限"
-                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
-                          />
-                        </label>
-                        <label className="block space-y-1">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            转速上限 (RPM，可选)
-                          </span>
-                          <input
-                            type="number"
-                            step="50"
-                            value={devRpmMaxInput}
-                            onChange={(e) => setDevRpmMaxInput(e.target.value)}
-                            placeholder="留空不限"
-                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none"
-                          />
-                        </label>
-                      </div>
                     </div>
                   </motion.div>
                 )}

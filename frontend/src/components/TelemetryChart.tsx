@@ -416,7 +416,7 @@ export function TelemetryChart({
 
   const gridStroke = theme === "dark" ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.045)";
   const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
-  const gradientId = `tel-grad-${safeUid}-${activeConfig.key}`;
+  const gradientId = `tel-grad-${safeUid}`;
   const lastIndex = chartData.length - 1;
   const tickerResetKey = `${device.device_id}:${activeConfig.key}`;
 
@@ -504,11 +504,11 @@ export function TelemetryChart({
       {/* Apple Stocks Hero Primary Reading + Frameless Inline Spec Strip */}
       {stats ? (
         <div className="space-y-3" data-hero-telemetry="true">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2">
-            <div className="flex flex-wrap items-baseline gap-x-3.5 gap-y-1">
+          <div className="flex min-h-[46px] sm:min-h-[50px] items-baseline justify-between gap-x-3 sm:gap-x-4">
+            <div className="flex min-w-0 items-baseline gap-x-3 sm:gap-x-3.5 overflow-hidden">
               <div
                 data-hero-reading="true"
-                className="flex items-baseline font-sans text-[42px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
+                className="flex shrink-0 items-baseline whitespace-nowrap font-sans text-[40px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
               >
                 {Number.isFinite(stats.latestVal) ? (
                   <NumberTicker
@@ -529,7 +529,7 @@ export function TelemetryChart({
                   title={trendTitle}
                   data-trend-indicator={stats.trendDirection}
                   className={cn(
-                    "text-[13px] font-medium tabular-nums",
+                    "min-w-0 truncate whitespace-nowrap text-[13px] leading-none font-medium tabular-nums",
                     stats.isOver
                       ? "text-rose-600/90 dark:text-rose-400/95"
                       : "text-[var(--text-muted)]",
@@ -540,7 +540,7 @@ export function TelemetryChart({
               )}
             </div>
 
-            <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] leading-none tabular-nums text-[var(--text-muted)]">
               更新于 {stats.latest.timeLabel}
             </span>
           </div>
@@ -548,9 +548,9 @@ export function TelemetryChart({
           {/* Borderless Apple Spec Strip (Zero vertical divider table boxes) */}
           <div
             data-secondary-stats="true"
-            className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs"
+            className="flex min-h-[20px] flex-wrap sm:flex-nowrap items-center gap-x-4 sm:gap-x-5 gap-y-1 text-xs leading-[20px]"
           >
-            <div className="inline-flex items-baseline gap-1.5">
+            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">峰值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
                 {Number.isFinite(stats.peak) ? (
@@ -570,7 +570,7 @@ export function TelemetryChart({
 
             <span className="text-[var(--glass-border-strong)] select-none">·</span>
 
-            <div className="inline-flex items-baseline gap-1.5">
+            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">均值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
                 {Number.isFinite(stats.avg) ? (
@@ -590,7 +590,7 @@ export function TelemetryChart({
 
             <span className="text-[var(--glass-border-strong)] select-none">·</span>
 
-            <div className="inline-flex items-baseline gap-1.5">
+            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">额定阈值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
                 {activeConfig.threshold !== undefined ? (
@@ -715,11 +715,14 @@ export function TelemetryChart({
             )}
           </div>
         ) : (
-          <div className="h-[296px] w-full">
+          <div
+            data-telemetry-chart-canvas="true"
+            className="h-[296px] w-full overflow-hidden"
+          >
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 14, right: 14, left: -10, bottom: 2 }}
+                margin={{ top: 14, right: 14, left: 0, bottom: 2 }}
               >
                 <defs>
                   <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -743,7 +746,7 @@ export function TelemetryChart({
                   tick={{ fontSize: 11, fill: axisStroke }}
                   tickLine={false}
                   axisLine={false}
-                  width={46}
+                  width={48}
                   tickFormatter={(v: number) =>
                     formatFinite(v, activeConfig.decimals)
                   }

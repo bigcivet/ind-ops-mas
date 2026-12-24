@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
   Copy,
   Loader2,
   Lock,
+  Play,
   RefreshCw,
+  Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
@@ -24,8 +27,11 @@ import type {
   ApprovalItem,
   ApprovalStatus,
   DeviceItem,
+  DeviceStatus,
   UserItem,
   UserRole,
+  WorkorderItem,
+  WorkorderStatus,
 } from "../types/api";
 import { useAppleSpotlight } from "./fx/AppleSurface";
 import { RippleButton } from "./fx/RippleButton";
@@ -36,12 +42,17 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Skeleton } from "./ui/skeleton";
+import { Switch } from "./ui/switch";
 
 interface ApprovalsViewProps {
   currentUser?: UserItem | null;
   userRole: UserRole;
   onApprovalsChanged: () => void;
+  onOpenKnowledge?: (deviceId?: string) => void;
 }
+
+type ApprovalsSection = "approvals" | "workorders";
+type WorkorderFilterKey = "approved" | "in_progress" | "resolved" | "all";
 
 const ACTION_META: Record<
   ApprovalActionType,
@@ -85,11 +96,37 @@ const ACTION_META: Record<
 
 const WORKORDER_STATUS_LABELS: Record<string, string> = {
   pending_approval: "待审批",
-  approved: "已批准",
-  in_progress: "执行中",
-  resolved: "已闭环",
+  approved: "已批准 · 待开工",
+  in_progress: "维修中",
+  resolved: "已完工",
   rejected: "已驳回",
 };
+
+const WORKORDER_STATUS_DOTS: Record<WorkorderStatus, string> = {
+  pending_approval: "bg-zinc-400/80 dark:bg-zinc-500",
+  approved: "bg-amber-500/85 dark:bg-amber-400/90",
+  in_progress: "bg-sky-500/90 dark:bg-sky-400",
+  resolved: "bg-emerald-500/85 dark:bg-emerald-400",
+  rejected: "bg-zinc-400/75 dark:bg-zinc-500",
+};
+
+const DEVICE_STATUS_META: Record<
+  DeviceStatus,
+  { label: string; tone: "default" | "ok" | "warn" | "danger" | "lock" }
+> = {
+  running: { label: "运行中", tone: "ok" },
+  idle: { label: "待机", tone: "default" },
+  warning: { label: "预警", tone: "warn" },
+  fault: { label: "故障", tone: "danger" },
+  maintenance: { label: "停机维护锁定", tone: "lock" },
+  offline: { label: "离线", tone: "default" },
+};
+
+const EXECUTABLE_WORKORDER_STATUSES = new Set<WorkorderStatus>([
+  "approved",
+  "in_progress",
+  "resolved",
+]);
 
 const SEVERITY_LABELS: Record<string, string> = {
   critical: "严重",
@@ -179,6 +216,9 @@ function humanizeOperationsCopy(raw: string): string {
   text = text.replace(/\brequest_shutdown_advice\b/gi, "受控停机检修");
   text = text.replace(/\bdraft_workorder\b/gi, "维修工单签发");
   text = text.replace(/\brequest_status_change\b/gi, "工单状态流转");
+  text = text.replace(/\bcritical\s*级/gi, "严重级");
+  text = text.replace(/\bwarning\s*级/gi, "预警级");
+  text = text.replace(/\binfo\s*级/gi, "提示级");
   text = text.replace(/\s*\[(critical|warning|info)\]\s*/gi, " ");
   text = text.replace(/[（(]\s*待人工审批\s*[）)]/g, "");
   text = text.replace(/^(?:触发停机评估|运维诉求)[：:]\s*/g, "");
@@ -396,38 +436,77 @@ export function ApprovalsView({
   currentUser,
   userRole,
   onApprovalsChanged,
+  onOpenKnowledge,
 }: ApprovalsViewProps) {
   const prefersReduced = useReducedMotion();
   const cardSpotlight = useAppleSpotlight<HTMLElement>();
   const canDecide = userRole === "admin" || userRole === "operator";
   const boundReviewer = currentUser?.username ?? null;
 
+  const [activeSection, setActiveSection] = useState<ApprovalsSection>("approvals");
   const [allApprovals, setAllApprovals] = useState<ApprovalItem[]>([]);
+  const [allWorkorders, setAllWorkorders] = useState<WorkorderItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
+  const [woStatusFilter, setWoStatusFilter] = useState<WorkorderFilterKey>("all");
   const [defaultReviewer, setDefaultReviewer] = useState<string>(
     boundReviewer ?? "ops-engineer-01",
   );
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(() => new Set());
+  const [expandedWoDetails, setExpandedWoDetails] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [shimmerId, setShimmerId] = useState<string | null>(null);
+  const [startingIds, setStartingIds] = useState<Set<string>>(() => new Set());
+
   const copyTimerRef = useRef<number | null>(null);
   const shimmerTimerRef = useRef<number | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const startingIdsRef = useRef<Set<string>>(new Set());
+  const startAbortMapRef = useRef<Map<string, AbortController>>(new Map());
+  const completeAbortRef = useRef<AbortController | null>(null);
 
+  // Approval confirmation modal state
   const [modalState, setModalState] = useState<PendingModalState | null>(null);
   const [modalReviewer, setModalReviewer] = useState<string>("ops-engineer-01");
   const [modalComment, setModalComment] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
 
+  // Workorder completion Apple Sheet modal state
+  const [completeTarget, setCompleteTarget] = useState<WorkorderItem | null>(null);
+  const [completeNotes, setCompleteNotes] = useState<string>("");
+  const [completeParts, setCompleteParts] = useState<string>("");
+  const [restoreDeviceRunning, setRestoreDeviceRunning] = useState<boolean>(true);
+  const [resolveRelatedAlerts, setResolveRelatedAlerts] = useState<boolean>(true);
+  const [saveAsSop, setSaveAsSop] = useState<boolean>(false);
+  const [sopTitle, setSopTitle] = useState<string>("");
+  const [completing, setCompleting] = useState<boolean>(false);
+
   useEffect(() => {
+    const startMap = startAbortMapRef.current;
+    const startLock = startingIdsRef.current;
     return () => {
       loadAbortRef.current?.abort();
+      completeAbortRef.current?.abort();
+      completeAbortRef.current = null;
+      for (const ctrl of startMap.values()) {
+        ctrl.abort();
+      }
+      startMap.clear();
+      startLock.clear();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       if (shimmerTimerRef.current !== null) window.clearTimeout(shimmerTimerRef.current);
     };
+  }, []);
+
+  const triggerShimmer = useCallback((id: string) => {
+    setShimmerId(id);
+    if (shimmerTimerRef.current !== null) window.clearTimeout(shimmerTimerRef.current);
+    shimmerTimerRef.current = window.setTimeout(() => {
+      setShimmerId(null);
+      shimmerTimerRef.current = null;
+    }, 1050);
   }, []);
 
   const loadApprovals = useCallback(async (manual = false) => {
@@ -438,22 +517,49 @@ export function ApprovalsView({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [approvalsRes, devicesRes] = await Promise.allSettled([
+      const [approvalsRes, workordersRes, devicesRes] = await Promise.allSettled([
         apiClient.listApprovals(undefined, { signal: controller.signal }),
+        apiClient.listWorkorders({ limit: 200, signal: controller.signal }),
         apiClient.listDevices({ signal: controller.signal }),
       ]);
       if (controller.signal.aborted) return;
 
-      if (approvalsRes.status === "rejected") {
+      if (approvalsRes.status === "rejected" && workordersRes.status === "rejected") {
         throw approvalsRes.reason;
       }
 
-      setAllApprovals(approvalsRes.value.approvals);
+      if (approvalsRes.status === "fulfilled") {
+        setAllApprovals(approvalsRes.value.approvals);
+      }
+      if (workordersRes.status === "fulfilled") {
+        setAllWorkorders(workordersRes.value.items);
+      }
       if (devicesRes.status === "fulfilled") {
         setDevices(devicesRes.value.devices);
       }
+
+      if (approvalsRes.status === "rejected" && !isAbortError(approvalsRes.reason)) {
+        const msg =
+          approvalsRes.reason instanceof ApiClientError
+            ? `[${approvalsRes.reason.errorCode}] ${approvalsRes.reason.message}`
+            : "加载审批队列失败";
+        setErrorMsg(msg);
+      } else if (workordersRes.status === "rejected" && !isAbortError(workordersRes.reason)) {
+        const msg =
+          workordersRes.reason instanceof ApiClientError
+            ? `[${workordersRes.reason.errorCode}] ${workordersRes.reason.message}`
+            : "加载维修工单失败";
+        setErrorMsg(msg);
+      }
+
       if (manual) {
-        toast.success(`已刷新审批队列（共 ${approvalsRes.value.approvals.length} 条）`);
+        const apprCount =
+          approvalsRes.status === "fulfilled" ? approvalsRes.value.approvals.length : 0;
+        const woCount =
+          workordersRes.status === "fulfilled"
+            ? workordersRes.value.items.filter((w) => EXECUTABLE_WORKORDER_STATUSES.has(w.status)).length
+            : 0;
+        toast.success(`已同步队列（审批 ${apprCount} 条 · 工单 ${woCount} 条）`);
       }
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return;
@@ -462,7 +568,7 @@ export function ApprovalsView({
           ? `[${err.errorCode}] ${err.message}`
           : err instanceof Error
             ? err.message
-            : "加载审批队列失败";
+            : "加载审批与工单数据失败";
       setErrorMsg(msg);
       toast.error(msg);
     } finally {
@@ -499,10 +605,38 @@ export function ApprovalsView({
     return { pending, approved, rejected, all: allApprovals.length };
   }, [allApprovals]);
 
+  const executableWorkorders = useMemo(
+    () => allWorkorders.filter((wo) => EXECUTABLE_WORKORDER_STATUSES.has(wo.status)),
+    [allWorkorders],
+  );
+
+  const woCounts = useMemo(() => {
+    let approved = 0;
+    let in_progress = 0;
+    let resolved = 0;
+    for (const wo of executableWorkorders) {
+      if (wo.status === "approved") approved++;
+      else if (wo.status === "in_progress") in_progress++;
+      else if (wo.status === "resolved") resolved++;
+    }
+    return {
+      approved,
+      in_progress,
+      resolved,
+      all: executableWorkorders.length,
+      open: approved + in_progress,
+    };
+  }, [executableWorkorders]);
+
   const approvals = useMemo(() => {
     if (statusFilter === "all") return allApprovals;
     return allApprovals.filter((a) => a.status === statusFilter);
   }, [allApprovals, statusFilter]);
+
+  const visibleWorkorders = useMemo(() => {
+    if (woStatusFilter === "all") return executableWorkorders;
+    return executableWorkorders.filter((wo) => wo.status === woStatusFilter);
+  }, [executableWorkorders, woStatusFilter]);
 
   const openDecisionDialog = (
     item: ApprovalItem,
@@ -536,12 +670,7 @@ export function ApprovalsView({
       });
       setDefaultReviewer(cleanReviewer);
       setModalState(null);
-      setShimmerId(targetId);
-      if (shimmerTimerRef.current !== null) window.clearTimeout(shimmerTimerRef.current);
-      shimmerTimerRef.current = window.setTimeout(() => {
-        setShimmerId(null);
-        shimmerTimerRef.current = null;
-      }, 1050);
+      triggerShimmer(targetId);
 
       toast.success(
         `审批单 ${res.approval_id} 已${modalState.decision === "approved" ? "批准" : "拒绝"}`,
@@ -567,6 +696,166 @@ export function ApprovalsView({
     }
   };
 
+  const handleStartWorkorder = async (wo: WorkorderItem) => {
+    if (!canDecide) {
+      toast.warning("只读巡检视角无维修工单执行权限。");
+      return;
+    }
+    const id = wo.workorder_id;
+    if (startingIdsRef.current.has(id)) return;
+
+    startingIdsRef.current.add(id);
+    setStartingIds(new Set(startingIdsRef.current));
+    const controller = new AbortController();
+    startAbortMapRef.current.set(id, controller);
+
+    try {
+      const res = await apiClient.startWorkorder(id, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      triggerShimmer(id);
+      toast.success(`工单 ${res.workorder.workorder_id} 已接单开工`, {
+        description: `接单人 ${res.workorder.started_by ?? currentUser?.username ?? "当前工程师"} · 状态已更新为「维修中」`,
+      });
+      await loadApprovals(false);
+      onApprovalsChanged();
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
+      if (err instanceof ApiClientError && err.status === 409) {
+        toast.warning(`工单状态已变更（409 Conflict · ${err.errorCode}）`, {
+          description: `${err.message}，列表已自动刷新。`,
+        });
+        await loadApprovals(false);
+        onApprovalsChanged();
+      } else if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error(err instanceof Error ? err.message : "接单开工失败");
+      }
+    } finally {
+      if (startAbortMapRef.current.get(id) === controller) {
+        startAbortMapRef.current.delete(id);
+      }
+      startingIdsRef.current.delete(id);
+      setStartingIds(new Set(startingIdsRef.current));
+    }
+  };
+
+  const openCompleteModal = (wo: WorkorderItem) => {
+    if (!canDecide) {
+      toast.warning("只读巡检视角无维修工单完工闭环权限。");
+      return;
+    }
+    completeAbortRef.current?.abort();
+    completeAbortRef.current = null;
+    setCompleteNotes("");
+    setCompleteParts("");
+    setRestoreDeviceRunning(true);
+    setResolveRelatedAlerts(true);
+    setSaveAsSop(false);
+    setSopTitle("");
+    setCompleteTarget(wo);
+  };
+
+  const closeCompleteModal = () => {
+    if (completing) return;
+    completeAbortRef.current?.abort();
+    completeAbortRef.current = null;
+    setCompleteTarget(null);
+  };
+
+  const handleConfirmComplete = async () => {
+    if (!completeTarget || completing) return;
+    const trimmedNotes = completeNotes.trim();
+    if (trimmedNotes.length < 5) {
+      toast.warning("实际处置说明至少需要 5 个字符，请补充具体排障与恢复措施。");
+      return;
+    }
+    if (trimmedNotes.length > 4000) {
+      toast.warning("实际处置说明不能超过 4000 字。");
+      return;
+    }
+    const trimmedParts = completeParts.trim();
+    if (trimmedParts.length > 500) {
+      toast.warning("更换备件记录不能超过 500 字。");
+      return;
+    }
+    const trimmedSopTitle = saveAsSop ? sopTitle.trim() : "";
+    if (saveAsSop && trimmedSopTitle.length > 0 && trimmedSopTitle.length < 2) {
+      toast.warning("自定义 SOP 标题至少需要 2 个字符，或留空由系统自动生成。");
+      return;
+    }
+
+    const targetId = completeTarget.workorder_id;
+    completeAbortRef.current?.abort();
+    const controller = new AbortController();
+    completeAbortRef.current = controller;
+    setCompleting(true);
+
+    try {
+      const res = await apiClient.completeWorkorder(
+        targetId,
+        {
+          resolution_notes: trimmedNotes,
+          replaced_parts: trimmedParts,
+          restore_device_running: restoreDeviceRunning,
+          resolve_related_alerts: resolveRelatedAlerts,
+          save_as_sop: saveAsSop,
+          sop_title: saveAsSop && trimmedSopTitle ? trimmedSopTitle : null,
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted) return;
+
+      setCompleteTarget(null);
+      setCompleteNotes("");
+      setCompleteParts("");
+      setSopTitle("");
+      triggerShimmer(targetId);
+
+      const summaryParts: string[] = ["工单已完工"];
+      if (res.device_restored) {
+        summaryParts.push(
+          res.previous_device_status === "maintenance"
+            ? "已解除停机维护锁"
+            : "设备已恢复运行",
+        );
+      }
+      if (res.resolved_alerts_count > 0) {
+        summaryParts.push(`消除 ${res.resolved_alerts_count} 条告警`);
+      }
+      if (res.created_sop_doc_id) {
+        summaryParts.push("已沉淀专属 SOP");
+      }
+
+      toast.success(summaryParts.join(" · "), {
+        description: res.created_sop_title
+          ? `知识库已 0 秒热重载：${res.created_sop_title}`
+          : `工单 ${res.workorder.workorder_id} 闭环记录已写入不可篡改审计日志。`,
+      });
+      await loadApprovals(false);
+      onApprovalsChanged();
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
+      if (err instanceof ApiClientError && err.status === 409) {
+        setCompleteTarget(null);
+        toast.warning(`工单已完成或状态已变更（409 Conflict · ${err.errorCode}）`, {
+          description: `${err.message}，队列已自动同步。`,
+        });
+        await loadApprovals(false);
+        onApprovalsChanged();
+      } else if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error(err instanceof Error ? err.message : "提交工单完工闭环失败");
+      }
+    } finally {
+      if (completeAbortRef.current === controller) {
+        completeAbortRef.current = null;
+      }
+      setCompleting(false);
+    }
+  };
+
   const copyText = async (key: string, value: string, label: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -582,47 +871,82 @@ export function ApprovalsView({
     }
   };
 
-  return (
-    <div className="mx-auto max-w-[780px] space-y-7">
-      {/* Frameless Editorial Header (Zero Top Banner Box) + Segmented Status Filter */}
-      <header className="flex flex-wrap items-end justify-between gap-4 pt-1">
-        <div className="space-y-1.5">
-          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            HUMAN-IN-THE-LOOP
-          </div>
-          <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
-            人工审批
-          </h2>
-          <p className="m-0 text-[13px] text-[var(--text-muted)]">
-            所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志
-          </p>
-        </div>
+  const completeNotesTrimmedLen = completeNotes.trim().length;
+  const completeRestoreHint = useMemo(() => {
+    if (!completeTarget) return "";
+    if (completeTarget.device_status === "maintenance") {
+      return "将解除 HITL 停机维护锁，并清除实时故障模拟状态";
+    }
+    if (
+      completeTarget.device_status === "offline" ||
+      completeTarget.device_status === "idle"
+    ) {
+      return "离线/待机设备将保持原态，不会误标运行";
+    }
+    if (
+      completeTarget.device_status === "fault" ||
+      completeTarget.device_status === "warning"
+    ) {
+      return "将设备从异常态恢复为运行中，并重置故障模拟";
+    }
+    return "设备当前已处于运行态，完工后保持正常运行";
+  }, [completeTarget]);
 
-        <div className="flex flex-wrap items-center gap-2">
+  return (
+    <div className="mx-auto max-w-[780px] space-y-6">
+      {/* Frameless Editorial Header + Lightweight Secondary Section Switch (待审批 | 维修工单) */}
+      <header className="space-y-4 pt-1">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
+              {activeSection === "approvals"
+                ? "HUMAN-IN-THE-LOOP"
+                : "WORKORDER EXECUTION CLOSURE"}
+            </div>
+            <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
+              人工审批
+            </h2>
+            <p className="m-0 text-[13px] text-[var(--text-muted)]">
+              {activeSection === "approvals"
+                ? "所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志"
+                : "已批准工单在此接单开工与完工闭环，支持设备复归、消警与一键沉淀专属 SOP"}
+            </p>
+          </div>
+
+          {/* Apple / Linear Spring Secondary Switch: 待审批 | 维修工单 */}
           <div
             role="tablist"
-            aria-label="审批状态筛选"
+            aria-label="审批与维修工单切换"
+            data-approvals-section-switch="true"
             className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
           >
             {(
               [
-                { id: "pending", label: "待审批", count: counts.pending },
-                { id: "approved", label: "已批准", count: counts.approved },
-                { id: "rejected", label: "已拒绝", count: counts.rejected },
-                { id: "all", label: "全部", count: counts.all },
+                {
+                  id: "approvals",
+                  label: "待审批",
+                  count: counts.pending,
+                  accent: counts.pending > 0,
+                },
+                {
+                  id: "workorders",
+                  label: "维修工单",
+                  count: woCounts.open,
+                  accent: woCounts.open > 0,
+                },
               ] as const
-            ).map((opt) => {
-              const active = statusFilter === opt.id;
+            ).map((sec) => {
+              const active = activeSection === sec.id;
               return (
                 <button
-                  key={opt.id}
+                  key={sec.id}
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  data-approval-filter={opt.id}
-                  onClick={() => setStatusFilter(opt.id)}
+                  data-approvals-section={sec.id}
+                  onClick={() => setActiveSection(sec.id)}
                   className={cn(
-                    "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                     active
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -630,28 +954,139 @@ export function ApprovalsView({
                 >
                   {active && (
                     <motion.span
-                      layoutId="approval-filter-pill"
+                      layoutId="approvals-section-pill"
                       transition={APPLE_SPRING}
-                      className="liquid-pill-active absolute inset-0 rounded-full"
+                      aria-hidden="true"
+                      className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
                     />
                   )}
-                  <span className="relative z-10">{opt.label}</span>
+                  <span className="relative z-10">{sec.label}</span>
                   <span
+                    data-section-badge={sec.id}
                     className={cn(
                       "relative z-10 font-mono text-[10.5px] tabular-nums",
-                      active ? "text-[var(--text-secondary)]" : "opacity-65",
+                      sec.accent
+                        ? active
+                          ? "font-semibold text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)]"
+                        : "opacity-55",
                     )}
                   >
-                    {opt.count}
+                    {sec.count}
                   </span>
                 </button>
               );
             })}
           </div>
+        </div>
+
+        {/* Sub-Filter Bar + Refresh */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-4">
+          {activeSection === "approvals" ? (
+            <div
+              role="tablist"
+              aria-label="审批状态筛选"
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            >
+              {(
+                [
+                  { id: "pending", label: "待审批", count: counts.pending },
+                  { id: "approved", label: "已批准", count: counts.approved },
+                  { id: "rejected", label: "已拒绝", count: counts.rejected },
+                  { id: "all", label: "全部", count: counts.all },
+                ] as const
+              ).map((opt) => {
+                const active = statusFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-approval-filter={opt.id}
+                    onClick={() => setStatusFilter(opt.id)}
+                    className={cn(
+                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      active
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="approval-filter-pill"
+                        transition={APPLE_SPRING}
+                        className="liquid-pill-active absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
+                    <span
+                      className={cn(
+                        "relative z-10 font-mono text-[10.5px] tabular-nums",
+                        active ? "text-[var(--text-secondary)]" : "opacity-65",
+                      )}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div
+              role="tablist"
+              aria-label="维修工单状态筛选"
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            >
+              {(
+                [
+                  { id: "approved", label: "待开工", count: woCounts.approved },
+                  { id: "in_progress", label: "维修中", count: woCounts.in_progress },
+                  { id: "resolved", label: "已完工", count: woCounts.resolved },
+                  { id: "all", label: "全部", count: woCounts.all },
+                ] as const
+              ).map((opt) => {
+                const active = woStatusFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-workorder-filter={opt.id}
+                    onClick={() => setWoStatusFilter(opt.id)}
+                    className={cn(
+                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      active
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="workorder-filter-pill"
+                        transition={APPLE_SPRING}
+                        className="liquid-pill-active absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
+                    <span
+                      className={cn(
+                        "relative z-10 font-mono text-[10.5px] tabular-nums",
+                        active ? "text-[var(--text-secondary)]" : "opacity-65",
+                      )}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <button
             type="button"
-            aria-label="刷新审批队列"
+            aria-label={activeSection === "approvals" ? "刷新审批队列" : "刷新维修工单"}
             onClick={() => void loadApprovals(true)}
             disabled={loading}
             className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
@@ -667,7 +1102,11 @@ export function ApprovalsView({
           className="flex items-center gap-2 text-xs text-[var(--text-muted)]"
         >
           <Lock className="h-3.5 w-3.5 shrink-0" />
-          <span>只读巡检视角：当前仅可查阅审批决策与审计详情，需运维或管理员角色执行批准或拒绝。</span>
+          <span>
+            {activeSection === "approvals"
+              ? "只读巡检视角：当前仅可查阅审批决策与审计详情，需运维或管理员角色执行批准或拒绝。"
+              : "只读巡检视角：当前仅可查阅维修工单进度与处置闭环记录，需运维或管理员角色接单或完工。"}
+          </span>
         </div>
       )}
 
@@ -680,35 +1119,37 @@ export function ApprovalsView({
         </div>
       )}
 
-      {/* Linear Inbox / Apple Pay Receipt Single-Layer Approval Cards */}
-      {loading && allApprovals.length === 0 ? (
-        <div className="space-y-4">
-          <Skeleton className="h-[236px] rounded-[24px]" />
-          <Skeleton className="h-[236px] rounded-[24px]" />
-        </div>
-      ) : approvals.length === 0 ? (
-        <div
-          data-approvals-empty="true"
-          className="flex flex-col items-center justify-center py-20 text-center"
-        >
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
-            <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
-          </div>
-          <p className="mt-4 mb-0 text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
-            {statusFilter === "pending"
-              ? "当前无待授权操作"
-              : "当前筛选下暂无审批记录"}
-          </p>
-          <p className="mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
-            {statusFilter === "pending"
-              ? "所有受控写指令均已闭环，高风险操作将在落库前自动拦截并呈递至此"
-              : "可在「工作台」发起协同诊断以生成新的受控工单或停机建议"}
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          <AnimatePresence mode="popLayout" initial={false}>
-            {approvals.map((item, idx) => {
+      {/* SECTION 1: HITL Approvals Queue */}
+      {activeSection === "approvals" && (
+        <>
+          {loading && allApprovals.length === 0 ? (
+            <div className="space-y-4">
+              <Skeleton className="h-[236px] rounded-[24px]" />
+              <Skeleton className="h-[236px] rounded-[24px]" />
+            </div>
+          ) : approvals.length === 0 ? (
+            <div
+              data-approvals-empty="true"
+              className="flex flex-col items-center justify-center py-20 text-center"
+            >
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+                <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <p className="mt-4 mb-0 text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
+                {statusFilter === "pending"
+                  ? "当前无待授权操作"
+                  : "当前筛选下暂无审批记录"}
+              </p>
+              <p className="mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
+                {statusFilter === "pending"
+                  ? "所有受控写指令均已闭环，高风险操作将在落库前自动拦截并呈递至此"
+                  : "可在「工作台」发起协同诊断以生成新的受控工单或停机建议"}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <AnimatePresence mode="popLayout" initial={false}>
+                {approvals.map((item, idx) => {
               const isPending = item.status === "pending";
               const safePayload = isPlainRecord(item.payload) ? item.payload : {};
               const model = buildHumanApprovalModel(item, deviceNameById);
@@ -1041,9 +1482,712 @@ export function ApprovalsView({
                 </motion.article>
               );
             })}
-          </AnimatePresence>
+              </AnimatePresence>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* SECTION 2: Maintenance Workorder Execution Closure Queue */}
+      {activeSection === "workorders" && (
+        <div data-workorders-view="true">
+          {loading && allWorkorders.length === 0 ? (
+            <div className="space-y-4">
+              <Skeleton className="h-[248px] rounded-[24px]" />
+              <Skeleton className="h-[248px] rounded-[24px]" />
+            </div>
+          ) : visibleWorkorders.length === 0 ? (
+            <div
+              data-workorders-empty="true"
+              className="flex flex-col items-center justify-center py-20 text-center"
+            >
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+                <Wrench className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <p className="mt-4 mb-0 text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
+                {woStatusFilter === "approved"
+                  ? "当前无待开工维修工单"
+                  : woStatusFilter === "in_progress"
+                    ? "当前无维修中工单"
+                    : woStatusFilter === "resolved"
+                      ? "暂无已完工历史工单"
+                      : "暂无已批准的维修工单"}
+              </p>
+              <p className="mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
+                可在「待审批」中批准工单草稿后，在此接单开工并完成设备复归与 SOP 沉淀闭环
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <AnimatePresence mode="popLayout" initial={false}>
+                {visibleWorkorders.map((wo, idx) => {
+                  const statusLabel =
+                    getOwn(WORKORDER_STATUS_LABELS, wo.status) ?? "处理中";
+                  const statusDot =
+                    getOwn(WORKORDER_STATUS_DOTS, wo.status) ??
+                    WORKORDER_STATUS_DOTS.approved;
+                  const priorityLabel =
+                    getOwn(PRIORITY_LABELS, wo.priority) ?? "常规";
+                  const devStatusInfo =
+                    getOwn(DEVICE_STATUS_META, wo.device_status) ??
+                    DEVICE_STATUS_META.offline;
+                  const callerLabel =
+                    getOwn(
+                      CALLER_AGENT_LABELS,
+                      wo.created_by_agent.trim().toLowerCase(),
+                    ) ?? wo.created_by_agent;
+                  const cleanTitle = humanizeOperationsCopy(wo.title);
+                  const cleanDesc = humanizeOperationsCopy(wo.description);
+                  const isDetailOpen = expandedWoDetails.has(wo.workorder_id);
+                  const isStarting = startingIds.has(wo.workorder_id);
+                  const showWave = shimmerId === wo.workorder_id;
+                  const woIdCopyKey = `wo-${wo.workorder_id}`;
+                  const woDevCopyKey = `wo-dev-${wo.workorder_id}`;
+                  const woSopCopyKey = `wo-sop-${wo.workorder_id}`;
+                  const displayTime = wo.completed_at ?? wo.started_at ?? wo.created_at;
+
+                  return (
+                    <motion.article
+                      key={wo.workorder_id}
+                      layout
+                      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                      animate={{
+                        opacity: 1,
+                        y: 0,
+                        transition: {
+                          duration: 0.24,
+                          delay: appleStaggerDelay(idx, 0.03),
+                          ease: APPLE_EASE,
+                        },
+                      }}
+                      exit={
+                        prefersReduced
+                          ? { opacity: 0, transition: { duration: 0.1, delay: 0 } }
+                          : {
+                              opacity: 0,
+                              scale: 0.985,
+                              y: -4,
+                              transition: {
+                                duration: 0.14,
+                                delay: 0,
+                                ease: APPLE_EASE_EXIT,
+                              },
+                            }
+                      }
+                      transition={{
+                        layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
+                      }}
+                      onPointerMove={cardSpotlight.onPointerMove}
+                      onPointerLeave={cardSpotlight.onPointerLeave}
+                      data-apple-surface="true"
+                      data-workorder-card={wo.workorder_id}
+                      data-workorder-status={wo.status}
+                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
+                    >
+                      {showWave && (
+                        <div
+                          aria-hidden="true"
+                          className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
+                          style={{
+                            background:
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
+                            filter: "blur(16px)",
+                          }}
+                        />
+                      )}
+
+                      {/* Top Quiet Metadata Line */}
+                      <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                          <span
+                            className={cn(
+                              "h-1.5 w-1.5 shrink-0 rounded-full",
+                              statusDot,
+                            )}
+                          />
+                          <span className="font-medium">
+                            {statusLabel} · {priorityLabel}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                          {formatDateTime(displayTime)}
+                        </span>
+                      </div>
+
+                      {/* Natural Chinese Workorder Title */}
+                      <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
+                        {cleanTitle}
+                      </h3>
+
+                      {/* Clean Fault Summary */}
+                      <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
+                        {cleanDesc}
+                      </p>
+
+                      {/* Frameless Apple Spec Row */}
+                      <div
+                        data-workorder-facts="true"
+                        className="relative z-10 mt-5 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs"
+                      >
+                        <div className="inline-flex items-baseline gap-1.5">
+                          <span className="text-[var(--text-muted)]">目标设备</span>
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {wo.device_name}
+                          </span>
+                        </div>
+
+                        <div className="inline-flex items-baseline gap-1.5">
+                          <span className="text-[var(--text-muted)]">设备状态</span>
+                          {wo.device_status === "maintenance" ? (
+                            <span
+                              data-wo-maintenance-lock={wo.workorder_id}
+                              className="inline-flex items-center gap-1 font-medium text-amber-600/95 dark:text-amber-400"
+                            >
+                              <Lock className="h-3 w-3 shrink-0" />
+                              <span>停机维护锁定</span>
+                            </span>
+                          ) : (
+                            <span
+                              className={cn(
+                                "font-medium",
+                                devStatusInfo.tone === "danger"
+                                  ? "text-rose-600/90 dark:text-rose-400"
+                                  : devStatusInfo.tone === "warn"
+                                    ? "text-amber-600/90 dark:text-amber-400"
+                                    : devStatusInfo.tone === "ok"
+                                      ? "text-emerald-600/90 dark:text-emerald-400"
+                                      : "text-[var(--text-primary)]",
+                              )}
+                            >
+                              {devStatusInfo.label}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="inline-flex items-baseline gap-1.5">
+                          <span className="text-[var(--text-muted)]">活跃告警</span>
+                          <span
+                            className={cn(
+                              "font-mono font-medium tabular-nums",
+                              wo.active_alert_count > 0
+                                ? "text-rose-600/90 dark:text-rose-400"
+                                : "text-[var(--text-primary)]",
+                            )}
+                          >
+                            {wo.active_alert_count} 条
+                          </span>
+                        </div>
+
+                        <div className="inline-flex items-baseline gap-1.5">
+                          <span className="text-[var(--text-muted)]">
+                            {wo.completed_by
+                              ? "完工工程师"
+                              : wo.started_by
+                                ? "接单人"
+                                : "发起方"}
+                          </span>
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {wo.completed_by ?? wo.started_by ?? callerLabel}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Resolved Closure Receipt (Frameless Hairline Section, Zero Nested Gray Box) */}
+                      {wo.status === "resolved" && (
+                        <div
+                          data-workorder-resolution={wo.workorder_id}
+                          className="relative z-10 mt-5 border-t border-[var(--glass-hairline)] pt-4 space-y-2.5"
+                        >
+                          {wo.resolution_notes && (
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                                实际处置记录
+                              </div>
+                              <p className="m-0 whitespace-pre-wrap text-[13px] leading-[1.65] text-[var(--text-primary)]">
+                                {wo.resolution_notes}
+                              </p>
+                            </div>
+                          )}
+
+                          {wo.replaced_parts && wo.replaced_parts.trim().length > 0 && (
+                            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
+                              <span className="text-[var(--text-muted)]">更换备件</span>
+                              <span className="text-[var(--text-secondary)]">
+                                {wo.replaced_parts}
+                              </span>
+                            </div>
+                          )}
+
+                          {wo.sop_doc_id && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                data-wo-sop-link={wo.workorder_id}
+                                onClick={() => onOpenKnowledge?.(wo.device_id)}
+                                className="inline-flex items-center gap-2 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 transition-colors hover:bg-emerald-500/[0.15] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                              >
+                                <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                                <span>已沉淀设备专属 SOP · 前往知识库 →</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Collapsible Technical & Audit Details Drawer */}
+                      <AnimatePresence initial={false}>
+                        {isDetailOpen && (
+                          <motion.div
+                            data-wo-detail-panel={wo.workorder_id}
+                            initial={prefersReduced ? false : { opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: "auto" }}
+                            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                            transition={{ duration: 0.2, ease: APPLE_EASE }}
+                            className="relative z-10 overflow-hidden"
+                          >
+                            <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4">
+                              <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">工单编号</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`复制工单编号 ${wo.workorder_id}`}
+                                    onClick={() =>
+                                      void copyText(
+                                        woIdCopyKey,
+                                        wo.workorder_id,
+                                        wo.workorder_id,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <span className="truncate">{wo.workorder_id}</span>
+                                    {copiedKey === woIdCopyKey ? (
+                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                    )}
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">设备编号</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`复制设备编号 ${wo.device_id}`}
+                                    onClick={() =>
+                                      void copyText(
+                                        woDevCopyKey,
+                                        wo.device_id,
+                                        wo.device_id,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <span className="truncate">{wo.device_id}</span>
+                                    {copiedKey === woDevCopyKey ? (
+                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                    )}
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">所属产线</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {wo.line_id ?? "—"}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">关联告警</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {wo.alert_id ?? "无关联告警"}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">创建来源</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {wo.created_by_agent}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">创建时间</span>
+                                  <span className="truncate font-mono text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+                                    {formatDateTime(wo.created_at)}
+                                  </span>
+                                </div>
+
+                                {wo.started_by && (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[var(--text-muted)]">接单开工</span>
+                                    <span className="truncate font-mono text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+                                      {wo.started_by}
+                                      {wo.started_at
+                                        ? ` · ${formatDateTime(wo.started_at)}`
+                                        : ""}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {wo.completed_by && (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[var(--text-muted)]">完工闭环</span>
+                                    <span className="truncate font-mono text-[11.5px] tabular-nums text-[var(--text-secondary)]">
+                                      {wo.completed_by}
+                                      {wo.completed_at
+                                        ? ` · ${formatDateTime(wo.completed_at)}`
+                                        : ""}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {wo.sop_doc_id && (
+                                  <div className="flex items-center justify-between gap-2 sm:col-span-2">
+                                    <span className="text-[var(--text-muted)]">沉淀 SOP 编号</span>
+                                    <button
+                                      type="button"
+                                      aria-label={`复制 SOP 编号 ${wo.sop_doc_id}`}
+                                      onClick={() =>
+                                        void copyText(
+                                          woSopCopyKey,
+                                          wo.sop_doc_id ?? "",
+                                          wo.sop_doc_id ?? "SOP 编号",
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                    >
+                                      <span className="truncate">{wo.sop_doc_id}</span>
+                                      {copiedKey === woSopCopyKey ? (
+                                        <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                      ) : (
+                                        <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                      )}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+
+                      {/* Minimal Hairline Footer Bar */}
+                      <div className="relative z-10 mt-5 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                        <button
+                          type="button"
+                          aria-expanded={isDetailOpen}
+                          data-wo-detail-toggle={wo.workorder_id}
+                          onClick={() =>
+                            setExpandedWoDetails((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(wo.workorder_id)) {
+                                next.delete(wo.workorder_id);
+                              } else {
+                                next.add(wo.workorder_id);
+                              }
+                              return next;
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer self-start sm:self-auto"
+                        >
+                          <span>技术与审计详情</span>
+                          <ChevronDown
+                            className={cn(
+                              "h-3.5 w-3.5 transition-transform duration-150",
+                              isDetailOpen && "rotate-180",
+                            )}
+                          />
+                        </button>
+
+                        {wo.status === "resolved" ? (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
+                            <span>
+                              完工工程师{" "}
+                              <strong className="font-mono font-medium text-[var(--text-primary)]">
+                                {wo.completed_by ?? "—"}
+                              </strong>
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              {wo.completed_at ? formatDateTime(wo.completed_at) : "—"}
+                            </span>
+                          </div>
+                        ) : !canDecide ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                            <Lock className="h-3 w-3 shrink-0" />
+                            <span>只读视角 · 需运维或管理员执行</span>
+                          </span>
+                        ) : wo.status === "approved" ? (
+                          <div className="flex w-full sm:w-auto items-center gap-2">
+                            <RippleButton
+                              variant="glass"
+                              size="md"
+                              disabled={isStarting}
+                              data-wo-start-btn={wo.workorder_id}
+                              className="flex-1 sm:flex-initial h-9 px-4"
+                              onClick={() => void handleStartWorkorder(wo)}
+                            >
+                              {isStarting ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  <span>接单中…</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="h-3.5 w-3.5" />
+                                  <span>接单开工</span>
+                                </>
+                              )}
+                            </RippleButton>
+                            <RippleButton
+                              variant="apple"
+                              size="md"
+                              disabled={isStarting}
+                              data-wo-complete-btn={wo.workorder_id}
+                              className="flex-1 sm:flex-initial h-9 px-5 font-medium"
+                              onClick={() => openCompleteModal(wo)}
+                            >
+                              完工闭环
+                            </RippleButton>
+                          </div>
+                        ) : (
+                          <div className="flex w-full sm:w-auto items-center gap-2">
+                            <RippleButton
+                              variant="apple"
+                              size="md"
+                              data-wo-complete-btn={wo.workorder_id}
+                              className="flex-1 sm:flex-initial h-9 px-5 font-medium"
+                              onClick={() => openCompleteModal(wo)}
+                            >
+                              完工闭环
+                            </RippleButton>
+                          </div>
+                        )}
+                      </div>
+                    </motion.article>
+                  );
+                })}
+              </AnimatePresence>
+            </div>
+          )}
         </div>
       )}
+
+      {/* Apple Sheet Receipt Dialog: Workorder Completion Closure (1280x720 Zero-Clip Scrollable) */}
+      <Dialog
+        open={completeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) closeCompleteModal();
+        }}
+      >
+        <DialogContent
+          data-wo-complete-dialog="true"
+          className="max-w-[500px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-5 sm:p-6"
+        >
+          {completeTarget && (
+            <div className="space-y-4">
+              <div className="flex flex-col items-center text-center">
+                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#1d1d1f] text-white dark:bg-white dark:text-[#09090b]">
+                  <CheckCircle2 className="h-5 w-5" strokeWidth={2.2} />
+                </div>
+                <DialogTitle className="mt-2.5 text-[17px] font-semibold">
+                  维修工单完工闭环
+                </DialogTitle>
+                <DialogDescription className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {humanizeOperationsCopy(completeTarget.title)} ·{" "}
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {completeTarget.device_name}
+                  </span>
+                </DialogDescription>
+              </div>
+
+              <div className="space-y-3 border-t border-[var(--glass-hairline)] pt-3.5">
+                {/* 1. Resolution Notes (Required 5..4000) */}
+                <label className="block space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[var(--text-primary)]">
+                      实际处置说明 *
+                    </span>
+                    <span
+                      className={cn(
+                        "font-mono text-[10.5px] tabular-nums",
+                        completeNotesTrimmedLen > 0 && completeNotesTrimmedLen < 5
+                          ? "text-amber-600 dark:text-amber-400"
+                          : "text-[var(--text-muted)]",
+                      )}
+                    >
+                      {completeNotes.length}/4000
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
+                    maxLength={4000}
+                    value={completeNotes}
+                    onChange={(e) => setCompleteNotes(e.target.value)}
+                    data-complete-notes-input="true"
+                    placeholder="请详细记录故障根因确认、现场处置步骤与复检结果（至少 5 字）…"
+                    className="w-full resize-none rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                  />
+                  {completeNotesTrimmedLen > 0 && completeNotesTrimmedLen < 5 && (
+                    <span className="block text-[11px] text-amber-600 dark:text-amber-400">
+                      还需至少 {5 - completeNotesTrimmedLen} 个字符方可提交完工闭环。
+                    </span>
+                  )}
+                </label>
+
+                {/* 2. Replaced Parts (Optional <=500) */}
+                <label className="block space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      更换备件记录（选填）
+                    </span>
+                    <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                      {completeParts.length}/500
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    value={completeParts}
+                    onChange={(e) => setCompleteParts(e.target.value)}
+                    data-complete-parts-input="true"
+                    placeholder="例如：主轴前轴承 7014C × 2、主油路滤芯 × 1"
+                    className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                  />
+                </label>
+
+                {/* 3. Linked Execution Closure Switches (Clean Hairline Rows) */}
+                <div className="divide-y divide-[var(--glass-hairline)] border-y border-[var(--glass-hairline)]">
+                  <div className="flex items-center justify-between gap-4 py-2.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        同步恢复设备为运行态
+                      </div>
+                      <div
+                        className={cn(
+                          "text-[11px] leading-snug",
+                          completeTarget.device_status === "maintenance"
+                            ? "text-amber-600/95 dark:text-amber-400"
+                            : "text-[var(--text-muted)]",
+                        )}
+                      >
+                        {completeRestoreHint}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={restoreDeviceRunning}
+                      onCheckedChange={setRestoreDeviceRunning}
+                      aria-label="同步恢复设备为运行态"
+                      data-complete-restore-switch="true"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 py-2.5">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        自动消除该设备活跃告警
+                      </div>
+                      <div className="text-[11px] leading-snug text-[var(--text-muted)]">
+                        {completeTarget.active_alert_count > 0
+                          ? `当前共有 ${completeTarget.active_alert_count} 条未闭环告警，完工后将一并标记为已解决`
+                          : "当前该设备无活跃未闭环告警"}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={resolveRelatedAlerts}
+                      onCheckedChange={setResolveRelatedAlerts}
+                      aria-label="自动消除该设备活跃告警"
+                      data-complete-alerts-switch="true"
+                    />
+                  </div>
+
+                  <div className="py-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-medium text-[var(--text-primary)]">
+                          将本次排障经验沉淀为该设备专属 SOP
+                        </div>
+                        <div className="text-[11px] leading-snug text-[var(--text-muted)]">
+                          保存后 0 秒热重载至知识库，仅对该设备生效不串台
+                        </div>
+                      </div>
+                      <Switch
+                        checked={saveAsSop}
+                        onCheckedChange={setSaveAsSop}
+                        aria-label="将本次排障经验沉淀为该设备专属 SOP"
+                        data-complete-sop-switch="true"
+                      />
+                    </div>
+
+                    <AnimatePresence initial={false}>
+                      {saveAsSop && (
+                        <motion.div
+                          initial={prefersReduced ? false : { opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                          transition={{ duration: 0.16, ease: APPLE_EASE }}
+                          className="overflow-hidden"
+                        >
+                          <label className="block space-y-1 pt-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[var(--text-secondary)]">
+                                SOP 标题（选填，留空自动生成）
+                              </span>
+                              <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                                {sopTitle.length}/200
+                              </span>
+                            </div>
+                            <input
+                              type="text"
+                              maxLength={200}
+                              value={sopTitle}
+                              onChange={(e) => setSopTitle(e.target.value)}
+                              data-complete-sop-title-input="true"
+                              placeholder={`【实战沉淀】${completeTarget.device_name} — ${humanizeOperationsCopy(completeTarget.title)}`}
+                              className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                            />
+                          </label>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 pt-0.5">
+                <RippleButton
+                  variant="apple"
+                  size="md"
+                  data-complete-submit-btn="true"
+                  className="h-10 w-full font-semibold"
+                  onClick={() => void handleConfirmComplete()}
+                  disabled={completing || completeNotesTrimmedLen < 5}
+                >
+                  {completing ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>提交闭环中…</span>
+                    </>
+                  ) : (
+                    <span>确认完工闭环</span>
+                  )}
+                </RippleButton>
+                <button
+                  type="button"
+                  disabled={completing}
+                  onClick={closeCompleteModal}
+                  className="w-full py-1 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Apple Centered Receipt Confirmation Dialog (Viewport-Safe Scroll) */}
       <Dialog

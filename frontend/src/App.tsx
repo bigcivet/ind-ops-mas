@@ -1596,6 +1596,7 @@ export function App() {
                 currentUser={auth.user}
                 userRole={effectiveRole}
                 onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
+                onOpenKnowledge={handleJumpToKnowledge}
               />
             )}
             {activeTab === "assets" && (
