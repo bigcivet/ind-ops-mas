@@ -508,7 +508,7 @@ export function ApprovalsView({
       setShimmerId(null);
       shimmerTimerRef.current = null;
     }, 1050);
-  }, [showArchived]);
+  }, []);
 
   const loadApprovals = useCallback(async (manual = false) => {
     loadAbortRef.current?.abort();
@@ -580,7 +580,7 @@ export function ApprovalsView({
         setLoading(false);
       }
     }
-  }, []);
+  }, [showArchived]);
 
   useEffect(() => {
     void loadApprovals(false);
@@ -1165,7 +1165,7 @@ export function ApprovalsView({
               const approvalCopyKey = `appr-${item.approval_id}`;
               const targetCopyKey = `target-${item.approval_id}`;
               const payloadCopyKey = `payload-${item.approval_id}`;
-              const payloadDisplayJson = JSON.stringify(safePayload, null, 2).replace(/\\n/g, "\n");
+              const payloadDisplayJson = JSON.stringify(safePayload, null, 2);
 
               return (
                 <motion.article

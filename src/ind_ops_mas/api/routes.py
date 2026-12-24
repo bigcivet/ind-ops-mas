@@ -560,6 +560,16 @@ def _set_approval_archived(
         row = session.scalar(select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id))
         if row is None:
             raise ApiServiceError(404, "RESOURCE_NOT_FOUND", f"Approval request '{approval_id}' not found.")
+        if archived and row.status == ApprovalStatus.PENDING.value:
+            raise ApiServiceError(409, "APPROVAL_PENDING_CANNOT_ARCHIVE", "Pending approvals cannot be archived.")
+        if (row.archived_at is not None) == archived:
+            return ApprovalItem(
+                approval_id=row.approval_id, run_id=row.run_id, action_type=ApprovalActionType(row.action_type),
+                target_id=row.target_id, caller_agent=row.caller_agent, tool_name=row.tool_name,
+                payload=_parse_json_object(row.payload_json), summary=row.summary, status=ApprovalStatus(row.status),
+                reviewer=row.reviewer, review_comment=row.review_comment, created_at=row.created_at,
+                decided_at=row.decided_at, archived_at=row.archived_at,
+            )
         row.archived_at = utc_now() if archived else None
         now = utc_now()
         session.add(AuditLog(
@@ -607,6 +617,7 @@ def decide_approval(
                 .where(
                     ApprovalRequest.approval_id == approval_id,
                     ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    ApprovalRequest.archived_at.is_(None),
                 )
                 .values(
                     status=decision_req.decision,
@@ -628,6 +639,8 @@ def decide_approval(
                         f"Approval request '{approval_id}' not found.",
                         detail={"approval_id": approval_id},
                     )
+                if existing.archived_at is not None:
+                    raise ApiServiceError(409, "APPROVAL_ARCHIVED", "Archived approvals cannot be decided; restore it first.")
                 raise ApiServiceError(
                     409,
                     "APPROVAL_ALREADY_DECIDED",

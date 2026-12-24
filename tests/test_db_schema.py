@@ -68,6 +68,57 @@ def test_approval_archive_column_is_nullable_and_indexed(tmp_path: Path) -> None
     engine.dispose()
 
 
+def test_legacy_approval_table_rebuild_adds_archived_at_idempotently(tmp_path: Path) -> None:
+    from sqlalchemy import text
+
+    db_url = _sqlite_url(tmp_path / "legacy-approval.db")
+    engine = init_db(db_url)
+    with engine.begin() as conn:
+        conn.execute(text("DROP INDEX IF EXISTS ix_approval_requests_archived_at"))
+        conn.execute(text("ALTER TABLE approval_requests RENAME TO approval_requests_current"))
+        conn.execute(text("""
+            CREATE TABLE approval_requests (
+                approval_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                run_id VARCHAR(64), action_type VARCHAR(64) NOT NULL,
+                target_id VARCHAR(64) NOT NULL, caller_agent VARCHAR(64) NOT NULL,
+                tool_name VARCHAR(64) NOT NULL, payload_json TEXT NOT NULL,
+                summary TEXT NOT NULL, status VARCHAR(32) NOT NULL,
+                reviewer VARCHAR(64), review_comment TEXT,
+                created_at DATETIME NOT NULL, decided_at DATETIME,
+                CONSTRAINT ck_approval_requests_action_type CHECK (
+                    action_type IN ('draft_workorder', 'request_status_change', 'request_shutdown_advice')
+                ),
+                CONSTRAINT ck_approval_requests_status CHECK (status IN ('pending', 'approved', 'rejected')),
+                CONSTRAINT ck_approval_requests_decision_consistency CHECK (
+                    (status = 'pending' AND reviewer IS NULL AND decided_at IS NULL) OR
+                    (status IN ('approved', 'rejected') AND reviewer IS NOT NULL AND length(trim(reviewer)) > 0 AND decided_at IS NOT NULL)
+                )
+            )
+        """))
+        conn.execute(text("""
+            INSERT INTO approval_requests
+            (approval_id, run_id, action_type, target_id, caller_agent, tool_name, payload_json,
+             summary, status, reviewer, review_comment, created_at, decided_at)
+            VALUES ('appr-legacy-001', NULL, 'draft_workorder', 'wo-legacy', 'ops', 'draft',
+                    '{"keep":"<script>alert(1)</script>"}', 'legacy row', 'approved',
+                    'admin', 'kept', '2025-01-01T00:00:00', '2025-01-01T00:01:00')
+        """))
+        conn.execute(text("DROP TABLE approval_requests_current"))
+    engine.dispose()
+
+    for _ in range(2):
+        migrated = init_db(db_url)
+        cols = {column["name"] for column in inspect(migrated).get_columns("approval_requests")}
+        assert "archived_at" in cols
+        assert any("archived_at" in index["column_names"] for index in inspect(migrated).get_indexes("approval_requests"))
+        with migrated.connect() as conn:
+            row = conn.execute(text("SELECT approval_id, status, archived_at, payload_json FROM approval_requests WHERE approval_id = 'appr-legacy-001'")).one()
+            assert tuple(row) == (
+                "appr-legacy-001", "approved", None, '{"keep":"<script>alert(1)</script>"}'
+            )
+        migrated.dispose()
+
+
 def test_settings_offline_mode_semantics_all_combinations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("IND_OPS_LLM_API_KEY", raising=False)
     monkeypatch.delenv("IND_OPS_OFFLINE_FALLBACK", raising=False)
