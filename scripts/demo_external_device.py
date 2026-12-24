@@ -29,7 +29,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
+
+_MAX_HTTP_RESPONSE_BYTES: Final[int] = 65_536
 
 # 允许直接通过 `python scripts/demo_external_device.py` 运行（自动定位 src/）
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -138,13 +140,13 @@ def _push_http_frame(
     try:
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
             status_code = int(getattr(resp, "status", 200))
-            body_text = resp.read().decode("utf-8", errors="replace")
+            body_text = resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
             parsed = json.loads(body_text) if body_text.strip() else {}
             return status_code, parsed if isinstance(parsed, dict) else {"raw": parsed}
     except urllib.error.HTTPError as exc:
         body_text = ""
         if exc.fp is not None:
-            body_text = exc.fp.read().decode("utf-8", errors="replace")
+            body_text = exc.fp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
         try:
             parsed = json.loads(body_text) if body_text.strip() else {}
         except ValueError:
@@ -354,8 +356,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.count < 1:
         print("[错误] --count 必须 >= 1。")
         return 2
-    if args.interval < 0:
-        print("[错误] --interval 必须 >= 0。")
+    if not math.isfinite(args.interval) or args.interval < 0:
+        print("[错误] --interval 必须为非负有限数值。")
         return 2
     if args.mode == "mqtt":
         return _run_mqtt_demo(args)

@@ -157,14 +157,24 @@ class ErpSparePartsState:
         }
         self._reservations: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _validate_optional_str(value: Any, field_name: str) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(  # noqa: TRY004 - unified ValueError contract for MCP -32602 validation
+                f"参数 {field_name} 必须为字符串类型。"
+            )
+        return value.strip()
+
     def check_stock(
         self,
         *,
-        part_code: str | None = None,
-        device_type: str | None = None,
+        part_code: Any = None,
+        device_type: Any = None,
     ) -> dict[str, Any]:
-        code_filter = (part_code or "").strip().upper()
-        type_filter = (device_type or "").strip().lower()
+        code_filter = self._validate_optional_str(part_code, "part_code").upper()
+        type_filter = self._validate_optional_str(device_type, "device_type").lower()
         with self._lock:
             matched: list[dict[str, Any]] = []
             for item in self._parts.values():
@@ -192,16 +202,23 @@ class ErpSparePartsState:
     def reserve_part(
         self,
         *,
-        part_code: str,
-        quantity: int,
-        workorder_id: str | None = None,
-        requested_by: str | None = None,
+        part_code: Any,
+        quantity: Any,
+        workorder_id: Any = None,
+        requested_by: Any = None,
     ) -> dict[str, Any]:
-        code_key = (part_code or "").strip().upper()
+        # 在加锁与扣减库存之前完成全部参数类型及范围校验，杜绝先扣库存后报错导致的库存泄露
+        code_key = self._validate_optional_str(part_code, "part_code").upper()
         if not code_key:
             raise ValueError("参数 part_code 不能为空。")
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1 or quantity > 50:
             raise ValueError("参数 quantity 必须为 1..50 之间的正整数。")
+        clean_workorder_id = (
+            self._validate_optional_str(workorder_id, "workorder_id") or "unassigned"
+        )
+        clean_requested_by = (
+            self._validate_optional_str(requested_by, "requested_by") or "ind-ops-mas"
+        )
 
         with self._lock:
             item = self._parts.get(code_key)
@@ -223,8 +240,8 @@ class ErpSparePartsState:
                 "warehouse_bin": item["warehouse_bin"],
                 "remaining_stock": remaining,
                 "low_stock_alert": remaining <= item["safety_stock"],
-                "workorder_id": (workorder_id or "").strip() or "unassigned",
-                "requested_by": (requested_by or "").strip() or "ind-ops-mas",
+                "workorder_id": clean_workorder_id,
+                "requested_by": clean_requested_by,
                 "reserved_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
             self._reservations.append(reservation)
@@ -251,6 +268,7 @@ class _ErpMcpRequestHandler(BaseHTTPRequestHandler):
     """Streamable HTTP MCP JSON-RPC 2.0 请求处理器。"""
 
     server: ErpMcpHttpServer
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:
         # 静默标准库默认 stderr 访问日志，避免干扰演示与 pytest 输出
@@ -447,10 +465,21 @@ class _ErpMcpRequestHandler(BaseHTTPRequestHandler):
         arguments: dict[str, Any],
     ) -> None:
         if tool_name == "check_spare_parts_stock":
-            data = self.server.erp_state.check_stock(
-                part_code=arguments.get("part_code"),
-                device_type=arguments.get("device_type"),
-            )
+            try:
+                data = self.server.erp_state.check_stock(
+                    part_code=arguments.get("part_code"),
+                    device_type=arguments.get("device_type"),
+                )
+            except ValueError as exc:
+                self._send_json(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": str(exc)},
+                    },
+                )
+                return
             self._send_json(
                 200,
                 {
@@ -473,7 +502,7 @@ class _ErpMcpRequestHandler(BaseHTTPRequestHandler):
         if tool_name == "reserve_spare_part":
             try:
                 reservation = self.server.erp_state.reserve_part(
-                    part_code=str(arguments.get("part_code") or ""),
+                    part_code=arguments.get("part_code"),
                     quantity=arguments.get("quantity", 0),
                     workorder_id=arguments.get("workorder_id"),
                     requested_by=arguments.get("requested_by"),

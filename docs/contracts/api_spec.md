@@ -314,7 +314,7 @@
 | 审计日志查询 | `GET` | `/api/audit-logs` | **`admin` 专属** | Query: `limit? (1..200, 默认 50)`, `offset? (0..100000, 默认 0)`, `server_name? (<=64)`, `tool_name? (<=128)`, `caller_agent? (<=64)`, `status? (<=32: success/error/blocked)`, `keyword? (<=128)` → `AuditLogListResponse` |
 
 - **RBAC 红线**：与 `GET /api/users` 权限规范完全一致——开启鉴权时未登录返回 `401 UNAUTHORIZED`，`operator` 与 `viewer` 调用返回 `403 FORBIDDEN`，仅 `admin`（或未开启鉴权的匿名兼容模式）允许访问。
-- **排序与分页**：按 `created_at DESC, id DESC` 倒序返回，支持 `limit`（1..200）与 `offset`（0..100000）边界校验（越界返 `422 VALIDATION_ERROR`）。
+- **排序、分页与参数校验**：按 `created_at DESC, id DESC` 倒序返回，支持 `limit`（1..200）与 `offset`（0..100000）边界校验；`status` 严格采用 fail-closed 枚举校验（仅允许 `success` / `error` / `blocked`，忽略大小写与首尾空白，传入非法枚举值返 `422 VALIDATION_ERROR`）；所有字符串筛选参数（`server_name` / `tool_name` / `caller_agent` / `status` / `keyword`）均严格拒绝 `\x00` NUL 字节并返 `422 VALIDATION_ERROR`。
 
 ### 9.2 响应模型与统计口径
 
@@ -331,4 +331,4 @@
 ### 9.3 安全防护约定
 
 - **零 SQL 注入子串检索**：`keyword` 对 `tool_name`、`arguments_json`（`args_summary`）、`error_message`、`caller_agent`、`server_name`、`trace_id` 做大小写不敏感子串过滤，严格使用 SQLAlchemy 参数化 `LIKE ... ESCAPE '\'` 并对 `%`、`_`、`\` 通配符转义。
-- **凭证二次脱敏兜底**：返回每条 `AuditLogItem` 前，对 `args_summary`、`result_summary`、`error_message` 强制经过 `redact_secret(...)` 及 JSON 敏感键脱敏规则（覆盖 `Bearer <token>`、`sk-...`、`indops_...` 以及 JSON 中的 `api_key` / `auth_token` / `ingest_token` / `password` 等），确保历史或未来任意审计日志绝不回显明文密钥或设备 Token。
+- **凭证二次脱敏兜底**：返回每条 `AuditLogItem` 前，对 `args_summary`、`result_summary`、`error_message` 强制经过 JSON 敏感键（支持含转义引号 `\"` 的字符串值）及 `redact_secret(...)` 全形态脱敏规则（覆盖 `Bearer <token>`、`Basic <base64>`、大小写 `sk-...`/`SK-...`、`indops_...`、URL 嵌入式凭证 `https://user:pass@host`、以及 `api_key`/`auth_token`/`ingest_token`/`password`/`token`/`X-Device-Token` 等键值/请求头形态），确保历史或未来任意审计日志绝不回显明文密钥或设备 Token。

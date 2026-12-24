@@ -104,7 +104,7 @@ python -m ind_ops_mas.eval.charts --live-llm
 
 ## 代码质量检查与全量测试
 
-当前后端与端到端自动化测试套件共覆盖 **252 项核心 `pytest` 用例**（安装 `eval` 图表可选依赖后全量 **254 项**，零失败，Ruff 零告警）：
+当前后端与端到端自动化测试套件共覆盖 **255 项核心 `pytest` 用例**（安装 `eval` 图表可选依赖后全量 **257 项**，零失败，Ruff 零告警）：
 
 ```powershell
 # Python 代码规范检查

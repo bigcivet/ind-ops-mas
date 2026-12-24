@@ -626,3 +626,241 @@ def test_demo_external_device_build_telemetry_frame_normal_and_anomaly() -> None
     masked = dev_mod.mask_device_token(sample_token)
     assert sample_token not in masked
     assert "••••" in masked
+
+    # Non-finite --interval values (nan/inf) are rejected cleanly with exit code 2
+    assert dev_mod.main(["--interval", "nan"]) == 2
+    assert dev_mod.main(["--interval", "inf"]) == 2
+    assert dev_mod.main(["--interval", "-1"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #23 Review Red-Team Regressions (P1 Redaction & P2 Validation/Bounds)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_logs_full_spectrum_redaction_and_escaped_json_quotes(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        embedded_mqtt_broker=False,
+        live_telemetry=False,
+        auth_required=True,
+    )
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "audit_redaction_full.db"),
+        settings=cfg,
+        mount_frontend=False,
+    )
+
+    secret_upper_sk = "SK-UPPERCASE-KEY-778899"
+    secret_api_kv = "raw_api_key_9911"
+    secret_tok_kv = "plain_tok_2233"
+    secret_pwd_kv = "factory_pass_4455"
+    secret_xdev = "dev_secret_6677"
+    secret_basic = "dXNlcjpzZWNyZXRwYXNz"
+    secret_url_pass = "url_secret_8899"
+    secret_escaped_head = "headSecret111"
+    secret_escaped_tail = "tailSecret999"
+
+    # Unit check on redact_secret directly (no double bracket regression on token=indops_...)
+    assert redact_secret("token=indops_secret_12345 failed") == "token=[REDACTED] failed"
+    assert redact_secret(f"url=https://ops:{secret_url_pass}@erp.local/mcp") == (
+        "url=https://ops:[REDACTED]@erp.local/mcp"
+    )
+    assert secret_upper_sk not in redact_secret(f"Authorization error for {secret_upper_sk}")
+
+    with TestClient(app) as client:
+        runtime = app.state.runtime
+        with runtime.session_factory() as session:
+            session.add(
+                AuditLog(
+                    trace_id="trace-redact-full",
+                    server_name="factory-erp-mcp",
+                    caller_agent="operations",
+                    tool_name="probe_external",
+                    arguments_json=json.dumps(
+                        {
+                            "password": f'{secret_escaped_head}"middle"{secret_escaped_tail}',
+                            "note": "safe-context",
+                            "raw_uri": f"https://opsuser:{secret_url_pass}@erp.internal:8765/mcp",
+                            "kv_blob": (
+                                f"api_key={secret_api_kv}&token={secret_tok_kv};"
+                                f"password={secret_pwd_kv} X-Device-Token: {secret_xdev}"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    ok=False,
+                    error_message=(
+                        f"Auth failed with {secret_upper_sk}, Authorization: Basic {secret_basic}, "
+                        f"https://opsuser:{secret_url_pass}@erp.internal:8765/mcp, "
+                        f"api_key={secret_api_kv}, token={secret_tok_kv}, "
+                        f"password={secret_pwd_kv}, X-Device-Token: {secret_xdev}"
+                    ),
+                    latency_ms=15.0,
+                    created_at=utc_now(),
+                )
+            )
+            session.commit()
+
+        admin_headers, _ = _login_headers(client, "admin", "admin123")
+        resp = client.get("/api/audit-logs", headers=admin_headers)
+        assert resp.status_code == 200, resp.text
+        raw_text = resp.text
+
+        for secret in (
+            secret_upper_sk,
+            secret_api_kv,
+            secret_tok_kv,
+            secret_pwd_kv,
+            secret_xdev,
+            secret_basic,
+            secret_url_pass,
+            secret_escaped_head,
+            secret_escaped_tail,
+        ):
+            assert secret not in raw_text, f"Secret leaked in /api/audit-logs response: {secret}"
+
+        parsed = AuditLogListResponse.model_validate(resp.json())
+        item = next(it for it in parsed.items if it.trace_id == "trace-redact-full")
+        assert "safe-context" in item.args_summary
+        assert '"password": "[REDACTED]"' in item.args_summary
+        assert "[REDACTED]]" not in raw_text
+
+
+def test_audit_logs_fail_closed_status_enum_and_nul_byte_rejection(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        embedded_mqtt_broker=False,
+        live_telemetry=False,
+        auth_required=True,
+    )
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "audit_enum_nul.db"),
+        settings=cfg,
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_headers, _ = _login_headers(client, "admin", "admin123")
+
+        # Invalid status enum -> 422 VALIDATION_ERROR
+        r_bad_status = client.get(
+            "/api/audit-logs",
+            params={"status": "invalid_enum"},
+            headers=admin_headers,
+        )
+        assert r_bad_status.status_code == 422, r_bad_status.text
+        assert ApiErrorResponse.model_validate(r_bad_status.json()).error_code == "VALIDATION_ERROR"
+
+        # Case-insensitive valid status still succeeds
+        r_ok_status = client.get(
+            "/api/audit-logs",
+            params={"status": "  SUCCESS  "},
+            headers=admin_headers,
+        )
+        assert r_ok_status.status_code == 200
+
+        # NUL byte in any string filter parameter -> 422 VALIDATION_ERROR
+        for param_name in ("server_name", "tool_name", "caller_agent", "status", "keyword"):
+            r_nul = client.get(
+                "/api/audit-logs",
+                params={param_name: "abc\x00def"},
+                headers=admin_headers,
+            )
+            assert r_nul.status_code == 422, f"Expected 422 for NUL in {param_name}"
+            assert ApiErrorResponse.model_validate(r_nul.json()).error_code == "VALIDATION_ERROR"
+
+
+def test_demo_external_mcp_rejects_non_string_args_without_leaking_stock() -> None:
+    mcp_mod = _load_script_module("demo_external_mcp.py")
+    assert getattr(mcp_mod._ErpMcpRequestHandler, "timeout", None) == 10
+
+    server = mcp_mod.create_erp_mcp_server(host="127.0.0.1", port=0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{port}/mcp"
+
+    def _post_rpc(payload: dict[str, object]) -> dict[str, object]:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            assert resp.status == 200
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # Read initial stock of BRG-7214C-P4
+        init_stock = invoke_external_mcp_tool(
+            endpoint_url=endpoint,
+            tool_name="check_spare_parts_stock",
+            arguments={"part_code": "BRG-7214C-P4"},
+            timeout_seconds=5.0,
+        )
+        before_qty = int(init_stock["structuredContent"]["items"][0]["stock_qty"])
+
+        # 1. check_spare_parts_stock with non-string part_code -> JSON-RPC -32602
+        bad_check = _post_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "bad-check-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "check_spare_parts_stock",
+                    "arguments": {"part_code": 12345},
+                },
+            }
+        )
+        assert isinstance(bad_check.get("error"), dict)
+        assert bad_check["error"]["code"] == -32602
+
+        # 2. reserve_spare_part with non-string workorder_id -> -32602 AND stock unchanged
+        bad_reserve_wo = _post_rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": "bad-rsv-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "reserve_spare_part",
+                    "arguments": {
+                        "part_code": "BRG-7214C-P4",
+                        "quantity": 1,
+                        "workorder_id": 999,
+                    },
+                },
+            }
+        )
+        assert isinstance(bad_reserve_wo.get("error"), dict)
+        assert bad_reserve_wo["error"]["code"] == -32602
+
+        # 3. reserve_spare_part with non-string part_code / requested_by -> -32602
+        for bad_args in (
+            {"part_code": 12345, "quantity": 1},
+            {"part_code": "BRG-7214C-P4", "quantity": 1, "requested_by": ["bad"]},
+        ):
+            bad_rsv = _post_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "bad-rsv-2",
+                    "method": "tools/call",
+                    "params": {"name": "reserve_spare_part", "arguments": bad_args},
+                }
+            )
+            assert isinstance(bad_rsv.get("error"), dict)
+            assert bad_rsv["error"]["code"] == -32602
+
+        # Verify zero stock leakage after all rejected reserve calls
+        after_stock = invoke_external_mcp_tool(
+            endpoint_url=endpoint,
+            tool_name="check_spare_parts_stock",
+            arguments={"part_code": "BRG-7214C-P4"},
+            timeout_seconds=5.0,
+        )
+        assert int(after_stock["structuredContent"]["items"][0]["stock_qty"]) == before_qty
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

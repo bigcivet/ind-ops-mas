@@ -9,7 +9,7 @@ from fastapi import APIRouter, Query, Request
 from sqlalchemy import ColumnElement, and_, desc, false, func, or_, select
 
 from ind_ops_mas.api.auth import resolve_auth_context
-from ind_ops_mas.api.runtime import ApiRuntime
+from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.api import AuditLogItem, AuditLogListResponse, AuditLogStatus
 from ind_ops_mas.db.models import AuditLog
 from ind_ops_mas.security import UserRole, redact_secret
@@ -18,6 +18,7 @@ audit_router = APIRouter(tags=["audit"])
 
 _ADMIN_ONLY: tuple[UserRole, ...] = (UserRole.ADMIN,)
 _MAX_SUMMARY_CHARS: Final[int] = 1000
+_VALID_AUDIT_STATUSES: Final[frozenset[str]] = frozenset({"success", "error", "blocked"})
 
 # Keywords indicating a security guardrail or hot-plug policy blocked execution (ok=False).
 _BLOCKED_ERROR_MARKERS: Final[tuple[str, ...]] = (
@@ -36,9 +37,10 @@ _BLOCKED_ERROR_MARKERS: Final[tuple[str, ...]] = (
 )
 
 # Defensive JSON secret field redaction for legacy or third-party arguments payloads.
+# Matches escaped quotes (e.g. \") inside JSON string values so tails are never leaked.
 _JSON_SECRET_KV_RE: Final[re.Pattern[str]] = re.compile(
     r'("(?:api_key|auth_token|ingest_token|access_token|refresh_token|password|'
-    r'password_hash|secret|secret_key|authorization|x-device-token)"\s*:\s*)"([^"]*)"',
+    r'password_hash|secret|secret_key|token|authorization|x-device-token)"\s*:\s*)"((?:\\.|[^"\\])*)"',
     flags=re.IGNORECASE,
 )
 
@@ -48,9 +50,16 @@ def _get_runtime(request: Request) -> ApiRuntime:
     return runtime
 
 
-def _clean_optional_str(value: str | None) -> str | None:
+def _clean_optional_str(value: str | None, *, field_name: str) -> str | None:
     if value is None:
         return None
+    if "\x00" in value:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            f"Query parameter '{field_name}' must not contain NUL bytes.",
+            detail={"field": field_name},
+        )
     cleaned = value.strip()
     return cleaned if cleaned else None
 
@@ -158,11 +167,25 @@ def list_audit_logs(
     runtime = _get_runtime(request)
     resolve_auth_context(request, required_roles=_ADMIN_ONLY)
 
-    cleaned_server = _clean_optional_str(server_name)
-    cleaned_tool = _clean_optional_str(tool_name)
-    cleaned_agent = _clean_optional_str(caller_agent)
-    cleaned_status = _clean_optional_str(status)
-    cleaned_keyword = _clean_optional_str(keyword)
+    cleaned_server = _clean_optional_str(server_name, field_name="server_name")
+    cleaned_tool = _clean_optional_str(tool_name, field_name="tool_name")
+    cleaned_agent = _clean_optional_str(caller_agent, field_name="caller_agent")
+    cleaned_status = _clean_optional_str(status, field_name="status")
+    cleaned_keyword = _clean_optional_str(keyword, field_name="keyword")
+
+    if cleaned_status is not None and cleaned_status.lower() not in _VALID_AUDIT_STATUSES:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            (
+                f"Invalid status filter '{cleaned_status}'; "
+                "expected one of: success, error, blocked."
+            ),
+            detail={
+                "field": "status",
+                "allowed": sorted(_VALID_AUDIT_STATUSES),
+            },
+        )
 
     base_filters: list[Any] = []
     if cleaned_server is not None:
