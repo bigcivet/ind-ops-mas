@@ -271,6 +271,7 @@ class ApprovalItem(BaseModel):
     review_comment: str | None = None
     created_at: datetime
     decided_at: datetime | None = None
+    archived_at: datetime | None = None
 
 
 class ApprovalListResponse(BaseModel):

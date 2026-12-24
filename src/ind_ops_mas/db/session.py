@@ -36,6 +36,9 @@ _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
 _SQLITE_TELEMETRY_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("extra_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
+_SQLITE_APPROVAL_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("archived_at", "DATETIME"),
+)
 
 _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
     """
@@ -88,6 +91,20 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                 conn.execute(
                     text(f"ALTER TABLE telemetry_records ADD COLUMN {col_name} {col_ddl}")
                 )
+
+        existing_approval_cols = {
+            str(row[1]) for row in conn.execute(text("PRAGMA table_info(approval_requests)")).all()
+        }
+        for col_name, col_ddl in _SQLITE_APPROVAL_MIGRATION_COLUMNS:
+            if col_name not in existing_approval_cols:
+                conn.execute(text(f"ALTER TABLE approval_requests ADD COLUMN {col_name} {col_ddl}"))
+        if existing_approval_cols:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_archived_at "
+                    "ON approval_requests (archived_at)"
+                )
+            )
 
         # Backfill empty ingest_token / mqtt_topic / protocol on legacy rows safely
         device_rows = conn.execute(
@@ -167,6 +184,7 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                         review_comment TEXT,
                         created_at DATETIME NOT NULL,
                         decided_at DATETIME,
+                        archived_at DATETIME,
                         CONSTRAINT ck_approval_requests_action_type CHECK (
                             action_type IN (
                                 'draft_workorder',
@@ -196,10 +214,10 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                 text(
                     "INSERT INTO approval_requests_migrated ("
                     "approval_id, run_id, action_type, target_id, caller_agent, tool_name, "
-                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at"
+                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at, archived_at"
                     ") SELECT "
                     "approval_id, run_id, action_type, target_id, caller_agent, tool_name, "
-                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at "
+                    "payload_json, summary, status, reviewer, review_comment, created_at, decided_at, archived_at "
                     "FROM approval_requests"
                 )
             )
@@ -229,6 +247,12 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_approval_requests_created_at "
                     "ON approval_requests (created_at)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_approval_requests_archived_at "
+                    "ON approval_requests (archived_at)"
                 )
             )
 

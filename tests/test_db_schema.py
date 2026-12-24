@@ -59,6 +59,15 @@ def _sqlite_url(db_file: Path) -> str:
     return f"sqlite:///{db_file.as_posix()}"
 
 
+def test_approval_archive_column_is_nullable_and_indexed(tmp_path: Path) -> None:
+    engine = init_db(_sqlite_url(tmp_path / "approval-archive.db"))
+    columns = {column["name"]: column for column in inspect(engine).get_columns("approval_requests")}
+    assert columns["archived_at"]["nullable"] is True
+    indexes = inspect(engine).get_indexes("approval_requests")
+    assert any("archived_at" in index["column_names"] for index in indexes)
+    engine.dispose()
+
+
 def test_settings_offline_mode_semantics_all_combinations(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("IND_OPS_LLM_API_KEY", raising=False)
     monkeypatch.delenv("IND_OPS_OFFLINE_FALLBACK", raising=False)

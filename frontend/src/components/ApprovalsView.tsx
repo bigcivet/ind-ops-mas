@@ -448,6 +448,7 @@ export function ApprovalsView({
   const [allWorkorders, setAllWorkorders] = useState<WorkorderItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
+  const [showArchived, setShowArchived] = useState(false);
   const [woStatusFilter, setWoStatusFilter] = useState<WorkorderFilterKey>("all");
   const [defaultReviewer, setDefaultReviewer] = useState<string>(
     boundReviewer ?? "ops-engineer-01",
@@ -507,7 +508,7 @@ export function ApprovalsView({
       setShimmerId(null);
       shimmerTimerRef.current = null;
     }, 1050);
-  }, []);
+  }, [showArchived]);
 
   const loadApprovals = useCallback(async (manual = false) => {
     loadAbortRef.current?.abort();
@@ -518,7 +519,7 @@ export function ApprovalsView({
     setErrorMsg(null);
     try {
       const [approvalsRes, workordersRes, devicesRes] = await Promise.allSettled([
-        apiClient.listApprovals(undefined, { signal: controller.signal }),
+        apiClient.listApprovals(undefined, { signal: controller.signal }, showArchived),
         apiClient.listWorkorders({ limit: 200, signal: controller.signal }),
         apiClient.listDevices({ signal: controller.signal }),
       ]);
@@ -978,6 +979,12 @@ export function ApprovalsView({
               );
             })}
           </div>
+          {userRole === "admin" && activeSection === "approvals" && (
+            <button type="button" onClick={() => setShowArchived((value) => !value)}
+              className="rounded-full border border-[var(--glass-border)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+              {showArchived ? "查看当前审批" : "查看已归档"}
+            </button>
+          )}
         </div>
 
         {/* Sub-Filter Bar + Refresh */}
@@ -1158,6 +1165,7 @@ export function ApprovalsView({
               const approvalCopyKey = `appr-${item.approval_id}`;
               const targetCopyKey = `target-${item.approval_id}`;
               const payloadCopyKey = `payload-${item.approval_id}`;
+              const payloadDisplayJson = JSON.stringify(safePayload, null, 2).replace(/\\n/g, "\n");
 
               return (
                 <motion.article
@@ -1395,7 +1403,7 @@ export function ApprovalsView({
                               </button>
                             </div>
                             <pre className="m-0 max-h-64 overflow-y-auto whitespace-pre-wrap break-words p-4 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                              {JSON.stringify(safePayload, null, 2)}
+                              {payloadDisplayJson}
                             </pre>
                           </div>
                         </div>
@@ -1430,6 +1438,28 @@ export function ApprovalsView({
                         )}
                       />
                     </button>
+
+                    {userRole === "admin" && (
+                      <div className="flex items-center gap-2">
+                      <RippleButton variant="glass" size="sm" onClick={() => {
+                        const action = showArchived ? "恢复" : "归档";
+                        if (!window.confirm(`确认${action}审批单 ${item.approval_id}？`)) return;
+                        void (showArchived ? apiClient.restoreApproval(item.approval_id) : apiClient.archiveApproval(item.approval_id))
+                          .then(() => { toast.success(`审批单已${action}`); void loadApprovals(false); })
+                          .catch((err: unknown) => toast.error(err instanceof Error ? err.message : `${action}失败`));
+                      }}>
+                        {showArchived ? "恢复" : "归档"}
+                      </RippleButton>
+                      {showArchived && item.status !== "pending" && (
+                        <RippleButton variant="danger" size="sm" onClick={() => {
+                          if (!window.confirm(`将永久删除已归档审批单 ${item.approval_id} 及其审批队列记录。审计日志仍保留。此操作不可撤销，确认删除？`)) return;
+                          void apiClient.deleteApproval(item.approval_id)
+                            .then(() => { toast.success("审批记录已删除"); void loadApprovals(false); })
+                            .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "删除失败"));
+                        }}>删除</RippleButton>
+                      )}
+                      </div>
+                    )}
 
                     {isPending ? (
                       <div className="flex w-full sm:w-auto items-center gap-2">

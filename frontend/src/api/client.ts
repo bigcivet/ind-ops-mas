@@ -9,6 +9,7 @@ import type {
   ApiErrorResponse,
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
+  ApprovalItem,
   ApprovalListResponse,
   ApprovalStatus,
   AuthMeResponse,
@@ -509,8 +510,12 @@ export const apiClient = {
   listApprovals(
     status?: ApprovalStatus,
     options?: { signal?: AbortSignal },
+    archived = false,
   ): Promise<ApprovalListResponse> {
-    const suffix = status ? `?status=${encodeURIComponent(status)}` : "";
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (archived) params.set("archived", "true");
+    const suffix = params.size ? `?${params.toString()}` : "";
     return requestJson<ApprovalListResponse>(`/api/approvals${suffix}`, {
       signal: options?.signal,
     });
@@ -527,6 +532,18 @@ export const apiClient = {
         body: JSON.stringify(payload),
       },
     );
+  },
+
+  archiveApproval(approvalId: string): Promise<ApprovalItem> {
+    return requestJson<ApprovalItem>(`/api/approvals/${encodeURIComponent(approvalId)}/archive`, { method: "POST" });
+  },
+
+  restoreApproval(approvalId: string): Promise<ApprovalItem> {
+    return requestJson<ApprovalItem>(`/api/approvals/${encodeURIComponent(approvalId)}/restore`, { method: "POST" });
+  },
+
+  deleteApproval(approvalId: string): Promise<{ approval_id: string; status: string }> {
+    return requestJson(`/api/approvals/${encodeURIComponent(approvalId)}`, { method: "DELETE" });
   },
 
   // -------------------------------------------------------------------------
