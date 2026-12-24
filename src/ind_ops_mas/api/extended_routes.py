@@ -1120,7 +1120,7 @@ async def ingest_http_telemetry(
 
     try:
         parsed_body = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError) as exc:
         raise ApiServiceError(
             422,
             "VALIDATION_ERROR",

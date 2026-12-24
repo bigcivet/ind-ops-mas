@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ind_ops_mas import __version__
+from ind_ops_mas.api.audit_routes import audit_router
 from ind_ops_mas.api.extended_routes import extended_router
 from ind_ops_mas.api.extensions_routes import extensions_router
 from ind_ops_mas.api.knowledge_routes import knowledge_router
@@ -324,6 +325,7 @@ def create_app(
     application.include_router(extensions_router)
     application.include_router(workorder_router)
     application.include_router(metrics_router)
+    application.include_router(audit_router)
 
     if mount_frontend:
         dist_dir = _resolve_frontend_dist_dir()

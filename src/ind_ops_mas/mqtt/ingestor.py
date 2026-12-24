@@ -359,9 +359,17 @@ def compute_health_and_anomaly(
 
 def _decode_raw_payload(raw: str | bytes | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 in MQTT JSON payload: {exc}") from exc
     if isinstance(raw, str):
-        parsed = json.loads(raw)
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            raise
+        except ValueError as exc:
+            raise ValueError(f"Invalid MQTT JSON payload: {exc}") from exc
         if not isinstance(parsed, dict):
             raise TypeError("MQTT JSON payload must be a JSON object.")
         return parsed

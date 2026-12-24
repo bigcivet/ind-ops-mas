@@ -219,7 +219,7 @@ def parse_extra_json(raw: str | None) -> dict[str, float]:
         return {}
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError):
         return {}
     if not isinstance(parsed, Mapping):
         return {}
