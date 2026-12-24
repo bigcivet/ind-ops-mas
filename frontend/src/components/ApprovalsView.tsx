@@ -5,12 +5,10 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
   Copy,
-  Database,
   Loader2,
+  Lock,
   RefreshCw,
-  ShieldCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
@@ -25,13 +23,12 @@ import type {
   ApprovalActionType,
   ApprovalItem,
   ApprovalStatus,
+  DeviceItem,
   UserItem,
   UserRole,
 } from "../types/api";
-import { AppleSurface, useAppleSpotlight } from "./fx/AppleSurface";
-import { NumberTicker } from "./fx/NumberTicker";
+import { useAppleSpotlight } from "./fx/AppleSurface";
 import { RippleButton } from "./fx/RippleButton";
-import { Badge } from "./ui/badge";
 import {
   Dialog,
   DialogContent,
@@ -52,47 +49,38 @@ const ACTION_META: Record<
     short: string;
     impactApprove: string;
     impactReject: string;
-    dbWriteEffect: string;
+    humanEffect: string;
     highRisk?: boolean;
   }
 > = {
   draft_workorder: {
-    short: "起草维修工单",
-    impactApprove: "批准后正式签发该维修工单并写入不可篡改审计日志。",
-    impactReject: "拒绝后驳回该草稿工单，不会进入现场派工队列。",
-    dbWriteEffect: "批准后写入 workorders 表并记录只追加审计日志",
+    short: "维修工单签发",
+    impactApprove: "批准后将正式签发该维修工单进入现场派工队列，并记入不可篡改审计日志。",
+    impactReject: "拒绝后将驳回该草稿工单，不会进入现场派工队列。",
+    humanEffect: "批准后将正式签发维修工单并写入不可篡改审计日志",
   },
   request_status_change: {
     short: "工单状态变更",
-    impactApprove: "批准后按载荷目标状态更新该工单记录并留痕。",
-    impactReject: "拒绝后维持原工单状态不变并记录意见。",
-    dbWriteEffect: "批准后更新 workorders 表状态字段并记录只追加审计日志",
+    impactApprove: "批准后将按目标状态更新该维修工单进度并全程留痕。",
+    impactReject: "拒绝后维持该工单当前状态不变并记录审批意见。",
+    humanEffect: "批准后将同步更新工单流转状态并写入不可篡改审计日志",
   },
   request_shutdown_advice: {
-    short: "设备停机建议",
+    short: "停机检修建议",
     impactApprove:
-      "高风险动作：批准后将把目标设备状态切换为「维护中（maintenance）」并确认停机检修建议，请核实工艺安全条件。",
+      "高风险操作：批准后目标设备将进入受控停机维护态并确认停机检修建议，请确认现场工艺安全条件。",
     impactReject: "拒绝后取消该停机建议，设备维持当前运行状态。",
-    dbWriteEffect: "批准后将 devices.status 切换为 maintenance 并记录只追加审计日志",
+    humanEffect: "批准后设备将进入受控停机维护态并写入不可篡改审计日志",
     highRisk: true,
   },
   external_mcp_write: {
-    short: "外部 MCP 受控写操作",
+    short: "外部工具写操作",
     impactApprove:
-      "高风险动作：批准后将通过 SSRF 校验网关向外部 MCP 服务发起受控写工具调用（tools/call），并写入不可篡改审计日志。",
-    impactReject: "拒绝后拦截该外部 MCP 写请求，不会调用远程外部工具。",
-    dbWriteEffect: "批准后执行外部 MCP 远程写工具调用并记录只追加审计日志",
+      "高风险操作：批准后将经安全网关向外部扩展服务执行受控写操作，并记入不可篡改审计日志。",
+    impactReject: "拒绝后拦截该外部写请求，不会触发任何远程写调用。",
+    humanEffect: "批准后将向外部扩展服务发起受控写调用并写入审计日志",
     highRisk: true,
   },
-};
-
-const STATUS_META: Record<
-  ApprovalStatus,
-  { label: string; variant: "warn" | "ok" | "danger" }
-> = {
-  pending: { label: "待审批", variant: "warn" },
-  approved: { label: "已批准", variant: "ok" },
-  rejected: { label: "已拒绝", variant: "danger" },
 };
 
 const WORKORDER_STATUS_LABELS: Record<string, string> = {
@@ -104,42 +92,37 @@ const WORKORDER_STATUS_LABELS: Record<string, string> = {
 };
 
 const SEVERITY_LABELS: Record<string, string> = {
-  critical: "严重（critical）",
-  warning: "预警（warning）",
-  info: "提示（info）",
+  critical: "严重",
+  warning: "预警",
+  info: "提示",
 };
 
-type PriorityBadgeInfo = {
-  key: string;
-  label: string;
-  className: string;
+const PRIORITY_LABELS: Record<string, string> = {
+  urgent: "紧急",
+  high: "高优",
+  medium: "中优",
+  low: "常规",
 };
 
-const PRIORITY_MAP: Record<string, PriorityBadgeInfo> = {
-  urgent: {
-    key: "urgent",
-    label: "紧急",
-    className:
-      "border-rose-500/20 bg-rose-500/10 text-rose-600 dark:text-rose-400/95",
-  },
-  high: {
-    key: "high",
-    label: "高优",
-    className:
-      "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300/95",
-  },
-  medium: {
-    key: "medium",
-    label: "中优",
-    className:
-      "border-sky-500/20 bg-sky-500/10 text-sky-700 dark:text-sky-300/95",
-  },
-  low: {
-    key: "low",
-    label: "常规",
-    className:
-      "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]",
-  },
+const CALLER_AGENT_LABELS: Record<string, string> = {
+  operations: "运维执行智能体",
+  diagnostics: "诊断分析智能体",
+  coordinator: "调度协同智能体",
+  admin: "系统管理员",
+  operator: "运维工程师",
+};
+
+const METRIC_LABELS: Record<string, string> = {
+  temperature: "温度",
+  vibration: "振动",
+  current: "电流",
+  rpm: "转速",
+  over_temperature: "温度越限",
+  high_vibration: "振动异常",
+  overcurrent: "电流过载",
+  rpm_drop: "转速失速",
+  overspeed: "超速越限",
+  pressure_anomaly: "压力异常",
 };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -174,28 +157,96 @@ function readPositiveNumber(
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
 }
 
-interface PayloadPreviewData {
-  workorderTitle: string | null;
+/**
+ * Translate raw technical identifiers / database phrasing inside agent-generated
+ * descriptions into natural Chinese operations prose for executive readability.
+ */
+function humanizeOperationsCopy(raw: string): string {
+  let text = raw.trim();
+  text = text.replace(/\bover_temperature\b/gi, "温度越限");
+  text = text.replace(/\bhigh_vibration\b/gi, "振动异常");
+  text = text.replace(/\bovercurrent\b/gi, "电流过载");
+  text = text.replace(/\brpm_drop\b/gi, "转速失速");
+  text = text.replace(/\boverspeed\b/gi, "超速越限");
+  text = text.replace(/\bpressure_anomaly\b/gi, "压力异常");
+  text = text.replace(/\btemperature\b/gi, "温度");
+  text = text.replace(/\bvibration\b/gi, "振动");
+  text = text.replace(/\bcurrent\b/gi, "电流");
+  text = text.replace(/\bdevices\.status\s*(?:->|→|=)\s*maintenance\b/gi, "设备进入受控停机维护态");
+  text = text.replace(/\bworkorders\s*表\b/gi, "维修工单系统");
+  text = text.replace(/\bpending_approval\b/gi, "待审批");
+  text = text.replace(/\bin_progress\b/gi, "执行中");
+  text = text.replace(/\brequest_shutdown_advice\b/gi, "受控停机检修");
+  text = text.replace(/\bdraft_workorder\b/gi, "维修工单签发");
+  text = text.replace(/\brequest_status_change\b/gi, "工单状态流转");
+  text = text.replace(/\s*\[(critical|warning|info)\]\s*/gi, " ");
+  text = text.replace(/[（(]\s*待人工审批\s*[）)]/g, "");
+  text = text.replace(/^(?:触发停机评估|运维诉求)[：:]\s*/g, "");
+  const segments = text
+    .split(/\n+/)
+    .map((line) => line.replace(/^(?:运维诉求|诊断结论|异常摘要)[：:]\s*/, "").trim())
+    .filter(Boolean);
+  // When multi-line descriptions start with the raw user prompt ("请排查...") followed by
+  // real diagnostic findings, lead with the diagnostic evidence for executive clarity.
+  const filteredSegments =
+    segments.length >= 2 && /请排查|请多智能体|起草.*工单|评估是否/.test(segments[0])
+      ? segments.slice(1)
+      : segments;
+  text = filteredSegments.join("；");
+  text = text
+    .replace(/^[^；;]*?(?:请排查|请多智能体|评估是否)[^；;]*?[；;]\s*/, "")
+    .replace(/检出\s+([\u4e00-\u9fa5])/g, "检出$1")
+    .replace(/；{2,}/g, "；")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return text;
+}
+
+interface HumanApprovalModel {
+  headline: string;
+  summaryText: string;
+  consequenceNote: string;
+  metaLabel: string;
+  dotClass: string;
+  facts: Array<{ label: string; value: string; tone?: "default" | "accent" }>;
   deviceId: string | null;
+  alertId: string | null;
   externalServerName: string | null;
   externalToolName: string | null;
   externalArgsPreview: string | null;
-  priorityLabel: string | null;
-  targetStatusLabel: string | null;
-  severityLabel: string | null;
-  downtimeMinutes: number | null;
-  alertId: string | null;
-  detailText: string | null;
-  dbWriteEffect: string;
 }
 
-function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
+function buildHumanApprovalModel(
+  item: ApprovalItem,
+  deviceNameById: Record<string, string>,
+): HumanApprovalModel {
   const payload = isPlainRecord(item.payload) ? item.payload : {};
-  const workorderTitle = readNonEmptyString(payload, "title");
+  const actionInfo = getOwn(ACTION_META, item.action_type) ?? ACTION_META.draft_workorder;
+
   const rawDeviceId = readNonEmptyString(payload, "device_id");
   const deviceId =
     rawDeviceId ??
     (item.action_type === "request_shutdown_advice" ? item.target_id : null);
+  const deviceName = deviceId
+    ? (getOwn(deviceNameById, deviceId) ?? deviceId.toUpperCase())
+    : null;
+  const deviceShortCode = deviceId ? deviceId.toUpperCase() : null;
+
+  const rawPriority = readNonEmptyString(payload, "priority")?.toLowerCase();
+  const priorityLabel = getOwn(PRIORITY_LABELS, rawPriority) ?? null;
+
+  const rawSeverity = readNonEmptyString(payload, "severity")?.toLowerCase();
+  const severityLabel = getOwn(SEVERITY_LABELS, rawSeverity) ?? null;
+
+  const rawTargetStatus = readNonEmptyString(payload, "target_status")?.toLowerCase();
+  const targetStatusLabel =
+    getOwn(WORKORDER_STATUS_LABELS, rawTargetStatus) ?? rawTargetStatus ?? null;
+
+  const downtimeMinutes = readPositiveNumber(payload, "estimated_downtime_minutes");
+  const alertId = readNonEmptyString(payload, "alert_id");
+  const callerLabel =
+    getOwn(CALLER_AGENT_LABELS, item.caller_agent.trim().toLowerCase()) ??
+    item.caller_agent;
 
   const isExternalWrite = item.action_type === "external_mcp_write";
   const externalServerName = isExternalWrite
@@ -204,169 +255,141 @@ function extractPayloadPreview(item: ApprovalItem): PayloadPreviewData {
   const externalToolName = isExternalWrite
     ? (readNonEmptyString(payload, "tool_name") ?? item.tool_name)
     : null;
+
   let externalArgsPreview: string | null = null;
   if (isExternalWrite && Object.prototype.hasOwnProperty.call(payload, "arguments")) {
     const rawArgs = payload.arguments;
     if (isPlainRecord(rawArgs) && Object.keys(rawArgs).length > 0) {
-      const pairs = Object.entries(rawArgs)
+      externalArgsPreview = Object.entries(rawArgs)
         .slice(0, 6)
-        .map(([k, v]) => {
-          const valStr = typeof v === "string" ? v : JSON.stringify(v);
-          return `${k}=${valStr}`;
-        });
-      externalArgsPreview = pairs.join(" · ");
+        .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
+        .join(" · ");
     }
   }
 
-  const rawPriority = readNonEmptyString(payload, "priority")?.trim().toLowerCase();
-  const mappedPriority = getOwn(PRIORITY_MAP, rawPriority);
-  const priorityLabel = mappedPriority
-    ? `${mappedPriority.label} (${rawPriority})`
-    : rawPriority ?? null;
+  // Extract natural metric nouns from payload title if present (e.g., "temperature/vibration")
+  const rawWorkorderTitle = readNonEmptyString(payload, "title");
+  let humanMetricsPhrase = "";
+  if (rawWorkorderTitle) {
+    const matchedMetrics: string[] = [];
+    for (const [eng, zh] of Object.entries(METRIC_LABELS)) {
+      if (new RegExp(`\\b${eng}\\b`, "i").test(rawWorkorderTitle)) {
+        if (!matchedMetrics.includes(zh)) matchedMetrics.push(zh);
+      }
+    }
+    if (matchedMetrics.length === 2) {
+      humanMetricsPhrase = matchedMetrics.join("与");
+    } else if (matchedMetrics.length > 0) {
+      humanMetricsPhrase = matchedMetrics.slice(0, 3).join("、");
+    }
+  }
 
-  const rawTargetStatus = readNonEmptyString(payload, "target_status");
-  const mappedTargetStatus = getOwn(WORKORDER_STATUS_LABELS, rawTargetStatus);
-  const targetStatusLabel = rawTargetStatus
-    ? `${mappedTargetStatus ?? rawTargetStatus} (${rawTargetStatus})`
-    : null;
+  // Craft natural executive Chinese headline
+  let headline: string;
+  if (item.action_type === "request_shutdown_advice") {
+    const targetLabel = deviceName ?? "目标设备";
+    const downtimePart = downtimeMinutes ? `（预计 ${downtimeMinutes} 分钟）` : "";
+    headline = `对 ${targetLabel} 执行受控停机检修${downtimePart}`;
+  } else if (item.action_type === "draft_workorder") {
+    const targetLabel = deviceName ?? "目标设备";
+    headline = humanMetricsPhrase
+      ? `为 ${targetLabel} 签发${humanMetricsPhrase}异常维修工单`
+      : `为 ${targetLabel} 签发维修工单`;
+  } else if (item.action_type === "request_status_change") {
+    headline = targetStatusLabel
+      ? `将维修工单状态流转为「${targetStatusLabel}」`
+      : "变更维修工单流转状态";
+  } else if (item.action_type === "external_mcp_write") {
+    headline = externalServerName
+      ? `向外部服务「${externalServerName}」执行受控写操作`
+      : "向外部扩展服务执行受控写操作";
+  } else {
+    headline = humanizeOperationsCopy(item.summary);
+  }
 
-  const rawSeverity = readNonEmptyString(payload, "severity")?.trim().toLowerCase();
-  const mappedSeverity = getOwn(SEVERITY_LABELS, rawSeverity);
-  const severityLabel = rawSeverity ? (mappedSeverity ?? rawSeverity) : null;
-
-  const downtimeMinutes = readPositiveNumber(
-    payload,
-    "estimated_downtime_minutes",
-  );
-  const alertId = readNonEmptyString(payload, "alert_id");
-  const detailText =
+  // Natural 2-3 line human summary
+  const rawDetail =
     readNonEmptyString(payload, "description") ??
-    readNonEmptyString(payload, "reason");
+    readNonEmptyString(payload, "reason") ??
+    item.summary;
+  let summaryText = humanizeOperationsCopy(rawDetail);
+  if (!summaryText || summaryText === headline) {
+    summaryText = actionInfo.humanEffect;
+  }
 
-  const actionMeta = getOwn(ACTION_META, item.action_type);
+  // Restrained monochrome + single semantic dot meta line
+  const isHighUrgency =
+    actionInfo.highRisk || rawPriority === "urgent" || rawSeverity === "critical";
+  let dotClass = "bg-amber-500/85 dark:bg-amber-400/90";
+  if (item.status === "approved") {
+    dotClass = "bg-emerald-500/85 dark:bg-emerald-400";
+  } else if (item.status === "rejected") {
+    dotClass = "bg-zinc-400/75 dark:bg-zinc-500";
+  } else if (isHighUrgency) {
+    dotClass = "bg-rose-500/90 dark:bg-rose-400";
+  }
+
+  const metaParts: string[] = [actionInfo.short];
+  if (item.status === "pending") {
+    if (actionInfo.highRisk) {
+      metaParts.push("高风险");
+    } else if (priorityLabel) {
+      metaParts.push(priorityLabel);
+    }
+  } else if (item.status === "approved") {
+    metaParts.push("已批准");
+  } else if (item.status === "rejected") {
+    metaParts.push("已拒绝");
+  }
+
+  // Key business facts (borderless horizontal row, max 4 crisp items)
+  const facts: Array<{ label: string; value: string; tone?: "default" | "accent" }> = [];
+  if (deviceShortCode) {
+    facts.push({ label: "目标设备", value: deviceShortCode });
+  }
+  if (externalServerName) {
+    facts.push({ label: "外部服务", value: externalServerName });
+  }
+  if (severityLabel) {
+    facts.push({
+      label: "严重等级",
+      value: severityLabel,
+      tone: rawSeverity === "critical" ? "accent" : "default",
+    });
+  } else if (priorityLabel) {
+    facts.push({
+      label: "优先级",
+      value: priorityLabel,
+      tone: rawPriority === "urgent" ? "accent" : "default",
+    });
+  }
+  if (downtimeMinutes !== null) {
+    facts.push({ label: "预计停机", value: `${downtimeMinutes} 分钟` });
+  }
+  if (targetStatusLabel) {
+    facts.push({ label: "目标状态", value: targetStatusLabel });
+  }
+  facts.push({ label: "发起方", value: callerLabel });
 
   return {
-    workorderTitle,
+    headline,
+    summaryText,
+    consequenceNote: actionInfo.humanEffect,
+    metaLabel: metaParts.join(" · "),
+    dotClass,
+    facts: facts.slice(0, 4),
     deviceId,
+    alertId,
     externalServerName,
     externalToolName,
     externalArgsPreview,
-    priorityLabel,
-    targetStatusLabel,
-    severityLabel,
-    downtimeMinutes,
-    alertId,
-    detailText,
-    dbWriteEffect:
-      actionMeta?.dbWriteEffect ?? "批准后按审批动作落库并记录只追加审计日志",
-  };
-}
-
-/**
- * Pure presentation formatter for approval summaries: extracts English priority tokens
- * into crisp Chinese micro-badges and inserts natural spacing between CJK & Latin/IDs,
- * without mutating backend payloads.
- */
-function formatApprovalPresentation(
-  item: ApprovalItem,
-  detailText: string | null,
-): {
-  title: string;
-  priority: PriorityBadgeInfo | null;
-} {
-  const safePayload = isPlainRecord(item.payload) ? item.payload : {};
-  const payloadPriority = readNonEmptyString(safePayload, "priority")
-    ?.trim()
-    .toLowerCase();
-
-  let priority: PriorityBadgeInfo | null =
-    getOwn(PRIORITY_MAP, payloadPriority) ?? null;
-
-  let text = item.summary.trim();
-
-  // If the backend summary embeds the full payload description/reason after a colon,
-  // trim the duplicated tail from the headline so the structured preview carries it cleanly.
-  if (detailText) {
-    const idx = text.indexOf(detailText);
-    if (idx > 6) {
-      text = text.slice(0, idx).replace(/[:：\s\-—]+$/, "").trim();
-    }
-  }
-
-  // Strip raw bracketed severity tokens like "[warning]" / "[critical]" when badges already surface them
-  text = text.replace(/\s*\[(critical|warning|info)\]\s*/gi, " ").trim();
-
-  // Extract inline English priority phrases such as "起草urgent优先级维修工单"
-  const inlineMatch = text.match(/\b(urgent|high|medium|low)\s*优先级/i);
-  if (inlineMatch) {
-    const key = inlineMatch[1].trim().toLowerCase();
-    const mapped = getOwn(PRIORITY_MAP, key);
-    if (!priority && mapped) {
-      priority = mapped;
-    }
-    text = text.replace(/\b(urgent|high|medium|low)\s*优先级/i, "");
-  }
-
-  // Extract parenthesized "(待人工审批)" to avoid redundant badge clutter
-  text = text.replace(/[（(]\s*待人工审批\s*[）)]/g, "").trim();
-
-  // Insert natural spacing between CJK and Latin/digit boundaries
-  text = text
-    .replace(/([\u4e00-\u9fa5])([A-Za-z0-9])/g, "$1 $2")
-    .replace(/([A-Za-z0-9])([\u4e00-\u9fa5])/g, "$1 $2")
-    .replace(/\s*[:：]\s*/g, "：")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-
-  return { title: text || item.summary, priority };
-}
-
-function getLeftAccentTone(
-  item: ApprovalItem,
-  priority: PriorityBadgeInfo | null,
-): { barClass: string; bleedColor: string; toneName: string } {
-  if (item.status === "approved") {
-    return {
-      barClass: "bg-emerald-500/75 dark:bg-emerald-400/75",
-      bleedColor: "rgba(48, 209, 88, 0.08)",
-      toneName: "approved",
-    };
-  }
-  if (item.status === "rejected") {
-    return {
-      barClass: "bg-zinc-400/60 dark:bg-zinc-500/60",
-      bleedColor: "rgba(161, 161, 170, 0.05)",
-      toneName: "rejected",
-    };
-  }
-  if (
-    item.action_type === "request_shutdown_advice" ||
-    item.action_type === "external_mcp_write" ||
-    priority?.key === "urgent"
-  ) {
-    return {
-      barClass: "bg-rose-500/90 dark:bg-rose-400/90",
-      bleedColor: "rgba(244, 63, 94, 0.11)",
-      toneName: "critical",
-    };
-  }
-  if (priority?.key === "high") {
-    return {
-      barClass: "bg-amber-500/90 dark:bg-amber-400/90",
-      bleedColor: "rgba(245, 158, 11, 0.10)",
-      toneName: "high",
-    };
-  }
-  return {
-    barClass: "bg-sky-500/80 dark:bg-sky-400/80",
-    bleedColor: "rgba(56, 189, 248, 0.08)",
-    toneName: "standard",
   };
 }
 
 interface PendingModalState {
   item: ApprovalItem;
   decision: "approved" | "rejected";
+  headline: string;
 }
 
 export function ApprovalsView({
@@ -380,13 +403,14 @@ export function ApprovalsView({
   const boundReviewer = currentUser?.username ?? null;
 
   const [allApprovals, setAllApprovals] = useState<ApprovalItem[]>([]);
+  const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
   const [defaultReviewer, setDefaultReviewer] = useState<string>(
     boundReviewer ?? "ops-engineer-01",
   );
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({});
+  const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [shimmerId, setShimmerId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -414,13 +438,22 @@ export function ApprovalsView({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await apiClient.listApprovals(undefined, {
-        signal: controller.signal,
-      });
+      const [approvalsRes, devicesRes] = await Promise.allSettled([
+        apiClient.listApprovals(undefined, { signal: controller.signal }),
+        apiClient.listDevices({ signal: controller.signal }),
+      ]);
       if (controller.signal.aborted) return;
-      setAllApprovals(res.approvals);
+
+      if (approvalsRes.status === "rejected") {
+        throw approvalsRes.reason;
+      }
+
+      setAllApprovals(approvalsRes.value.approvals);
+      if (devicesRes.status === "fulfilled") {
+        setDevices(devicesRes.value.devices);
+      }
       if (manual) {
-        toast.success(`已刷新审批队列（共 ${res.approvals.length} 条）`);
+        toast.success(`已刷新审批队列（共 ${approvalsRes.value.approvals.length} 条）`);
       }
     } catch (err) {
       if (controller.signal.aborted || isAbortError(err)) return;
@@ -446,6 +479,14 @@ export function ApprovalsView({
     void loadApprovals(false);
   }, [loadApprovals]);
 
+  const deviceNameById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const d of devices) {
+      map[d.device_id] = d.name;
+    }
+    return map;
+  }, [devices]);
+
   const counts = useMemo(() => {
     let pending = 0;
     let approved = 0;
@@ -466,6 +507,7 @@ export function ApprovalsView({
   const openDecisionDialog = (
     item: ApprovalItem,
     decision: "approved" | "rejected",
+    headline: string,
   ) => {
     if (!canDecide) {
       toast.warning("只读巡检视角无写操作审批权限。");
@@ -473,7 +515,7 @@ export function ApprovalsView({
     }
     setModalReviewer(boundReviewer ?? defaultReviewer);
     setModalComment("");
-    setModalState({ item, decision });
+    setModalState({ item, decision, headline });
   };
 
   const handleConfirmDecision = async () => {
@@ -541,20 +583,27 @@ export function ApprovalsView({
   };
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5">
-      {/* Editorial Minimal Header + Counted Status Segmented Control */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
+    <div className="mx-auto max-w-[780px] space-y-7">
+      {/* Frameless Editorial Header (Zero Top Banner Box) + Segmented Status Filter */}
+      <header className="flex flex-wrap items-end justify-between gap-4 pt-1">
+        <div className="space-y-1.5">
           <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            HUMAN-IN-THE-LOOP APPROVALS
+            HUMAN-IN-THE-LOOP
           </div>
-          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
             人工审批
           </h2>
+          <p className="m-0 text-[13px] text-[var(--text-muted)]">
+            所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
+          <div
+            role="tablist"
+            aria-label="审批状态筛选"
+            className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+          >
             {(
               [
                 { id: "pending", label: "待审批", count: counts.pending },
@@ -568,6 +617,8 @@ export function ApprovalsView({
                 <button
                   key={opt.id}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   data-approval-filter={opt.id}
                   onClick={() => setStatusFilter(opt.id)}
                   className={cn(
@@ -608,67 +659,15 @@ export function ApprovalsView({
             <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
           </button>
         </div>
-      </div>
-
-      {/* HITL Security Posture Summary Bar */}
-      <AppleSurface
-        data-hitl-summary-bar="true"
-        className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 text-sky-600 dark:text-sky-400">
-            <ShieldCheck className="h-3.5 w-3.5" />
-          </div>
-          <span className="text-xs font-medium text-[var(--text-primary)]">
-            HITL 写操作受控拦截
-            <span className="mx-1.5 text-[var(--text-muted)]">·</span>
-            <span className="font-normal text-[var(--text-secondary)]">
-              100% 人工授权落库
-            </span>
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <div className="inline-flex items-center gap-1.5">
-            <span
-              className={cn(
-                "h-1.5 w-1.5 rounded-full",
-                counts.pending > 0 ? "bg-amber-400" : "bg-zinc-400/60",
-              )}
-            />
-            <span className="text-[var(--text-muted)]">待审批</span>
-            <NumberTicker
-              value={counts.pending}
-              className="font-mono font-medium text-[var(--text-primary)]"
-            />
-          </div>
-          <span className="h-3 w-px bg-[var(--glass-hairline)]" />
-          <div className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/85" />
-            <span className="text-[var(--text-muted)]">已批准</span>
-            <NumberTicker
-              value={counts.approved}
-              className="font-mono font-medium text-[var(--text-primary)]"
-            />
-          </div>
-          <span className="h-3 w-px bg-[var(--glass-hairline)]" />
-          <div className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-rose-400/80" />
-            <span className="text-[var(--text-muted)]">已拒绝</span>
-            <NumberTicker
-              value={counts.rejected}
-              className="font-mono font-medium text-[var(--text-primary)]"
-            />
-          </div>
-        </div>
-      </AppleSurface>
+      </header>
 
       {!canDecide && (
         <div
           data-approvals-readonly-notice="true"
-          className="flex items-center gap-2 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2.5 text-xs text-[var(--text-secondary)]"
+          className="flex items-center gap-2 text-xs text-[var(--text-muted)]"
         >
-          <span>只读巡检视角：无写操作审批权限，仅可查阅审批记录与载荷详情。</span>
+          <Lock className="h-3.5 w-3.5 shrink-0" />
+          <span>只读巡检视角：当前仅可查阅审批决策与审计详情，需运维或管理员角色执行批准或拒绝。</span>
         </div>
       )}
 
@@ -681,20 +680,29 @@ export function ApprovalsView({
         </div>
       )}
 
-      {/* Stripe / Apple Pay Grade Receipt Cards with Smooth Layout Reordering */}
+      {/* Linear Inbox / Apple Pay Receipt Single-Layer Approval Cards */}
       {loading && allApprovals.length === 0 ? (
         <div className="space-y-4">
-          <Skeleton className="h-[264px] rounded-[22px]" />
-          <Skeleton className="h-[264px] rounded-[22px]" />
+          <Skeleton className="h-[236px] rounded-[24px]" />
+          <Skeleton className="h-[236px] rounded-[24px]" />
         </div>
       ) : approvals.length === 0 ? (
-        <div className="rounded-[22px] border border-dashed border-[var(--glass-border)] py-16 text-center">
-          <CheckCircle2 className="mx-auto h-8 w-8 text-emerald-500/80" />
-          <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">
-            当前筛选条件下暂无审批单
+        <div
+          data-approvals-empty="true"
+          className="flex flex-col items-center justify-center py-20 text-center"
+        >
+          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+            <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
+          </div>
+          <p className="mt-4 mb-0 text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
+            {statusFilter === "pending"
+              ? "当前无待授权操作"
+              : "当前筛选下暂无审批记录"}
           </p>
-          <p className="mt-1 text-xs text-[var(--text-muted)]">
-            可在「工作台」发起运维协同诊断触发受控工单或停机建议
+          <p className="mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
+            {statusFilter === "pending"
+              ? "所有受控写指令均已闭环，高风险操作将在落库前自动拦截并呈递至此"
+              : "可在「工作台」发起协同诊断以生成新的受控工单或停机建议"}
           </p>
         </div>
       ) : (
@@ -702,16 +710,11 @@ export function ApprovalsView({
           <AnimatePresence mode="popLayout" initial={false}>
             {approvals.map((item, idx) => {
               const isPending = item.status === "pending";
-              const actionInfo =
-                getOwn(ACTION_META, item.action_type) ?? ACTION_META.draft_workorder;
-              const stInfo =
-                getOwn(STATUS_META, item.status) ?? STATUS_META.pending;
               const safePayload = isPlainRecord(item.payload) ? item.payload : {};
-              const preview = extractPayloadPreview(item);
-              const { title, priority } = formatApprovalPresentation(item, preview.detailText);
-              const accent = getLeftAccentTone(item, priority);
-              const isPayloadOpen = Boolean(expandedPayloads[item.approval_id]);
+              const model = buildHumanApprovalModel(item, deviceNameById);
+              const isDetailOpen = Boolean(expandedDetails[item.approval_id]);
               const showWave = shimmerId === item.approval_id;
+              const approvalCopyKey = `appr-${item.approval_id}`;
               const targetCopyKey = `target-${item.approval_id}`;
               const payloadCopyKey = `payload-${item.approval_id}`;
 
@@ -750,304 +753,250 @@ export function ApprovalsView({
                   onPointerLeave={cardSpotlight.onPointerLeave}
                   data-apple-surface="true"
                   data-approval-card={item.approval_id}
-                  data-accent-tone={accent.toneName}
-                  className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[22px] p-5 pl-6 sm:p-6 sm:pl-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
                 >
-                  {/* 2px Semantic Inner-Edge Light Strip + Whisper-Soft Edge Bleed */}
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "pointer-events-none absolute left-0 top-4 bottom-4 w-[2px] rounded-full",
-                      accent.barClass,
-                    )}
-                  />
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-y-0 left-0 w-24"
-                    style={{
-                      background: `linear-gradient(90deg, ${accent.bleedColor} 0%, transparent 100%)`,
-                    }}
-                  />
-
-                  {/* Reference Video 00:00-00:02 Iridescent Distortion Shimmer Wave */}
+                  {/* Brief Iridescent Shimmer Wave on Approval Decision */}
                   {showWave && (
                     <div
                       aria-hidden="true"
                       className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                       style={{
                         background:
-                          "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.22) 35%, rgba(244,114,182,0.22) 55%, rgba(52,211,153,0.22) 72%, transparent 100%)",
+                          "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
                         filter: "blur(16px)",
                       }}
                     />
                   )}
 
-                  {/* Card Top Meta Row */}
+                  {/* Top Quiet Metadata Line (Single Dot + Pure Text Classification + Time) */}
                   <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={stInfo.variant}>{stInfo.label}</Badge>
-                      {priority && (
-                        <span
-                          className={cn(
-                            "inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-tight",
-                            priority.className,
-                          )}
-                        >
-                          {priority.label}
-                        </span>
-                      )}
-                      {item.action_type === "external_mcp_write" && (
-                        <span className="inline-flex items-center rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium leading-tight text-amber-700 dark:text-amber-300">
-                          外部 MCP 写保护
-                        </span>
-                      )}
-                      {actionInfo.highRisk && (
-                        <span className="inline-flex items-center rounded-full border border-rose-500/20 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-medium leading-tight text-rose-600 dark:text-rose-400">
-                          高风险
-                        </span>
-                      )}
-                      <span className="text-xs text-[var(--text-muted)]">
-                        {actionInfo.short}
-                      </span>
+                    <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                      <span
+                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", model.dotClass)}
+                      />
+                      <span className="font-medium">{model.metaLabel}</span>
                     </div>
                     <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                       {formatDateTime(item.created_at)}
                     </span>
                   </div>
 
-                  {/* Clean Formatted Summary + Copyable Target ID Chip */}
-                  <div className="relative z-10 mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="m-0 text-[15px] font-medium leading-snug text-[var(--text-primary)]">
-                      {title}
-                    </h3>
-                    <button
-                      type="button"
-                      aria-label={`复制目标编号 ${item.target_id}`}
-                      onClick={() =>
-                        void copyText(targetCopyKey, item.target_id, item.target_id)
-                      }
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      <span>{item.target_id}</span>
-                      {copiedKey === targetCopyKey ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
-                      ) : (
-                        <Copy className="h-2.5 w-2.5 opacity-60" />
-                      )}
-                    </button>
-                  </div>
+                  {/* Hero Natural Chinese Decision Headline */}
+                  <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
+                    {model.headline}
+                  </h3>
 
-                  {/* Compact 4-Cell Metadata Strip */}
-                  <div className="relative z-10 mt-4 grid grid-cols-2 gap-3 rounded-xl border border-[var(--glass-hairline)] bg-black/[0.02] dark:bg-white/[0.02] px-4 py-3 sm:grid-cols-4">
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--text-muted)]">目标对象</div>
-                      <div className="mt-0.5 truncate font-mono text-[12.5px] font-medium text-[var(--text-primary)]">
-                        {item.target_id}
-                      </div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--text-muted)]">发起智能体</div>
-                      <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-primary)]">
-                        {item.caller_agent}
-                      </div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--text-muted)]">受控工具</div>
-                      <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-primary)]">
-                        {item.tool_name}
-                      </div>
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-[11px] text-[var(--text-muted)]">关联运行</div>
-                      <div className="mt-0.5 truncate font-mono text-[12.5px] text-[var(--text-secondary)]">
-                        {item.run_id ?? "独立演示工单"}
-                      </div>
-                    </div>
-                  </div>
+                  {/* Clean Human-Readable Diagnostic Summary (2-3 Lines, Airy Leading) */}
+                  <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
+                    {model.summaryText}
+                  </p>
 
-                  {/* Structured Business Payload Preview (Decide at a Glance Without Opening Raw JSON) */}
+                  {/* Quiet Execution Consequence Note */}
+                  <p className="relative z-10 mt-2 mb-0 text-xs text-[var(--text-muted)]">
+                    {model.consequenceNote}
+                  </p>
+
+                  {/* Frameless Apple Spec Key Facts Row (Zero Bordered Gray Boxes) */}
                   <div
-                    data-payload-preview="true"
-                    className="relative z-10 mt-3 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-3 space-y-2.5"
+                    data-approval-facts="true"
+                    className="relative z-10 mt-5 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs"
                   >
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
-                      {preview.externalServerName && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">外部服务：</span>
-                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                            {preview.externalServerName}
-                          </span>
-                        </div>
-                      )}
-                      {preview.externalToolName && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">远程工具：</span>
-                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                            {preview.externalToolName}
-                          </span>
-                        </div>
-                      )}
-                      {preview.workorderTitle && (
-                        <div className="min-w-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">工单标题：</span>
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {preview.workorderTitle}
-                          </span>
-                        </div>
-                      )}
-                      {preview.deviceId && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">目标设备：</span>
-                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                            {preview.deviceId}
-                          </span>
-                        </div>
-                      )}
-                      {preview.priorityLabel && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">优先级：</span>
-                          <span className="font-mono text-[11.5px] text-[var(--text-secondary)]">
-                            {preview.priorityLabel}
-                          </span>
-                        </div>
-                      )}
-                      {preview.targetStatusLabel && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">目标状态：</span>
-                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                            {preview.targetStatusLabel}
-                          </span>
-                        </div>
-                      )}
-                      {preview.severityLabel && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">严重等级：</span>
-                          <span className="font-mono text-[11.5px] text-rose-600 dark:text-rose-400">
-                            {preview.severityLabel}
-                          </span>
-                        </div>
-                      )}
-                      {preview.downtimeMinutes !== null && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">预计停机：</span>
-                          <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-primary)]">
-                            {preview.downtimeMinutes} 分钟
-                          </span>
-                        </div>
-                      )}
-                      {preview.alertId && (
-                        <div className="shrink-0">
-                          <span className="text-[11px] text-[var(--text-muted)]">关联告警：</span>
-                          <span className="font-mono text-[11.5px] text-[var(--text-secondary)]">
-                            {preview.alertId}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {preview.externalArgsPreview && (
-                      <div className="rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                        <span className="mr-1.5 text-[var(--text-muted)]">调用参数：</span>
-                        <span>{preview.externalArgsPreview}</span>
+                    {model.facts.map((fact) => (
+                      <div key={fact.label} className="inline-flex items-baseline gap-1.5">
+                        <span className="text-[var(--text-muted)]">{fact.label}</span>
+                        <span
+                          className={cn(
+                            "font-medium",
+                            fact.tone === "accent"
+                              ? "text-rose-600/90 dark:text-rose-400"
+                              : "text-[var(--text-primary)]",
+                          )}
+                        >
+                          {fact.value}
+                        </span>
                       </div>
-                    )}
-
-                    {preview.detailText && (
-                      <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">
-                        {preview.detailText}
-                      </p>
-                    )}
-
-                    <div className="flex items-center gap-1.5 border-t border-[var(--glass-hairline)] pt-2 text-[11px] text-[var(--text-muted)]">
-                      <Database className="h-3 w-3 shrink-0 opacity-75" />
-                      <span>{preview.dbWriteEffect}</span>
-                    </div>
+                    ))}
                   </div>
 
-                  {/* Collapsible Raw JSON Payload Preview */}
+                  {/* Single Collapsible Technical & Audit Details Drawer */}
                   <AnimatePresence initial={false}>
-                    {isPayloadOpen && (
+                    {isDetailOpen && (
                       <motion.div
-                        initial={{ opacity: 0, height: 0 }}
+                        data-approval-detail-panel={item.approval_id}
+                        initial={prefersReduced ? false : { opacity: 0, height: 0 }}
                         animate={{ opacity: 1, height: "auto" }}
-                        exit={{ opacity: 0, height: 0 }}
-                        transition={{ duration: 0.18, ease: APPLE_EASE }}
+                        exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                        transition={{ duration: 0.2, ease: APPLE_EASE }}
                         className="relative z-10 overflow-hidden"
                       >
-                        <div className="relative mt-3">
-                          <button
-                            type="button"
-                            aria-label="复制结构化载荷 JSON"
-                            onClick={() =>
-                              void copyText(
-                                payloadCopyKey,
-                                JSON.stringify(safePayload, null, 2),
-                                "载荷 JSON",
-                              )
-                            }
-                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md border border-[var(--glass-border)] bg-[var(--surface-card)] px-2 py-1 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            {copiedKey === payloadCopyKey ? (
-                              <>
-                                <Check className="h-3 w-3 text-emerald-500" />
-                                已复制
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" />
-                                复制
-                              </>
+                        <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4 space-y-3.5">
+                          <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-muted)]">审批编号</span>
+                              <button
+                                type="button"
+                                aria-label={`复制审批编号 ${item.approval_id}`}
+                                onClick={() =>
+                                  void copyText(
+                                    approvalCopyKey,
+                                    item.approval_id,
+                                    item.approval_id,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <span className="truncate">{item.approval_id}</span>
+                                {copiedKey === approvalCopyKey ? (
+                                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                )}
+                              </button>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-muted)]">目标编号</span>
+                              <button
+                                type="button"
+                                aria-label={`复制目标编号 ${item.target_id}`}
+                                onClick={() =>
+                                  void copyText(
+                                    targetCopyKey,
+                                    item.target_id,
+                                    item.target_id,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <span className="truncate">{item.target_id}</span>
+                                {copiedKey === targetCopyKey ? (
+                                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                ) : (
+                                  <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                )}
+                              </button>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-muted)]">受控工具</span>
+                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                {model.externalToolName ?? item.tool_name}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-muted)]">关联运行</span>
+                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                {item.run_id ?? "独立提交"}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-muted)]">发起角色</span>
+                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                {item.caller_agent}
+                              </span>
+                            </div>
+
+                            {model.alertId && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[var(--text-muted)]">关联告警</span>
+                                <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                  {model.alertId}
+                                </span>
+                              </div>
                             )}
-                          </button>
-                          <pre className="m-0 overflow-x-auto rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] p-3.5 pr-20 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                            {JSON.stringify(safePayload, null, 2)}
-                          </pre>
+
+                            {model.externalServerName && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[var(--text-muted)]">外部服务</span>
+                                <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                  {model.externalServerName}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          {model.externalArgsPreview && (
+                            <div className="font-mono text-[11px] leading-relaxed text-[var(--text-muted)]">
+                              调用参数：{model.externalArgsPreview}
+                            </div>
+                          )}
+
+                          <div className="overflow-hidden rounded-2xl bg-[var(--glass-code-bg)]">
+                            <div className="flex items-center justify-between border-b border-[var(--glass-hairline)] px-4 py-2">
+                              <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                                PAYLOAD JSON
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="复制结构化载荷 JSON"
+                                onClick={() =>
+                                  void copyText(
+                                    payloadCopyKey,
+                                    JSON.stringify(safePayload, null, 2),
+                                    "载荷 JSON",
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                {copiedKey === payloadCopyKey ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                    <span>已复制</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    <span>复制 JSON</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <pre className="m-0 max-h-64 overflow-y-auto whitespace-pre-wrap break-words p-4 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                              {JSON.stringify(safePayload, null, 2)}
+                            </pre>
+                          </div>
                         </div>
                       </motion.div>
                     )}
                   </AnimatePresence>
 
-                  {/* Refined Stripe / Linear Footer Bar */}
-                  <div className="relative z-10 mt-4 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex flex-wrap items-center gap-3 text-xs">
-                      <button
-                        type="button"
-                        aria-expanded={isPayloadOpen}
-                        onClick={() =>
-                          setExpandedPayloads((prev) => ({
-                            ...prev,
-                            [item.approval_id]: !prev[item.approval_id],
-                          }))
-                        }
-                        className="inline-flex items-center gap-1 text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        {isPayloadOpen ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5" />
+                  {/* Minimal Hairline Footer Bar */}
+                  <div className="relative z-10 mt-5 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                    <button
+                      type="button"
+                      aria-expanded={isDetailOpen}
+                      data-approval-detail-toggle={item.approval_id}
+                      onClick={() =>
+                        setExpandedDetails((prev) => ({
+                          ...prev,
+                          [item.approval_id]: !prev[item.approval_id],
+                        }))
+                      }
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer self-start sm:self-auto"
+                    >
+                      <span>技术与审计详情</span>
+                      <ChevronDown
+                        className={cn(
+                          "h-3.5 w-3.5 transition-transform duration-150",
+                          isDetailOpen && "rotate-180",
                         )}
-                        <span>查看载荷 JSON</span>
-                      </button>
-                      {isPending && (
-                        <>
-                          <span className="text-[var(--glass-border-strong)]">·</span>
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            人工二次确认后写库
-                          </span>
-                        </>
-                      )}
-                    </div>
+                      />
+                    </button>
 
                     {isPending ? (
                       <div className="flex w-full sm:w-auto items-center gap-2">
                         <RippleButton
-                          variant="reject"
+                          variant="ghost"
                           size="md"
                           disabled={!canDecide}
                           title={!canDecide ? "只读巡检视角无审批权限" : undefined}
                           data-approval-reject-btn={item.approval_id}
-                          className="flex-1 sm:flex-initial px-4 h-9"
-                          onClick={() => openDecisionDialog(item, "rejected")}
+                          className="flex-1 sm:flex-initial h-9 px-4 text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-400"
+                          onClick={() =>
+                            openDecisionDialog(item, "rejected", model.headline)
+                          }
                         >
                           拒绝
                         </RippleButton>
@@ -1057,14 +1006,16 @@ export function ApprovalsView({
                           disabled={!canDecide}
                           title={!canDecide ? "只读巡检视角无审批权限" : undefined}
                           data-approval-approve-btn={item.approval_id}
-                          className="flex-1 sm:flex-initial px-5 h-9 font-medium"
-                          onClick={() => openDecisionDialog(item, "approved")}
+                          className="flex-1 sm:flex-initial h-9 px-5 font-medium"
+                          onClick={() =>
+                            openDecisionDialog(item, "approved", model.headline)
+                          }
                         >
-                          批准并执行
+                          批准执行
                         </RippleButton>
                       </div>
                     ) : (
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
                         <span>
                           审批人{" "}
                           <strong className="font-mono font-medium text-[var(--text-primary)]">
@@ -1074,6 +1025,11 @@ export function ApprovalsView({
                         <span className="font-mono tabular-nums">
                           {item.decided_at ? formatDateTime(item.decided_at) : "—"}
                         </span>
+                        {item.review_comment && (
+                          <span className="truncate max-w-[220px] text-[var(--text-secondary)]">
+                            · {item.review_comment}
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1084,54 +1040,58 @@ export function ApprovalsView({
         </div>
       )}
 
-      {/* Apple Centered Receipt Confirmation Dialog */}
+      {/* Apple Centered Receipt Confirmation Dialog (Viewport-Safe Scroll) */}
       <Dialog
         open={modalState !== null}
         onOpenChange={(open) => {
           if (!open && !submitting) setModalState(null);
         }}
       >
-        <DialogContent className="max-w-[440px] rounded-[28px] p-6 sm:p-7">
+        <DialogContent className="max-w-[440px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-6 sm:p-7">
           {modalState && (
             <div className="space-y-5">
               <div className="flex flex-col items-center text-center">
                 <div
                   className={cn(
-                    "flex h-12 w-12 items-center justify-center rounded-full",
+                    "flex h-11 w-11 items-center justify-center rounded-full",
                     modalState.decision === "approved"
-                      ? "bg-emerald-600/90 text-white"
-                      : "bg-rose-500/15 text-rose-500",
+                      ? "bg-[#1d1d1f] text-white dark:bg-white dark:text-[#09090b]"
+                      : "bg-rose-500/12 text-rose-500",
                   )}
                 >
                   {modalState.decision === "approved" ? (
-                    <Check className="h-6 w-6" strokeWidth={2.4} />
+                    <Check className="h-5 w-5" strokeWidth={2.4} />
                   ) : (
                     <AlertTriangle className="h-5 w-5" />
                   )}
                 </div>
                 <DialogTitle className="mt-3.5 text-lg font-semibold">
                   {modalState.decision === "approved"
-                    ? "二次确认：批准并执行"
-                    : "二次确认：拒绝请求"}
+                    ? "确认批准执行"
+                    : "确认拒绝此请求"}
                 </DialogTitle>
-                <DialogDescription className="mt-1 font-mono text-xs">
-                  {modalState.item.approval_id} · {modalState.item.target_id}
+                <DialogDescription className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {modalState.headline}
                 </DialogDescription>
               </div>
 
-              <div className="rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              <p className="m-0 border-y border-[var(--glass-hairline)] py-3 text-xs leading-relaxed text-[var(--text-secondary)]">
                 {modalState.decision === "approved"
-                  ? (getOwn(ACTION_META, modalState.item.action_type) ?? ACTION_META.draft_workorder)
-                      .impactApprove
-                  : (getOwn(ACTION_META, modalState.item.action_type) ?? ACTION_META.draft_workorder)
-                      .impactReject}
-              </div>
+                  ? (
+                      getOwn(ACTION_META, modalState.item.action_type) ??
+                      ACTION_META.draft_workorder
+                    ).impactApprove
+                  : (
+                      getOwn(ACTION_META, modalState.item.action_type) ??
+                      ACTION_META.draft_workorder
+                    ).impactReject}
+              </p>
 
               <div className="space-y-3">
                 <label className="block space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-[var(--text-secondary)]">
-                      {boundReviewer ? "当前审批人（已由登录态绑定）" : "审批人 *"}
+                      {boundReviewer ? "当前审批人（已绑定登录态）" : "审批人 *"}
                     </span>
                     <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                       {boundReviewer
@@ -1167,7 +1127,7 @@ export function ApprovalsView({
                     maxLength={1000}
                     value={modalComment}
                     onChange={(e) => setModalComment(e.target.value)}
-                    placeholder="填写核实说明或备注…"
+                    placeholder="填写现场核实说明或备注…"
                     className="w-full resize-none rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
                   />
                 </label>

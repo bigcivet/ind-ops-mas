@@ -13,12 +13,14 @@ import {
   Activity,
   Blocks,
   BookOpen,
+  Check,
   ChevronDown,
   Cpu,
   KeyRound,
   LogOut,
   Moon,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Users,
@@ -59,32 +61,72 @@ import {
 import { cn } from "./lib/utils";
 import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
-type TabId =
-  | "home"
-  | "monitor"
-  | "approvals"
-  | "assets"
-  | "knowledge"
-  | "mcp"
-  | "users";
+type PrimaryTabId = "home" | "monitor" | "approvals";
+type ConfigTabId = "assets" | "knowledge" | "mcp" | "users";
+type TabId = PrimaryTabId | ConfigTabId;
 
-interface NavItemSpec {
-  id: TabId;
+interface PrimaryNavSpec {
+  id: PrimaryTabId;
   label: string;
   mobileLabel: string;
   icon: typeof Sparkles;
+}
+
+interface ConfigNavSpec {
+  id: ConfigTabId;
+  label: string;
+  title: string;
+  description: string;
+  group: "assets" | "extensions" | "system";
+  icon: typeof Cpu;
   adminOnly?: boolean;
 }
 
-const ALL_NAV_ITEMS: NavItemSpec[] = [
+const PRIMARY_NAV_ITEMS: PrimaryNavSpec[] = [
   { id: "home", label: "工作台", mobileLabel: "工作台", icon: Sparkles },
   { id: "monitor", label: "设备监控", mobileLabel: "监控", icon: Activity },
   { id: "approvals", label: "人工审批", mobileLabel: "审批", icon: ShieldCheck },
-  { id: "assets", label: "设备接入", mobileLabel: "接入", icon: Cpu },
-  { id: "knowledge", label: "知识库", mobileLabel: "知识库", icon: BookOpen },
-  { id: "mcp", label: "MCP", mobileLabel: "MCP", icon: Blocks },
-  { id: "users", label: "用户管理", mobileLabel: "用户", icon: Users, adminOnly: true },
 ];
+
+const CONFIG_NAV_ITEMS: ConfigNavSpec[] = [
+  {
+    id: "assets",
+    label: "设备接入",
+    title: "设备接入与产线",
+    description: "HTTP / MQTT 协议管理与自定义设备",
+    group: "assets",
+    icon: Cpu,
+  },
+  {
+    id: "knowledge",
+    label: "知识库",
+    title: "SOP 维修知识库",
+    description: "多格式手册热上传与分层检索",
+    group: "extensions",
+    icon: BookOpen,
+  },
+  {
+    id: "mcp",
+    label: "MCP",
+    title: "MCP 协议中心",
+    description: "内置热插拔与外部 MCP 扩展",
+    group: "extensions",
+    icon: Blocks,
+  },
+  {
+    id: "users",
+    label: "用户管理",
+    title: "用户与角色管理",
+    description: "账号台账与 RBAC 权限分级",
+    group: "system",
+    icon: Users,
+    adminOnly: true,
+  },
+];
+
+function isConfigTabId(tab: TabId): tab is ConfigTabId {
+  return tab === "assets" || tab === "knowledge" || tab === "mcp" || tab === "users";
+}
 
 const ROLE_DISPLAY: Record<
   UserRole,
@@ -156,12 +198,21 @@ export function App() {
   // User Portal Menu state (0px layout shift)
   const [userMenuOpen, setUserMenuOpen] = useState<boolean>(false);
   const [userMenuCoords, setUserMenuCoords] = useState<FloatingCoords | null>(null);
+  // Platform Config Secondary Portal Menu state (0px layout shift)
+  const [platformMenuOpen, setPlatformMenuOpen] = useState<boolean>(false);
+  const [platformMenuCoords, setPlatformMenuCoords] = useState<FloatingCoords | null>(null);
+  const [mobileConfigOpen, setMobileConfigOpen] = useState<boolean>(false);
+
   const [llmModalOpen, setLlmModalOpen] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const userTriggerRef = useRef<HTMLButtonElement | null>(null);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
   const userMenuFocusRafRef = useRef<number | null>(null);
   const userMenuId = useId();
+  const platformTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const platformMenuRef = useRef<HTMLDivElement | null>(null);
+  const platformMenuFocusRafRef = useRef<number | null>(null);
+  const platformMenuId = useId();
 
   const authRef = useRef<AuthState>(auth);
   const globalSyncInFlightRef = useRef<boolean>(false);
@@ -177,6 +228,10 @@ export function App() {
       if (userMenuFocusRafRef.current !== null) {
         cancelAnimationFrame(userMenuFocusRafRef.current);
         userMenuFocusRafRef.current = null;
+      }
+      if (platformMenuFocusRafRef.current !== null) {
+        cancelAnimationFrame(platformMenuFocusRafRef.current);
+        platformMenuFocusRafRef.current = null;
       }
     };
   }, []);
@@ -261,6 +316,8 @@ export function App() {
       const currentAuth = authRef.current;
       abortGlobalSync();
       setUserMenuOpen(false);
+      setPlatformMenuOpen(false);
+      setMobileConfigOpen(false);
       setLlmModalOpen(false);
 
       if (!currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
@@ -291,10 +348,11 @@ export function App() {
 
   const canEnterWorkspace = !auth.checking && (!auth.authRequired || auth.authenticated);
   const effectiveRole: UserRole = auth.user?.role ?? "admin";
+  const isConfigActive = isConfigTabId(activeTab);
 
-  const visibleNavItems = useMemo(
+  const visibleConfigItems = useMemo(
     () =>
-      ALL_NAV_ITEMS.filter((item) => !item.adminOnly || effectiveRole === "admin"),
+      CONFIG_NAV_ITEMS.filter((item) => !item.adminOnly || effectiveRole === "admin"),
     [effectiveRole],
   );
 
@@ -465,6 +523,100 @@ export function App() {
     };
   }, [closeUserMenu, userMenuOpen]);
 
+  // --- Portal Platform Config Secondary Menu positioning & keyboard/outside-click handling ---
+  const updatePlatformMenuPos = useCallback(() => {
+    const triggerEl = platformTriggerRef.current;
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    if (isTriggerOutsideViewport(rect)) {
+      setPlatformMenuOpen(false);
+      return;
+    }
+    const width = platformMenuRef.current?.offsetWidth || 312;
+    const height = platformMenuRef.current?.offsetHeight || 340;
+    setPlatformMenuCoords(
+      computeFloatingCoords({
+        triggerRect: rect,
+        menuWidth: width,
+        menuHeight: height,
+        align: "left",
+        gap: 10,
+        viewportPadding: 12,
+        maxMenuHeight: 460,
+        minMenuWidth: 300,
+      }),
+    );
+  }, []);
+
+  const closePlatformMenu = useCallback((restoreFocus = false) => {
+    setPlatformMenuOpen(false);
+    if (platformMenuFocusRafRef.current !== null) {
+      cancelAnimationFrame(platformMenuFocusRafRef.current);
+      platformMenuFocusRafRef.current = null;
+    }
+    if (restoreFocus) {
+      platformMenuFocusRafRef.current = requestAnimationFrame(() => {
+        platformMenuFocusRafRef.current = null;
+        platformTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!platformMenuOpen) return;
+    updatePlatformMenuPos();
+    const rafId = requestAnimationFrame(updatePlatformMenuPos);
+    window.addEventListener("resize", updatePlatformMenuPos);
+    window.addEventListener("scroll", updatePlatformMenuPos, true);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", updatePlatformMenuPos);
+      window.removeEventListener("scroll", updatePlatformMenuPos, true);
+    };
+  }, [platformMenuOpen, updatePlatformMenuPos]);
+
+  useEffect(() => {
+    if (!platformMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        platformTriggerRef.current?.contains(target) ||
+        platformMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closePlatformMenu(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closePlatformMenu(true);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [closePlatformMenu, platformMenuOpen]);
+
+  useEffect(() => {
+    if (!mobileConfigOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMobileConfigOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileConfigOpen]);
+
   const handleLoginSuccess = (res: LoginResponse) => {
     unauthorizedNotifiedRef.current = false;
     setAuth((prev) => ({
@@ -488,6 +640,8 @@ export function App() {
       clearAuthToken();
       abortGlobalSync();
       setUserMenuOpen(false);
+      setPlatformMenuOpen(false);
+      setMobileConfigOpen(false);
       setLlmModalOpen(false);
       setLoggingOut(false);
       setPendingApprovals(0);
@@ -657,13 +811,13 @@ export function App() {
             </span>
           </button>
 
-          {/* Center Column: Pure Text Navigation Links + Apple Liquid Pill (Constant Width, 0.000px Shift) */}
+          {/* Center Column: Minimal 4-Entry Top Navigation + Grouped Secondary Menu (0.000px Shift) */}
           <nav
             aria-label="主导航"
             role="tablist"
-            className="hidden md:flex justify-self-center items-center gap-0.5 lg:gap-1"
+            className="hidden md:flex justify-self-center items-center gap-1 lg:gap-1.5"
           >
-            {visibleNavItems.map((item) => {
+            {PRIMARY_NAV_ITEMS.map((item) => {
               const isActive = activeTab === item.id;
               return (
                 <button
@@ -672,9 +826,12 @@ export function App() {
                   role="tab"
                   aria-selected={isActive}
                   data-tab-id={item.id}
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    closePlatformMenu(false);
+                    setActiveTab(item.id);
+                  }}
                   className={cn(
-                    "relative px-2 lg:px-2.5 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
+                    "relative px-3 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
                     isActive
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -701,6 +858,68 @@ export function App() {
                 </button>
               );
             })}
+
+            {/* 4th Entry: Platform Config Secondary Grouped Menu Trigger (Constant Width) */}
+            <button
+              ref={platformTriggerRef}
+              type="button"
+              role="tab"
+              aria-selected={isConfigActive}
+              aria-haspopup="menu"
+              aria-expanded={platformMenuOpen}
+              aria-controls={platformMenuOpen ? platformMenuId : undefined}
+              data-tab-id="platform"
+              data-platform-menu-trigger="true"
+              onClick={() => {
+                if (platformMenuOpen) {
+                  closePlatformMenu(false);
+                } else {
+                  closeUserMenu(false);
+                  const rect = platformTriggerRef.current?.getBoundingClientRect();
+                  if (rect && !isTriggerOutsideViewport(rect)) {
+                    setPlatformMenuCoords(
+                      computeFloatingCoords({
+                        triggerRect: rect,
+                        menuWidth: 312,
+                        menuHeight: 340,
+                        align: "left",
+                        gap: 10,
+                        viewportPadding: 12,
+                        maxMenuHeight: 460,
+                        minMenuWidth: 300,
+                      }),
+                    );
+                  }
+                  setPlatformMenuOpen(true);
+                }
+              }}
+              className={cn(
+                "relative px-3 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
+                isConfigActive || platformMenuOpen
+                  ? "text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+              )}
+            >
+              {isConfigActive && (
+                <motion.span
+                  layoutId="apple-nav-pill"
+                  transition={APPLE_SPRING}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 rounded-full bg-black/[0.045] dark:bg-white/[0.06] ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.07]"
+                >
+                  <span className="absolute inset-x-3 -bottom-[1px] h-[1.5px] rounded-full bg-gradient-to-r from-transparent via-[var(--text-primary)]/85 to-transparent" />
+                </motion.span>
+              )}
+              <span className="relative z-10 inline-flex items-center gap-1">
+                <span>平台配置</span>
+                <ChevronDown
+                  className={cn(
+                    "h-3 w-3 opacity-70 transition-transform duration-150",
+                    platformMenuOpen && "rotate-180",
+                  )}
+                />
+              </span>
+            </button>
           </nav>
 
           {/* Right Column: Quiet Status + Theme Toggle + User Identity Capsule pinned to exact end */}
@@ -831,6 +1050,7 @@ export function App() {
                   if (userMenuOpen) {
                     closeUserMenu(false);
                   } else {
+                    closePlatformMenu(false);
                     const rect = userTriggerRef.current?.getBoundingClientRect();
                     if (rect && !isTriggerOutsideViewport(rect)) {
                       setUserMenuCoords(
@@ -1000,8 +1220,293 @@ export function App() {
           document.body,
         )}
 
+      {/* Portal Platform Config Grouped Secondary Menu (Zero Top Bar Layout Shift) */}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {platformMenuOpen && platformMenuCoords && (
+              <motion.div
+                ref={platformMenuRef}
+                id={platformMenuId}
+                role="menu"
+                aria-label="平台配置二级导航菜单"
+                data-platform-menu-portal="true"
+                initial={
+                  prefersReduced
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        y: platformMenuCoords.side === "bottom" ? -5 : 5,
+                        scale: 0.97,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: prefersReduced
+                    ? { duration: 0.1 }
+                    : APPLE_POPOVER_TRANSITION.enter,
+                }}
+                exit={
+                  prefersReduced
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        y: platformMenuCoords.side === "bottom" ? -3 : 3,
+                        scale: 0.97,
+                        transition: APPLE_POPOVER_TRANSITION.exit,
+                      }
+                }
+                style={{
+                  position: "fixed",
+                  left: platformMenuCoords.left,
+                  top: platformMenuCoords.top,
+                  bottom: platformMenuCoords.bottom,
+                  width: 312,
+                  maxHeight: platformMenuCoords.maxHeight,
+                  transformOrigin: "top left",
+                }}
+                className="liquid-popover fixed z-50 overflow-y-auto rounded-2xl p-2"
+              >
+                {/* Group 1: Assets & Data */}
+                <div className="px-2.5 pt-1.5 pb-1 text-[10px] font-medium tracking-[0.12em] text-[var(--text-muted)]">
+                  资产与数据
+                </div>
+                <div className="space-y-0.5">
+                  {visibleConfigItems
+                    .filter((item) => item.group === "assets")
+                    .map((item) => {
+                      const Icon = item.icon;
+                      const active = activeTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          data-platform-menu-item={item.id}
+                          onClick={() => {
+                            closePlatformMenu(false);
+                            setActiveTab(item.id);
+                          }}
+                          className={cn(
+                            "flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer",
+                            active
+                              ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                              : "hover:bg-[var(--surface-hover)]",
+                          )}
+                        >
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                            <Icon className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                              <span className="truncate">{item.title}</span>
+                              {active && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+                              )}
+                            </span>
+                            <span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">
+                              {item.description}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+
+                {/* Group 2: Knowledge & Extensions */}
+                <div className="mt-2 border-t border-[var(--glass-hairline)] pt-2">
+                  <div className="px-2.5 pb-1 text-[10px] font-medium tracking-[0.12em] text-[var(--text-muted)]">
+                    知识与扩展
+                  </div>
+                  <div className="space-y-0.5">
+                    {visibleConfigItems
+                      .filter((item) => item.group === "extensions")
+                      .map((item) => {
+                        const Icon = item.icon;
+                        const active = activeTab === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="menuitem"
+                            data-platform-menu-item={item.id}
+                            onClick={() => {
+                              closePlatformMenu(false);
+                              setActiveTab(item.id);
+                            }}
+                            className={cn(
+                              "flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer",
+                              active
+                                ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                                : "hover:bg-[var(--surface-hover)]",
+                            )}
+                          >
+                            <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                              <Icon className="h-3.5 w-3.5" />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                                <span className="truncate">{item.title}</span>
+                                {active && (
+                                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+                                )}
+                              </span>
+                              <span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">
+                                {item.description}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* Group 3: System & Permissions (Admin only) */}
+                {effectiveRole === "admin" && (
+                  <div className="mt-2 border-t border-[var(--glass-hairline)] pt-2">
+                    <div className="px-2.5 pb-1 text-[10px] font-medium tracking-[0.12em] text-[var(--text-muted)]">
+                      系统与权限
+                    </div>
+                    <div className="space-y-0.5">
+                      {visibleConfigItems
+                        .filter((item) => item.group === "system")
+                        .map((item) => {
+                          const Icon = item.icon;
+                          const active = activeTab === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="menuitem"
+                              data-platform-menu-item={item.id}
+                              onClick={() => {
+                                closePlatformMenu(false);
+                                setActiveTab(item.id);
+                              }}
+                              className={cn(
+                                "flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer",
+                                active
+                                  ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                                  : "hover:bg-[var(--surface-hover)]",
+                              )}
+                            >
+                              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                                <Icon className="h-3.5 w-3.5" />
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <span className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                                  <span className="truncate">{item.title}</span>
+                                  {active && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+                                  )}
+                                </span>
+                                <span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">
+                                  {item.description}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-platform-menu-item="llm"
+                        onClick={() => {
+                          closePlatformMenu(false);
+                          setLlmModalOpen(true);
+                        }}
+                        className="flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                      >
+                        <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                          <KeyRound className="h-3.5 w-3.5" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center justify-between gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">
+                            <span className="truncate">大模型与 API Key</span>
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] max-w-[78px] truncate">
+                              {activeModelDisplay}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">
+                            热切换推理引擎与连接连通性测试
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
+
       {/* Main Content Stage */}
       <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 pt-4 pb-24 sm:px-6 sm:pt-6 md:pb-12">
+        {/* Lightweight Secondary Sub-Navigation Strip When Inside Platform Config Domain */}
+        {isConfigActive && (
+          <div
+            data-config-subnav="true"
+            className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--glass-hairline)] pb-3.5"
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-[11px] font-medium tracking-[0.06em] text-[var(--text-muted)]">
+                平台配置
+              </span>
+              <span className="text-[var(--glass-border-strong)]">/</span>
+              <div
+                role="tablist"
+                aria-label="平台配置二级切换"
+                className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                {visibleConfigItems.map((item) => {
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-subnav-tab-id={item.id}
+                      onClick={() => setActiveTab(item.id)}
+                      className={cn(
+                        "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="apple-config-subnav-pill"
+                          transition={APPLE_SPRING}
+                          aria-hidden="true"
+                          className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                        />
+                      )}
+                      <span className="relative z-10">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {effectiveRole === "admin" && (
+              <button
+                type="button"
+                onClick={() => setLlmModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <KeyRound className="h-3 w-3" />
+                <span>大模型配置</span>
+              </button>
+            )}
+          </div>
+        )}
+
         <AnimatePresence mode="wait">
           <motion.div
             key={activeTab}
@@ -1054,6 +1559,7 @@ export function App() {
                 onJumpToCollaborate={handleJumpToDiagnose}
                 onJumpToMcp={() => setActiveTab("mcp")}
                 onJumpToAssets={() => setActiveTab("assets")}
+                onJumpToKnowledge={handleJumpToKnowledge}
               />
             )}
             {activeTab === "approvals" && (
@@ -1124,21 +1630,115 @@ export function App() {
         />
       )}
 
-      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Responsive 6/7 Cols, Zero Overflow) */}
+      {/* Mobile Secondary Config Sheet Portal (< 768px) */}
+      {typeof document !== "undefined" &&
+        createPortal(
+          <AnimatePresence>
+            {mobileConfigOpen && (
+              <div className="md:hidden fixed inset-0 z-50">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16 }}
+                  onClick={() => setMobileConfigOpen(false)}
+                  className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+                />
+                <motion.div
+                  role="menu"
+                  aria-label="移动端平台配置菜单"
+                  data-mobile-config-sheet="true"
+                  initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 16, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.98 }}
+                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  className="liquid-popover absolute inset-x-3 bottom-20 max-h-[70vh] overflow-y-auto rounded-2xl p-2.5"
+                >
+                  <div className="px-2.5 pt-1 pb-1.5 text-[10.5px] font-medium tracking-[0.12em] text-[var(--text-muted)]">
+                    平台配置
+                  </div>
+                  <div className="space-y-0.5">
+                    {visibleConfigItems.map((item) => {
+                      const Icon = item.icon;
+                      const active = activeTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          data-mobile-config-item={item.id}
+                          onClick={() => {
+                            setMobileConfigOpen(false);
+                            setActiveTab(item.id);
+                          }}
+                          className={cn(
+                            "flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors cursor-pointer",
+                            active
+                              ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                              : "hover:bg-[var(--surface-hover)]",
+                          )}
+                        >
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-medium text-[var(--text-primary)]">
+                              {item.title}
+                            </span>
+                            <span className="block truncate text-[11px] text-[var(--text-muted)]">
+                              {item.description}
+                            </span>
+                          </span>
+                          {active && (
+                            <Check className="h-4 w-4 shrink-0 text-[var(--text-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {effectiveRole === "admin" && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-mobile-config-item="llm"
+                        onClick={() => {
+                          setMobileConfigOpen(false);
+                          setLlmModalOpen(true);
+                        }}
+                        className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer border-t border-[var(--glass-hairline)] mt-1 pt-2.5"
+                      >
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]">
+                          <KeyRound className="h-4 w-4" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13px] font-medium text-[var(--text-primary)]">
+                            大模型与 API Key
+                          </span>
+                          <span className="block truncate text-[11px] text-[var(--text-muted)]">
+                            当前模型：{activeModelDisplay}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </motion.div>
+              </div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
+
+      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Ultra-Clean 4 Columns, Zero Overflow) */}
       <nav
         aria-label="移动端底部导航"
         role="tablist"
-        className="md:hidden fixed bottom-3 inset-x-2 z-40"
+        data-mobile-dock="true"
+        className="md:hidden fixed bottom-3 inset-x-3 z-40"
       >
-        <div
-          className={cn(
-            "grid gap-0.5 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl",
-            visibleNavItems.length >= 7 ? "grid-cols-7" : "grid-cols-6",
-          )}
-        >
-          {visibleNavItems.map((item) => {
+        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl">
+          {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const isActive = activeTab === item.id;
+            const isActive = activeTab === item.id && !mobileConfigOpen;
             return (
               <button
                 key={item.id}
@@ -1146,9 +1746,12 @@ export function App() {
                 role="tab"
                 aria-selected={isActive}
                 data-mobile-tab-id={item.id}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  setMobileConfigOpen(false);
+                  setActiveTab(item.id);
+                }}
                 className={cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   isActive
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)]",
@@ -1164,7 +1767,7 @@ export function App() {
                 <span className="relative z-10 flex items-center justify-center">
                   <Icon className="h-4 w-4" />
                   {item.id === "approvals" && pendingApprovals > 0 && (
-                    <span className="absolute -right-2.5 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-rose-600 px-1 font-mono text-[9px] font-bold tabular-nums text-white">
+                    <span className="absolute -right-2.5 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9px] font-semibold tabular-nums text-white">
                       {pendingApprovals}
                     </span>
                   )}
@@ -1173,6 +1776,33 @@ export function App() {
               </button>
             );
           })}
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isConfigActive || mobileConfigOpen}
+            aria-expanded={mobileConfigOpen}
+            data-mobile-tab-id="platform"
+            onClick={() => setMobileConfigOpen((v) => !v)}
+            className={cn(
+              "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+              isConfigActive || mobileConfigOpen
+                ? "text-[var(--text-primary)]"
+                : "text-[var(--text-muted)]",
+            )}
+          >
+            {(isConfigActive || mobileConfigOpen) && (
+              <motion.span
+                layoutId="apple-mobile-dock-pill"
+                transition={APPLE_SPRING}
+                className="liquid-pill-active absolute inset-0 rounded-xl"
+              />
+            )}
+            <span className="relative z-10 flex items-center justify-center">
+              <SlidersHorizontal className="h-4 w-4" />
+            </span>
+            <span className="relative z-10 truncate">配置</span>
+          </button>
         </div>
       </nav>
     </div>
