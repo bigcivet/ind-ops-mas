@@ -59,6 +59,12 @@ import type {
   UserItem,
   UserListResponse,
   UserUpdateRequest,
+  WorkorderCompleteRequest,
+  WorkorderCompleteResponse,
+  WorkorderListResponse,
+  WorkorderPriority,
+  WorkorderStartResponse,
+  WorkorderStatus,
 } from "../types/api";
 
 export const AUTH_TOKEN_STORAGE_KEY = "ind_ops_auth_token";
@@ -443,6 +449,56 @@ export const apiClient = {
       {
         method: "POST",
         body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  // -------------------------------------------------------------------------
+  // Maintenance Workorder Execution Closure (PR #19 / #20)
+  // -------------------------------------------------------------------------
+  listWorkorders(params?: {
+    status?: WorkorderStatus;
+    device_id?: string;
+    priority?: WorkorderPriority;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<WorkorderListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.device_id) qs.set("device_id", params.device_id);
+    if (params?.priority) qs.set("priority", params.priority);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<WorkorderListResponse>(`/api/workorders${suffix}`, {
+      signal: params?.signal,
+    });
+  },
+
+  startWorkorder(
+    workorderId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<WorkorderStartResponse> {
+    return requestJson<WorkorderStartResponse>(
+      `/api/workorders/${encodeURIComponent(workorderId)}/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+        signal: options?.signal,
+      },
+    );
+  },
+
+  completeWorkorder(
+    workorderId: string,
+    payload: WorkorderCompleteRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<WorkorderCompleteResponse> {
+    return requestJson<WorkorderCompleteResponse>(
+      `/api/workorders/${encodeURIComponent(workorderId)}/complete`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
       },
     );
   },

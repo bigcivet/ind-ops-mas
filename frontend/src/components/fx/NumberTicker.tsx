@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useReducedMotion, useSpring } from "motion/react";
 import { cn } from "../../lib/utils";
 
@@ -26,12 +26,15 @@ export function NumberTicker({
   const spring = useSpring(safeValue, { stiffness: 260, damping: 28, mass: 0.55 });
   const [display, setDisplay] = useState<string>(() => safeValue.toFixed(decimals));
   const lastResetKeyRef = useRef<string | number | undefined>(resetKey);
+  const activeResetKeyRef = useRef<string | number | undefined>(resetKey);
+  const keyChanged = lastResetKeyRef.current !== resetKey;
 
-  useEffect(() => {
-    const keyChanged = lastResetKeyRef.current !== resetKey;
+  useLayoutEffect(() => {
+    const changed = lastResetKeyRef.current !== resetKey;
     lastResetKeyRef.current = resetKey;
+    activeResetKeyRef.current = resetKey;
 
-    if (prefersReduced || keyChanged) {
+    if (prefersReduced || changed) {
       spring.jump(safeValue);
       setDisplay(safeValue.toFixed(decimals));
       return;
@@ -46,17 +49,21 @@ export function NumberTicker({
 
   useEffect(() => {
     if (prefersReduced) return;
+    const boundKey = resetKey;
     return spring.on("change", (latest) => {
+      if (activeResetKeyRef.current !== boundKey) return;
       if (Number.isFinite(latest)) {
         setDisplay(latest.toFixed(decimals));
       }
     });
-  }, [decimals, prefersReduced, spring]);
+  }, [decimals, prefersReduced, resetKey, spring]);
+
+  const visibleText = keyChanged || prefersReduced ? safeValue.toFixed(decimals) : display;
 
   return (
     <span className={cn("tabular-nums", className)}>
       {prefix}
-      {display}
+      {visibleText}
       {suffix}
     </span>
   );
