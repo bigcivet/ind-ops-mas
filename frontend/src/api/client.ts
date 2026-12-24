@@ -4,6 +4,8 @@ import type {
   AlertListResponse,
   AlertSeverity,
   AlertStatus,
+  AuditLogListResponse,
+  AuditLogQueryParams,
   ApiErrorResponse,
   ApprovalDecisionRequest,
   ApprovalDecisionResponse,
@@ -203,6 +205,17 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
 }
 
 export const apiClient = {
+  getAuditLogs(params: AuditLogQueryParams = {}, signal?: AbortSignal): Promise<AuditLogListResponse> {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && String(value).trim() !== "") {
+        query.set(key, String(value));
+      }
+    }
+    const suffix = query.toString();
+    return requestJson<AuditLogListResponse>(`/api/audit-logs${suffix ? `?${suffix}` : ""}`, { signal });
+  },
+
   // -------------------------------------------------------------------------
   // Auth & Session
   // -------------------------------------------------------------------------

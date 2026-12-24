@@ -35,6 +35,7 @@ import {
   setUnauthorizedHandler,
 } from "./api/client";
 import { ApprovalsView } from "./components/ApprovalsView";
+import { AuditLogsView } from "./components/AuditLogsView";
 import { AssetIngestView } from "./components/AssetIngestView";
 import { CollaborationView } from "./components/CollaborationView";
 import { DashboardView } from "./components/DashboardView";
@@ -62,7 +63,7 @@ import { cn } from "./lib/utils";
 import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
 type PrimaryTabId = "home" | "monitor" | "approvals";
-type ConfigTabId = "assets" | "knowledge" | "mcp" | "users";
+type ConfigTabId = "assets" | "knowledge" | "mcp" | "users" | "audit-logs";
 type TabId = PrimaryTabId | ConfigTabId;
 
 interface PrimaryNavSpec {
@@ -122,10 +123,19 @@ const CONFIG_NAV_ITEMS: ConfigNavSpec[] = [
     icon: Users,
     adminOnly: true,
   },
+  {
+    id: "audit-logs",
+    label: "审计日志",
+    title: "审计日志",
+    description: "只读追溯系统工具调用与安全事件",
+    group: "system",
+    icon: ShieldCheck,
+    adminOnly: true,
+  },
 ];
 
 function isConfigTabId(tab: TabId): tab is ConfigTabId {
-  return tab === "assets" || tab === "knowledge" || tab === "mcp" || tab === "users";
+  return tab === "assets" || tab === "knowledge" || tab === "mcp" || tab === "users" || tab === "audit-logs";
 }
 
 const ROLE_DISPLAY: Record<
@@ -369,7 +379,7 @@ export function App() {
 
   // Guard against lingering on admin-only tab after switching accounts
   useEffect(() => {
-    if (activeTab === "users" && effectiveRole !== "admin") {
+    if ((activeTab === "users" || activeTab === "audit-logs") && effectiveRole !== "admin") {
       setActiveTab("home");
     }
   }, [activeTab, effectiveRole]);
@@ -1667,6 +1677,7 @@ export function App() {
                 }
               />
             )}
+            {activeTab === "audit-logs" && <AuditLogsView userRole={effectiveRole} />}
           </motion.div>
         </AnimatePresence>
       </main>
