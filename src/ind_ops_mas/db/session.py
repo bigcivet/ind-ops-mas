@@ -23,6 +23,16 @@ _SQLITE_DEVICE_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("rpm_max_threshold", "FLOAT"),
 )
 
+_SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("resolution_notes", "TEXT NOT NULL DEFAULT ''"),
+    ("replaced_parts", "VARCHAR(500) NOT NULL DEFAULT ''"),
+    ("started_by", "VARCHAR(64)"),
+    ("started_at", "DATETIME"),
+    ("completed_by", "VARCHAR(64)"),
+    ("completed_at", "DATETIME"),
+    ("sop_doc_id", "VARCHAR(64) REFERENCES sop_documents(doc_id) ON DELETE SET NULL"),
+)
+
 _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
     """
     CREATE TRIGGER IF NOT EXISTS trg_audit_logs_no_update
@@ -50,6 +60,20 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
         for col_name, col_ddl in _SQLITE_DEVICE_MIGRATION_COLUMNS:
             if col_name not in existing_cols:
                 conn.execute(text(f"ALTER TABLE devices ADD COLUMN {col_name} {col_ddl}"))
+
+        existing_wo_cols = {
+            str(row[1]) for row in conn.execute(text("PRAGMA table_info(workorders)")).all()
+        }
+        for col_name, col_ddl in _SQLITE_WORKORDER_MIGRATION_COLUMNS:
+            if col_name not in existing_wo_cols:
+                conn.execute(text(f"ALTER TABLE workorders ADD COLUMN {col_name} {col_ddl}"))
+        if existing_wo_cols:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_workorders_sop_doc_id "
+                    "ON workorders (sop_doc_id)"
+                )
+            )
 
         # Backfill empty ingest_token / mqtt_topic / protocol on legacy rows safely
         device_rows = conn.execute(

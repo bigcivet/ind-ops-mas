@@ -269,3 +269,21 @@ with SessionLocal() as session:
 | `timeout_seconds` | `FLOAT` | NOT NULL, CHECK `[5.0, 120.0]` | 推理请求超时时间（秒） |
 | `enabled` | `BOOLEAN` | NOT NULL, DEFAULT `1` | 启用状态（`False` 强制切换离线确定性规则模式） |
 | `updated_by` / `updated_at` | `VARCHAR(64)` / `UTCDateTime` | NOT NULL | 最近更新人及时间（UTC） |
+
+---
+
+## 8. 维修工单执行闭环扩展列与无损迁移（PR #19）
+
+> `init_db()` 在建表后自动检查 SQLite `PRAGMA table_info(workorders)`，幂等执行 `ALTER TABLE workorders ADD COLUMN ...` 并补齐 `ix_workorders_sop_doc_id` 索引，保持原有 `ck_workorders_status`（`pending_approval` / `approved` / `in_progress` / `resolved` / `rejected`）与只追加 `audit_logs` 触发器完好，对既有 SQLite 数据库实现零数据丢失平滑升级。
+
+### 8.1 `workorders` 新增闭环字段
+
+| 字段 | 类型 | 约束 / 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `resolution_notes` | `TEXT` | NOT NULL, DEFAULT `''` | 完工实际处置说明 |
+| `replaced_parts` | `VARCHAR(500)` | NOT NULL, DEFAULT `''` | 更换备件与物料记录 |
+| `started_by` | `VARCHAR(64)` | NULLABLE | 接单开工操作人用户名（认证状态下强绑定当前用户） |
+| `started_at` | `UTCDateTime` | NULLABLE | 接单开工时间（UTC） |
+| `completed_by` | `VARCHAR(64)` | NULLABLE | 完工闭环操作人用户名（认证状态下强绑定当前用户） |
+| `completed_at` | `UTCDateTime` | NULLABLE | 完工闭环时间（UTC） |
+| `sop_doc_id` | `VARCHAR(64)` | FK -> `sop_documents.doc_id` (SET NULL), NULLABLE, INDEX | 若完工时勾选「沉淀为设备专属 SOP」，关联生成的 `sop_documents.doc_id` |

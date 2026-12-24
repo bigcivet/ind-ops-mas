@@ -1,0 +1,865 @@
+"""Comprehensive tests for workorder execution closure, SOP distillation, threshold RBAC & audit."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, inspect, select, text
+
+from ind_ops_mas.api import create_app
+from ind_ops_mas.config import Settings
+from ind_ops_mas.contracts import (
+    AlertSeverity,
+    AlertStatus,
+    ApiErrorResponse,
+    DeviceItem,
+    DeviceStatus,
+    LoginResponse,
+    SearchSopDocsOutput,
+    WorkorderCompleteResponse,
+    WorkorderListResponse,
+    WorkorderPriority,
+    WorkorderStartResponse,
+    WorkorderStatus,
+    utc_now,
+)
+from ind_ops_mas.db import (
+    Alert,
+    AuditLog,
+    Device,
+    SopChunk,
+    SopDocument,
+    Workorder,
+    get_session_factory,
+    init_db,
+)
+from ind_ops_mas.mqtt.live_stream import LiveTelemetryStream
+from ind_ops_mas.mqtt.simulator import FaultScenario
+
+
+def _sqlite_url(db_file: Path) -> str:
+    return f"sqlite:///{db_file.as_posix()}"
+
+
+def _login_headers(
+    client: TestClient,
+    username: str,
+    password: str,
+) -> tuple[dict[str, str], LoginResponse]:
+    resp = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert resp.status_code == 200, resp.text
+    parsed = LoginResponse.model_validate(resp.json())
+    return {"Authorization": f"Bearer {parsed.token}"}, parsed
+
+
+def _seed_workorder(
+    app,
+    *,
+    workorder_id: str | None = None,
+    device_id: str = "cnc-01",
+    alert_id: str | None = None,
+    title: str = "主轴过温与润滑油路检修",
+    description: str = "主轴温升持续越限，需排查油路滤芯与主轴轴承润滑。",
+    priority: WorkorderPriority = WorkorderPriority.HIGH,
+    status: WorkorderStatus = WorkorderStatus.PENDING_APPROVAL,
+) -> str:
+    wo_id = workorder_id or f"wo-test-{uuid4().hex[:8]}"
+    now = utc_now()
+    with app.state.runtime.session_factory() as session:
+        session.add(
+            Workorder(
+                workorder_id=wo_id,
+                device_id=device_id,
+                alert_id=alert_id,
+                title=title,
+                description=description,
+                priority=priority.value,
+                status=status.value,
+                created_by_agent="operations",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+    return wo_id
+
+
+def _seed_alert(
+    app,
+    *,
+    alert_id: str | None = None,
+    device_id: str = "cnc-01",
+    line_id: str = "line-a",
+    severity: AlertSeverity = AlertSeverity.CRITICAL,
+    category: str = "over_temperature",
+    message: str = "主轴温度 88.5°C 超过阈值 75.0°C",
+    status: AlertStatus = AlertStatus.OPEN,
+) -> str:
+    aid = alert_id or f"alert-test-{uuid4().hex[:8]}"
+    with app.state.runtime.session_factory() as session:
+        session.add(
+            Alert(
+                alert_id=aid,
+                device_id=device_id,
+                line_id=line_id,
+                severity=severity.value,
+                category=category,
+                message=message,
+                status=status.value,
+                created_at=utc_now(),
+                resolved_at=None,
+            )
+        )
+        session.commit()
+    return aid
+
+
+# ---------------------------------------------------------------------------
+# 1. HITL Non-Bypassability & RBAC Matrix on Workorder Closure Endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_hitl_redline_blocks_start_and_complete_on_unapproved_or_rejected_workorders(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "wo_hitl_redline.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        viewer_hdrs, _ = _login_headers(client, "viewer", "viewer123")
+
+        wo_pending = _seed_workorder(app, status=WorkorderStatus.PENDING_APPROVAL)
+        wo_rejected = _seed_workorder(app, status=WorkorderStatus.REJECTED)
+        wo_approved = _seed_workorder(app, status=WorkorderStatus.APPROVED)
+
+        # Viewer can read GET /api/workorders, but gets 403 on start / complete
+        list_v = client.get("/api/workorders", headers=viewer_hdrs)
+        assert list_v.status_code == 200
+        parsed_list = WorkorderListResponse.model_validate(list_v.json())
+        assert parsed_list.total >= 3
+        assert parsed_list.counts["pending_approval"] >= 1
+        assert parsed_list.counts["approved"] >= 1
+        assert parsed_list.counts["rejected"] >= 1
+
+        assert client.post(f"/api/workorders/{wo_approved}/start", headers=viewer_hdrs).status_code == 403
+        assert (
+            client.post(
+                f"/api/workorders/{wo_approved}/complete",
+                json={"resolution_notes": "试图以只读角色越权完工闭环"},
+                headers=viewer_hdrs,
+            ).status_code
+            == 403
+        )
+
+        # HITL redline: pending_approval & rejected MUST return 409 on both start and complete
+        for blocked_wo in (wo_pending, wo_rejected):
+            r_start = client.post(f"/api/workorders/{blocked_wo}/start", headers=op_hdrs)
+            assert r_start.status_code == 409
+            err_start = ApiErrorResponse.model_validate(r_start.json())
+            assert err_start.error_code == "INVALID_STATE_TRANSITION"
+
+            r_comp = client.post(
+                f"/api/workorders/{blocked_wo}/complete",
+                json={"resolution_notes": "未经人工审批直接尝试强制完工闭环"},
+                headers=op_hdrs,
+            )
+            assert r_comp.status_code == 409
+            err_comp = ApiErrorResponse.model_validate(r_comp.json())
+            assert err_comp.error_code == "INVALID_STATE_TRANSITION"
+
+        # Non-existent workorder returns 404 on start and complete
+        assert client.post("/api/workorders/wo-does-not-exist/start", headers=op_hdrs).status_code == 404
+        assert (
+            client.post(
+                "/api/workorders/wo-does-not-exist/complete",
+                json={"resolution_notes": "测试不存在工单返回 404 错误"},
+                headers=op_hdrs,
+            ).status_code
+            == 404
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Full End-to-End Workorder Closure: Approve -> Start -> Complete -> Restore + Alerts + 0s SOP
+# ---------------------------------------------------------------------------
+
+
+def test_workorder_full_e2e_closure_restores_maintenance_resolves_alerts_and_distills_sop(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "wo_e2e_closure.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+
+        # 1. Lock cnc-01 into HITL maintenance status and ensure open + acknowledged alerts exist
+        patch_maint = client.patch(
+            "/api/devices/cnc-01",
+            json={"status": "maintenance"},
+            headers=op_hdrs,
+        )
+        assert patch_maint.status_code == 200
+        assert patch_maint.json()["status"] == "maintenance"
+
+        alert_open = _seed_alert(app, device_id="cnc-01", status=AlertStatus.OPEN)
+        alert_ack = _seed_alert(
+            app,
+            device_id="cnc-01",
+            category="high_vibration",
+            message="主轴高频振动超限",
+            status=AlertStatus.ACKNOWLEDGED,
+        )
+        other_dev_alert = _seed_alert(
+            app,
+            device_id="pump-01",
+            category="high_vibration",
+            message="液压泵独立告警不应被误消警",
+            status=AlertStatus.OPEN,
+        )
+
+        # 2. Approve seeded pending workorder (or newly drafted approval) via HITL decision
+        # Seed a clean draft workorder linked to alert_open and approve it
+        wo_id = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=alert_open,
+            title="CNC-01 主轴温升与油冷滤芯故障闭环测试",
+            description="检测代码 ERR-SPINDLE-7788，主轴润滑油路压降异常伴随温升。",
+            priority=WorkorderPriority.URGENT,
+            status=WorkorderStatus.APPROVED,
+        )
+
+        # Verify GET /api/workorders returns enriched context (maintenance + active_alert_count)
+        list_resp = WorkorderListResponse.model_validate(
+            client.get(
+                "/api/workorders",
+                params={"status": "approved", "device_id": "cnc-01"},
+                headers=op_hdrs,
+            ).json()
+        )
+        wo_ctx = next(item for item in list_resp.items if item.workorder_id == wo_id)
+        assert wo_ctx.device_name
+        assert wo_ctx.device_status == DeviceStatus.MAINTENANCE
+        assert wo_ctx.active_alert_count >= 2
+        assert wo_ctx.started_by is None
+        assert wo_ctx.sop_doc_id is None
+
+        # 3. Start workorder -> transitions to in_progress, strictly binds started_by="operator"
+        start_resp = client.post(f"/api/workorders/{wo_id}/start", headers=op_hdrs)
+        assert start_resp.status_code == 200, start_resp.text
+        started = WorkorderStartResponse.model_validate(start_resp.json())
+        assert started.workorder.status == WorkorderStatus.IN_PROGRESS
+        assert started.workorder.started_by == "operator"
+        assert started.workorder.started_at is not None
+
+        # Duplicate start MUST return 409 Conflict
+        dup_start = client.post(f"/api/workorders/{wo_id}/start", headers=admin_hdrs)
+        assert dup_start.status_code == 409
+        assert ApiErrorResponse.model_validate(dup_start.json()).error_code == "INVALID_STATE_TRANSITION"
+
+        # 4. Complete workorder with restore_device_running + resolve_related_alerts + save_as_sop
+        complete_resp = client.post(
+            f"/api/workorders/{wo_id}/complete",
+            json={
+                "resolution_notes": (
+                    "已拆卸并清洗主轴油冷板式换热器，更换堵塞的 10um 润滑精滤芯，"
+                    "复位主轴故障码 ERR-SPINDLE-7788 后空载试运行 20 分钟温度稳定在 58.2°C。"
+                ),
+                "replaced_parts": "10um 高压润滑精滤芯 x1, 氟橡胶 O 型密封圈 x2",
+                "restore_device_running": True,
+                "resolve_related_alerts": True,
+                "save_as_sop": True,
+            },
+            headers=op_hdrs,
+        )
+        assert complete_resp.status_code == 200, complete_resp.text
+        receipt = WorkorderCompleteResponse.model_validate(complete_resp.json())
+
+        assert receipt.workorder.status == WorkorderStatus.RESOLVED
+        assert receipt.workorder.completed_by == "operator"
+        assert receipt.workorder.completed_at is not None
+        assert "ERR-SPINDLE-7788" in receipt.workorder.resolution_notes
+        assert "10um 高压润滑精滤芯" in receipt.workorder.replaced_parts
+        assert receipt.device_restored is True
+        assert receipt.previous_device_status == DeviceStatus.MAINTENANCE
+        assert receipt.current_device_status == DeviceStatus.RUNNING
+        assert receipt.resolved_alerts_count >= 2
+        assert receipt.workorder.active_alert_count == 0
+        assert receipt.created_sop_doc_id is not None
+        assert receipt.workorder.sop_doc_id == receipt.created_sop_doc_id
+        assert receipt.created_sop_title is not None
+        assert "【实战沉淀】" in receipt.created_sop_title
+
+        # Duplicate complete MUST return 409 Conflict
+        dup_comp = client.post(
+            f"/api/workorders/{wo_id}/complete",
+            json={"resolution_notes": "重复提交完工闭环测试，应被原子拦截"},
+            headers=op_hdrs,
+        )
+        assert dup_comp.status_code == 409
+        assert ApiErrorResponse.model_validate(dup_comp.json()).error_code == "INVALID_STATE_TRANSITION"
+
+        # Verify DB state: cnc-01 is running, cnc-01 alerts resolved, pump-01 alert untouched
+        with app.state.runtime.session_factory() as session:
+            cnc = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            assert cnc is not None and cnc.status == DeviceStatus.RUNNING.value
+
+            a1 = session.scalar(select(Alert).where(Alert.alert_id == alert_open))
+            a2 = session.scalar(select(Alert).where(Alert.alert_id == alert_ack))
+            a_other = session.scalar(select(Alert).where(Alert.alert_id == other_dev_alert))
+            assert a1 is not None and a1.status == AlertStatus.RESOLVED.value and a1.resolved_at is not None
+            assert a2 is not None and a2.status == AlertStatus.RESOLVED.value and a2.resolved_at is not None
+            assert a_other is not None and a_other.status == AlertStatus.OPEN.value
+
+            sop_doc = session.scalar(
+                select(SopDocument).where(SopDocument.doc_id == receipt.created_sop_doc_id)
+            )
+            assert sop_doc is not None
+            assert sop_doc.scope_type == "device"
+            assert sop_doc.device_id == "cnc-01"
+            assert sop_doc.file_format == "md"
+            assert sop_doc.uploaded_by == "operator"
+            assert sop_doc.is_active is True
+
+            chunk_cnt = session.scalar(
+                select(func.count(SopChunk.chunk_id)).where(
+                    SopChunk.doc_id == receipt.created_sop_doc_id
+                )
+            )
+            assert chunk_cnt and chunk_cnt >= 1
+
+            # Audit logs must record both start_workorder and complete_workorder
+            wo_audits = list(
+                session.scalars(
+                    select(AuditLog)
+                    .where(AuditLog.server_name == "workorder-api")
+                    .order_by(AuditLog.id.asc())
+                ).all()
+            )
+            tools = [row.tool_name for row in wo_audits]
+            assert "start_workorder" in tools
+            assert "complete_workorder" in tools
+            complete_audit = next(r for r in wo_audits if r.tool_name == "complete_workorder")
+            assert complete_audit.caller_agent == "operator"
+            comp_args = json.loads(complete_audit.arguments_json)
+            assert comp_args["workorder_id"] == wo_id
+            assert comp_args["device_restored"] is True
+            assert comp_args["resolved_alerts_count"] >= 2
+            assert comp_args["created_sop_doc_id"] == receipt.created_sop_doc_id
+
+        # 5. 0-second hot reload verification: search hits cnc-01 and NEVER leaks to pump-01!
+        search_cnc = client.post(
+            "/api/knowledge/search",
+            json={"query": "ERR-SPINDLE-7788 润滑精滤芯", "device_id": "cnc-01", "top_k": 5},
+            headers=op_hdrs,
+        )
+        assert search_cnc.status_code == 200, search_cnc.text
+        out_cnc = SearchSopDocsOutput.model_validate(search_cnc.json())
+        assert any(c.doc_id == receipt.created_sop_doc_id for c in out_cnc.results)
+
+        search_pump = client.post(
+            "/api/knowledge/search",
+            json={"query": "ERR-SPINDLE-7788 润滑精滤芯", "device_id": "pump-01", "top_k": 5},
+            headers=op_hdrs,
+        )
+        assert search_pump.status_code == 200, search_pump.text
+        out_pump = SearchSopDocsOutput.model_validate(search_pump.json())
+        assert all(c.doc_id != receipt.created_sop_doc_id for c in out_pump.results)
+
+
+def test_complete_workorder_directly_from_approved_clears_live_simulator_fault(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "wo_direct_complete_sim.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        # Attach a deterministic LiveTelemetryStream with OVERHEAT scenario on cnc-01
+        stream = LiveTelemetryStream(
+            app.state.runtime.session_factory,
+            fault_scenarios={"cnc-01": FaultScenario.OVERHEAT},
+            seed=42,
+        )
+        app.state.runtime.live_stream = stream
+
+        # Lock cnc-01 in maintenance and complete an approved workorder directly
+        assert client.patch("/api/devices/cnc-01", json={"status": "maintenance"}).status_code == 200
+        wo_id = _seed_workorder(app, device_id="cnc-01", status=WorkorderStatus.APPROVED)
+
+        resp = client.post(
+            f"/api/workorders/{wo_id}/complete",
+            json={
+                "resolution_notes": "直接完工并解除维护停机锁，验证模拟器恢复正常演进。",
+                "restore_device_running": True,
+                "resolve_related_alerts": True,
+                "save_as_sop": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = WorkorderCompleteResponse.model_validate(resp.json())
+        assert data.workorder.status == WorkorderStatus.RESOLVED
+        assert data.device_restored is True
+        assert data.current_device_status == DeviceStatus.RUNNING
+        assert data.created_sop_doc_id is None
+
+        # Next live tick must NOT immediately push cnc-01 back into overheat fault!
+        stream.run_tick()
+        with app.state.runtime.session_factory() as session:
+            cnc = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            assert cnc is not None and cnc.status == DeviceStatus.RUNNING.value
+
+
+# ---------------------------------------------------------------------------
+# 3. Device Alert Threshold RBAC Tightening (Admin-Only) & Audit Trail
+# ---------------------------------------------------------------------------
+
+
+def test_device_threshold_admin_only_rbac_and_append_only_audit_trail(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "threshold_rbac.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        viewer_hdrs, _ = _login_headers(client, "viewer", "viewer123")
+
+        # 1. Viewer cannot PATCH device name or threshold -> 403
+        assert (
+            client.patch(
+                "/api/devices/cnc-01",
+                json={"name": "Viewer Rename"},
+                headers=viewer_hdrs,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.patch(
+                "/api/devices/cnc-01",
+                json={"temp_threshold": 90.0},
+                headers=viewer_hdrs,
+            ).status_code
+            == 403
+        )
+
+        # 2. Operator CAN edit non-threshold fields (name, simulator_enabled) and unchanged thresholds
+        op_rename = client.patch(
+            "/api/devices/cnc-01",
+            json={"name": "CNC 数控加工中心 01（运维重命名）", "temp_threshold": 75.0},
+            headers=op_hdrs,
+        )
+        assert op_rename.status_code == 200, op_rename.text
+        assert DeviceItem.model_validate(op_rename.json()).name == "CNC 数控加工中心 01（运维重命名）"
+
+        # 3. Operator CANNOT modify any of the 5 controlled threshold fields -> 403 FORBIDDEN
+        for thresh_payload in (
+            {"temp_threshold": 82.5},
+            {"vibration_threshold": 9.0},
+            {"current_threshold": 50.0},
+            {"rpm_min_threshold": 1000.0},
+            {"rpm_max_threshold": 4000.0},
+            {"name": "混入阈值越权", "temp_threshold": 88.0},
+        ):
+            r_forbid = client.patch(
+                "/api/devices/cnc-01",
+                json=thresh_payload,
+                headers=op_hdrs,
+            )
+            assert r_forbid.status_code == 403, f"Expected 403 for {thresh_payload}"
+            err = ApiErrorResponse.model_validate(r_forbid.json())
+            assert err.error_code == "FORBIDDEN"
+            assert "修改设备告警阈值仅限系统管理员操作" in err.message
+
+        # Verify cnc-01 temp_threshold was NOT mutated by blocked operator attempts
+        with app.state.runtime.session_factory() as session:
+            cnc_row = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            assert cnc_row is not None and cnc_row.temp_threshold == 75.0
+
+        # 4. Operator CAN create device with preset defaults (no custom thresholds) -> 201
+        op_create_ok = client.post(
+            "/api/devices",
+            json={
+                "device_id": "op-default-01",
+                "name": "运维默认阈值设备",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+            headers=op_hdrs,
+        )
+        assert op_create_ok.status_code == 201, op_create_ok.text
+
+        # 5. Operator CANNOT create device with custom threshold overrides -> 403 FORBIDDEN
+        for custom_override in (
+            {"temp_threshold": 60.0},
+            {"vibration_threshold": 4.2},
+            {"current_threshold": 25.0},
+            {"rpm_min_threshold": 600.0},
+            {"rpm_max_threshold": 2400.0},
+        ):
+            r_create_forbid = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "op-custom-blocked",
+                    "name": "运维自定义阈值应被拦截",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    **custom_override,
+                },
+                headers=op_hdrs,
+            )
+            assert r_create_forbid.status_code == 403
+            err_c = ApiErrorResponse.model_validate(r_create_forbid.json())
+            assert err_c.error_code == "FORBIDDEN"
+            assert "修改设备告警阈值仅限系统管理员操作" in err_c.message
+
+        # 6. Admin CAN update thresholds -> 200 + exact old/new recorded in append-only audit_logs
+        admin_patch = client.patch(
+            "/api/devices/cnc-01",
+            json={"temp_threshold": 82.5, "rpm_min_threshold": 1200.0, "rpm_max_threshold": 4200.0},
+            headers=admin_hdrs,
+        )
+        assert admin_patch.status_code == 200, admin_patch.text
+        updated_dev = DeviceItem.model_validate(admin_patch.json())
+        assert updated_dev.temp_threshold == 82.5
+        assert updated_dev.rpm_min_threshold == 1200.0
+        assert updated_dev.rpm_max_threshold == 4200.0
+
+        # Operator cannot clear admin-set rpm_min_threshold back to null -> 403
+        op_clear_rpm = client.patch(
+            "/api/devices/cnc-01",
+            json={"rpm_min_threshold": None},
+            headers=op_hdrs,
+        )
+        assert op_clear_rpm.status_code == 403
+
+        # Admin CAN create device with custom threshold overrides -> 201 + audit recorded
+        admin_create = client.post(
+            "/api/devices",
+            json={
+                "device_id": "admin-custom-01",
+                "name": "管理员自定义阈值设备",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "temp_threshold": 68.0,
+            },
+            headers=admin_hdrs,
+        )
+        assert admin_create.status_code == 201, admin_create.text
+
+        with app.state.runtime.session_factory() as session:
+            thresh_audits = list(
+                session.scalars(
+                    select(AuditLog)
+                    .where(
+                        AuditLog.server_name == "asset-api",
+                        AuditLog.tool_name == "update_device_thresholds",
+                    )
+                    .order_by(AuditLog.id.asc())
+                ).all()
+            )
+            assert len(thresh_audits) == 2
+
+            patch_audit_payload = json.loads(thresh_audits[0].arguments_json)
+            assert thresh_audits[0].caller_agent == "admin"
+            assert patch_audit_payload["device_id"] == "cnc-01"
+            assert patch_audit_payload["changed_by"] == "admin"
+            assert patch_audit_payload["changes"]["temp_threshold"] == {"old": 75.0, "new": 82.5}
+            assert patch_audit_payload["changes"]["rpm_min_threshold"] == {
+                "old": None,
+                "new": 1200.0,
+            }
+            assert patch_audit_payload["changes"]["rpm_max_threshold"] == {
+                "old": None,
+                "new": 4200.0,
+            }
+
+            create_audit_payload = json.loads(thresh_audits[1].arguments_json)
+            assert create_audit_payload["device_id"] == "admin-custom-01"
+            assert create_audit_payload["changes"]["temp_threshold"] == {"old": 75.0, "new": 68.0}
+
+
+def test_operator_token_still_blocked_from_threshold_changes_when_auth_required_is_false(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "threshold_opt_auth.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        r = client.patch(
+            "/api/devices/cnc-01",
+            json={"temp_threshold": 99.0},
+            headers=op_hdrs,
+        )
+        assert r.status_code == 403
+        assert ApiErrorResponse.model_validate(r.json()).error_code == "FORBIDDEN"
+
+
+# ---------------------------------------------------------------------------
+# 4. Input Validation (NUL Bytes & Length) and Legacy SQLite Idempotent Migration
+# ---------------------------------------------------------------------------
+
+
+def test_workorder_complete_rejects_nul_bytes_and_short_notes(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "wo_validation.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        wo_id = _seed_workorder(app, status=WorkorderStatus.APPROVED)
+
+        # Too short after stripping whitespace -> 422
+        assert (
+            client.post(
+                f"/api/workorders/{wo_id}/complete",
+                json={"resolution_notes": "   ok  "},
+            ).status_code
+            == 422
+        )
+
+        # NUL bytes in resolution_notes, replaced_parts, sop_title -> 422
+        for bad_body in (
+            {"resolution_notes": "正常维修说明\x00注入字节"},
+            {"resolution_notes": "已完成主轴润滑系统排查与复归", "replaced_parts": "滤芯\x00A"},
+            {
+                "resolution_notes": "已完成主轴润滑系统排查与复归",
+                "save_as_sop": True,
+                "sop_title": "非法标题\x00SOP",
+            },
+        ):
+            r = client.post(f"/api/workorders/{wo_id}/complete", json=bad_body)
+            assert r.status_code == 422, f"Expected 422 for {bad_body!r}"
+
+
+def test_legacy_sqlite_workorders_idempotent_migration_preserves_rows_and_audit_triggers(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "legacy_workorders.db"
+    now_iso = "2026-12-20T09:00:00+00:00"
+
+    # Build a legacy SQLite DB whose workorders table lacks all 7 closure columns
+    raw_conn = sqlite3.connect(str(db_file))
+    try:
+        raw_conn.executescript(
+            f"""
+            CREATE TABLE devices (
+                device_id VARCHAR(64) PRIMARY KEY,
+                name VARCHAR(128) NOT NULL,
+                line_id VARCHAR(64) NOT NULL,
+                device_type VARCHAR(64) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                temp_threshold FLOAT NOT NULL,
+                vibration_threshold FLOAT NOT NULL,
+                current_threshold FLOAT NOT NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            );
+            CREATE TABLE workorders (
+                workorder_id VARCHAR(64) PRIMARY KEY,
+                device_id VARCHAR(64) NOT NULL,
+                alert_id VARCHAR(64),
+                title VARCHAR(200) NOT NULL,
+                description TEXT NOT NULL,
+                priority VARCHAR(16) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                created_by_agent VARCHAR(64) NOT NULL,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                CONSTRAINT ck_workorders_priority CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+                CONSTRAINT ck_workorders_status CHECK (status IN ('pending_approval', 'approved', 'in_progress', 'resolved', 'rejected'))
+            );
+            CREATE TABLE audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id VARCHAR(64) NOT NULL,
+                server_name VARCHAR(64) NOT NULL,
+                caller_agent VARCHAR(64) NOT NULL,
+                tool_name VARCHAR(64) NOT NULL,
+                arguments_json TEXT NOT NULL,
+                ok BOOLEAN NOT NULL,
+                error_message TEXT,
+                latency_ms FLOAT NOT NULL,
+                created_at DATETIME NOT NULL
+            );
+            INSERT INTO devices VALUES (
+                'legacy-cnc-01', '历史数控中心 01', 'line-legacy', 'cnc_machine',
+                'maintenance', 75.0, 6.0, 38.0, '{now_iso}', '{now_iso}'
+            );
+            INSERT INTO workorders VALUES (
+                'wo-legacy-001', 'legacy-cnc-01', NULL, '历史已审批工单', '历史故障记录不可丢失',
+                'high', 'approved', 'operations', '{now_iso}', '{now_iso}'
+            );
+            INSERT INTO audit_logs
+                (trace_id, server_name, caller_agent, tool_name, arguments_json, ok, error_message, latency_ms, created_at)
+            VALUES
+                ('trace-leg-wo', 'workorder-mcp', 'operations', 'draft_workorder', '{{}}', 1, NULL, 1.2, '{now_iso}');
+            """
+        )
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+
+    # Run init_db twice to verify idempotency and zero data loss
+    db_url = _sqlite_url(db_file)
+    eng1 = init_db(db_url)
+    eng1.dispose()
+    eng2 = init_db(db_url)
+    try:
+        inspector = inspect(eng2)
+        wo_cols = {col["name"] for col in inspector.get_columns("workorders")}
+        assert {
+            "resolution_notes",
+            "replaced_parts",
+            "started_by",
+            "started_at",
+            "completed_by",
+            "completed_at",
+            "sop_doc_id",
+        }.issubset(wo_cols)
+
+        sf = get_session_factory(eng2)
+        with sf() as session:
+            wo = session.scalar(select(Workorder).where(Workorder.workorder_id == "wo-legacy-001"))
+            assert wo is not None
+            assert wo.title == "历史已审批工单"
+            assert wo.status == WorkorderStatus.APPROVED.value
+            assert wo.resolution_notes == ""
+            assert wo.replaced_parts == ""
+            assert wo.started_by is None
+            assert wo.sop_doc_id is None
+
+            # Append-only trigger on audit_logs MUST remain intact
+            with pytest.raises(Exception, match="audit_logs is append-only"):
+                session.execute(text("DELETE FROM audit_logs WHERE trace_id = 'trace-leg-wo'"))
+                session.commit()
+            session.rollback()
+    finally:
+        eng2.dispose()
+
+    # Boot FastAPI on migrated legacy DB and complete the historical approved workorder
+    app = create_app(
+        db_url=db_url,
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        seed_demo_data=False,
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        r_start = client.post("/api/workorders/wo-legacy-001/start")
+        assert r_start.status_code == 200
+        r_comp = client.post(
+            "/api/workorders/wo-legacy-001/complete",
+            json={
+                "resolution_notes": "历史迁移工单完成检修并成功恢复设备运行。",
+                "restore_device_running": True,
+                "save_as_sop": True,
+            },
+        )
+        assert r_comp.status_code == 200
+        receipt = WorkorderCompleteResponse.model_validate(r_comp.json())
+        assert receipt.device_restored is True
+        assert receipt.current_device_status == DeviceStatus.RUNNING
+        assert receipt.created_sop_doc_id is not None
+
+
+def test_workorder_full_hitl_approval_to_closure_and_concurrent_double_complete_guard(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "wo_concurrent_hitl.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+
+        # 1. Start from real seeded pending approval (appr-demo-001 -> wo-demo-001)
+        # Before approval, wo-demo-001 MUST NOT be startable or completable (409)
+        assert client.post("/api/workorders/wo-demo-001/start", headers=op_hdrs).status_code == 409
+        assert (
+            client.post(
+                "/api/workorders/wo-demo-001/complete",
+                json={"resolution_notes": "未经审批直接尝试完工 wo-demo-001"},
+                headers=op_hdrs,
+            ).status_code
+            == 409
+        )
+
+        # 2. Approve appr-demo-001 via HITL endpoint -> wo-demo-001 becomes approved
+        appr_resp = client.post(
+            "/api/approvals/appr-demo-001/decision",
+            json={"decision": "approved", "reviewer": "operator", "comment": "同意派单检修"},
+            headers=op_hdrs,
+        )
+        assert appr_resp.status_code == 200
+
+        # 3. Filter GET /api/workorders by status/device_id/priority/limit
+        filtered = WorkorderListResponse.model_validate(
+            client.get(
+                "/api/workorders",
+                params={"status": "approved", "device_id": "motor-01", "limit": 10},
+                headers=op_hdrs,
+            ).json()
+        )
+        assert any(item.workorder_id == "wo-demo-001" for item in filtered.items)
+        assert filtered.counts["approved"] >= 1
+
+        # 4. Concurrent double-complete race: exactly 1 succeeds (200), 1 fails (409)
+        def _attempt_complete(idx: int) -> int:
+            resp = client.post(
+                "/api/workorders/wo-demo-001/complete",
+                json={
+                    "resolution_notes": f"并发完工提交 #{idx}：已清理油路并完成主轴动平衡校验。",
+                    "save_as_sop": True,
+                    "sop_title": f"主轴并发复盘自定义标题-{idx}",
+                },
+                headers=admin_hdrs,
+            )
+            return resp.status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = sorted(pool.map(_attempt_complete, (1, 2)))
+        assert codes == [200, 409]
+
+        # Verify custom sop_title persisted & deleting SOP sets workorder.sop_doc_id to NULL
+        after = WorkorderListResponse.model_validate(
+            client.get("/api/workorders", params={"status": "resolved"}, headers=admin_hdrs).json()
+        )
+        wo_done = next(item for item in after.items if item.workorder_id == "wo-demo-001")
+        assert wo_done.completed_by == "admin"
+        assert wo_done.sop_doc_id is not None
+        sop_id = wo_done.sop_doc_id
+
+        del_resp = client.delete(f"/api/knowledge/docs/{sop_id}", headers=admin_hdrs)
+        assert del_resp.status_code == 200
+
+        with app.state.runtime.session_factory() as session:
+            wo_row = session.scalar(select(Workorder).where(Workorder.workorder_id == "wo-demo-001"))
+            assert wo_row is not None and wo_row.sop_doc_id is None
+

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import shlex
-from typing import Annotated, Literal, cast
+import time
+from typing import Annotated, Final, Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Path, Request, status
@@ -52,6 +53,7 @@ from ind_ops_mas.contracts.common import (
 )
 from ind_ops_mas.db.models import (
     Alert,
+    AuditLog,
     Device,
     ProductionLine,
     TelemetryRecord,
@@ -76,6 +78,16 @@ extended_router = APIRouter()
 
 _ADMIN_ONLY: tuple[UserRole, ...] = (UserRole.ADMIN,)
 _ADMIN_OR_OPERATOR: tuple[UserRole, ...] = (UserRole.ADMIN, UserRole.OPERATOR)
+_THRESHOLD_FIELDS: Final[tuple[str, ...]] = (
+    "temp_threshold",
+    "vibration_threshold",
+    "current_threshold",
+    "rpm_min_threshold",
+    "rpm_max_threshold",
+)
+_THRESHOLD_FORBIDDEN_MESSAGE: Final[str] = (
+    "修改设备告警阈值仅限系统管理员操作，请联系管理员进行变更。"
+)
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -584,7 +596,30 @@ def delete_line(
 )
 def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreatedResponse:
     runtime = _get_runtime(request)
-    resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    t0 = time.perf_counter()
+
+    provided_thresholds: dict[str, float] = {
+        field_name: getattr(payload, field_name)
+        for field_name in _THRESHOLD_FIELDS
+        if getattr(payload, field_name) is not None
+    }
+    if (
+        provided_thresholds
+        and auth_ctx.user is not None
+        and UserRole(auth_ctx.user.role) != UserRole.ADMIN
+    ):
+        raise ApiServiceError(
+            403,
+            "FORBIDDEN",
+            _THRESHOLD_FORBIDDEN_MESSAGE,
+            detail={
+                "device_id": payload.device_id,
+                "role": auth_ctx.user.role,
+                "required_roles": [UserRole.ADMIN.value],
+                "restricted_fields": sorted(provided_thresholds.keys()),
+            },
+        )
 
     with runtime.session_factory() as session:
         line = session.scalar(
@@ -643,6 +678,42 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
             updated_at=now,
         )
         session.add(device)
+
+        if provided_thresholds:
+            actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
+            default_map: dict[str, float | None] = {
+                "temp_threshold": default_temp,
+                "vibration_threshold": default_vib,
+                "current_threshold": default_curr,
+                "rpm_min_threshold": None,
+                "rpm_max_threshold": None,
+            }
+            threshold_changes = {
+                field_name: {"old": default_map[field_name], "new": new_val}
+                for field_name, new_val in provided_thresholds.items()
+            }
+            session.add(
+                AuditLog(
+                    trace_id=f"trace-thresh-{uuid4().hex[:12]}",
+                    server_name="asset-api",
+                    caller_agent=actor,
+                    tool_name="update_device_thresholds",
+                    arguments_json=json.dumps(
+                        {
+                            "device_id": device.device_id,
+                            "changed_by": actor,
+                            "action": "create_device",
+                            "changes": threshold_changes,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    ok=True,
+                    error_message=None,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    created_at=now,
+                )
+            )
+
         session.commit()
 
         item = _device_to_item(device, latest_health_score=None)
@@ -657,7 +728,8 @@ def update_device(
     payload: DeviceUpdateRequest,
 ) -> DeviceItem:
     runtime = _get_runtime(request)
-    resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+    t0 = time.perf_counter()
 
     with runtime.session_factory() as session:
         device = session.scalar(select(Device).where(Device.device_id == device_id))
@@ -670,6 +742,36 @@ def update_device(
             )
 
         fields_set = payload.model_fields_set
+        threshold_changes: dict[str, dict[str, float | None]] = {}
+        for field_name in ("temp_threshold", "vibration_threshold", "current_threshold"):
+            new_val = getattr(payload, field_name)
+            old_val = getattr(device, field_name)
+            if field_name in fields_set and new_val is not None and new_val != old_val:
+                threshold_changes[field_name] = {"old": old_val, "new": new_val}
+        for field_name in ("rpm_min_threshold", "rpm_max_threshold"):
+            if field_name in fields_set:
+                new_val = getattr(payload, field_name)
+                old_val = getattr(device, field_name)
+                if new_val != old_val:
+                    threshold_changes[field_name] = {"old": old_val, "new": new_val}
+
+        if (
+            threshold_changes
+            and auth_ctx.user is not None
+            and UserRole(auth_ctx.user.role) != UserRole.ADMIN
+        ):
+            raise ApiServiceError(
+                403,
+                "FORBIDDEN",
+                _THRESHOLD_FORBIDDEN_MESSAGE,
+                detail={
+                    "device_id": device_id,
+                    "role": auth_ctx.user.role,
+                    "required_roles": [UserRole.ADMIN.value],
+                    "restricted_fields": sorted(threshold_changes.keys()),
+                },
+            )
+
         old_line_id = device.line_id
         prefix = runtime.settings.mqtt_topic_prefix
         old_default_topic = f"{prefix}/{old_line_id}/{device_id}/telemetry"
@@ -729,7 +831,32 @@ def update_device(
             )
         device.rpm_min_threshold = next_rpm_min
         device.rpm_max_threshold = next_rpm_max
-        device.updated_at = utc_now()
+        now = utc_now()
+        device.updated_at = now
+
+        if threshold_changes:
+            actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
+            session.add(
+                AuditLog(
+                    trace_id=f"trace-thresh-{uuid4().hex[:12]}",
+                    server_name="asset-api",
+                    caller_agent=actor,
+                    tool_name="update_device_thresholds",
+                    arguments_json=json.dumps(
+                        {
+                            "device_id": device.device_id,
+                            "changed_by": actor,
+                            "action": "update_device",
+                            "changes": threshold_changes,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    ok=True,
+                    error_message=None,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    created_at=now,
+                )
+            )
 
         latest_score = session.scalar(
             select(TelemetryRecord.health_score)

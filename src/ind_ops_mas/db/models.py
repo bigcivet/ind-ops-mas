@@ -276,6 +276,23 @@ class Workorder(Base):
         index=True,
     )
     created_by_agent: Mapped[str] = mapped_column(String(64), nullable=False)
+    resolution_notes: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    replaced_parts: Mapped[str] = mapped_column(
+        String(500), nullable=False, default="", server_default=""
+    )
+    started_by: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, default=None)
+    completed_by: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True, default=None
+    )
+    sop_doc_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("sop_documents.doc_id", ondelete="SET NULL"),
+        nullable=True,
+        default=None,
+        index=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,

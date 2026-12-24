@@ -22,6 +22,8 @@ from ind_ops_mas.contracts.common import (
     ApprovalActionType,
     ApprovalStatus,
     DeviceStatus,
+    WorkorderPriority,
+    WorkorderStatus,
     utc_now,
 )
 from ind_ops_mas.contracts.mcp_tools import (
@@ -937,6 +939,105 @@ class LlmConfigTestResponse(BaseModel):
     message: str
 
 
+# ---------------------------------------------------------------------------
+# Maintenance Workorder Execution Closure Contracts (PR #19)
+# ---------------------------------------------------------------------------
+
+
+class WorkorderContextItem(BaseModel):
+    """Enriched maintenance workorder item returned by ``GET /api/workorders`` and actions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workorder_id: str = Field(min_length=3, max_length=64)
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    device_name: str
+    line_id: str | None = None
+    device_status: DeviceStatus
+    active_alert_count: int = Field(default=0, ge=0)
+    alert_id: str | None = None
+    title: str = Field(min_length=1, max_length=200)
+    description: str
+    priority: WorkorderPriority
+    status: WorkorderStatus
+    created_by_agent: str
+    resolution_notes: str = ""
+    replaced_parts: str = ""
+    started_by: str | None = None
+    started_at: datetime | None = None
+    completed_by: str | None = None
+    completed_at: datetime | None = None
+    sop_doc_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class WorkorderListResponse(BaseModel):
+    """Response body for ``GET /api/workorders``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total: int = Field(ge=0)
+    counts: dict[str, int] = Field(default_factory=dict)
+    items: list[WorkorderContextItem] = Field(default_factory=list)
+
+
+class WorkorderStartResponse(BaseModel):
+    """Response body for ``POST /api/workorders/{workorder_id}/start``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workorder: WorkorderContextItem
+
+
+class WorkorderCompleteRequest(BaseModel):
+    """Request body for ``POST /api/workorders/{workorder_id}/complete``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    resolution_notes: str = Field(min_length=5, max_length=4000)
+    replaced_parts: str = Field(default="", max_length=500)
+    restore_device_running: bool = True
+    resolve_related_alerts: bool = True
+    save_as_sop: bool = False
+    sop_title: str | None = Field(default=None, max_length=200)
+
+    @field_validator("resolution_notes", "replaced_parts")
+    @classmethod
+    def _reject_nul_required_or_default(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Text field must not contain NUL bytes.")
+        return value
+
+    @field_validator("sop_title")
+    @classmethod
+    def _validate_sop_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("sop_title must not contain NUL bytes.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) < 2:
+            raise ValueError("sop_title must be at least 2 characters when provided.")
+        return cleaned
+
+
+class WorkorderCompleteResponse(BaseModel):
+    """Response body for ``POST /api/workorders/{workorder_id}/complete``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workorder: WorkorderContextItem
+    device_restored: bool
+    previous_device_status: DeviceStatus
+    current_device_status: DeviceStatus
+    resolved_alerts_count: int = Field(ge=0)
+    created_sop_doc_id: str | None = None
+    created_sop_title: str | None = None
+
+
 __all__ = [
     "API_ROUTES",
     "MCP_SERVER_NAME_PATTERN",
@@ -1011,4 +1112,9 @@ __all__ = [
     "UserListResponse",
     "UserRole",
     "UserUpdateRequest",
+    "WorkorderCompleteRequest",
+    "WorkorderCompleteResponse",
+    "WorkorderContextItem",
+    "WorkorderListResponse",
+    "WorkorderStartResponse",
 ]
