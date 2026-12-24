@@ -914,77 +914,92 @@ export function ApprovalsView({
             </p>
           </div>
 
-          {/* Apple / Linear Spring Secondary Switch: 待审批 | 维修工单 */}
           <div
-            role="tablist"
-            aria-label="审批与维修工单切换"
-            data-approvals-section-switch="true"
-            className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            data-approvals-header-actions="true"
+            className="flex flex-wrap items-center justify-end gap-2"
           >
-            {(
-              [
-                {
-                  id: "approvals",
-                  label: "待审批",
-                  count: counts.pending,
-                  accent: counts.pending > 0,
-                },
-                {
-                  id: "workorders",
-                  label: "维修工单",
-                  count: woCounts.open,
-                  accent: woCounts.open > 0,
-                },
-              ] as const
-            ).map((sec) => {
-              const active = activeSection === sec.id;
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-approvals-section={sec.id}
-                  onClick={() => setActiveSection(sec.id)}
-                  className={cn(
-                    "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                    active
-                      ? "text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                  )}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="approvals-section-pill"
-                      transition={APPLE_SPRING}
-                      aria-hidden="true"
-                      className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                    />
-                  )}
-                  <span className="relative z-10">{sec.label}</span>
-                  <span
-                    data-section-badge={sec.id}
+            {/* Keep the section switch and archive action in one flex item so
+                switching sections cannot change how the header distributes them. */}
+            <div
+              role="tablist"
+              aria-label="审批与维修工单切换"
+              data-approvals-section-switch="true"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            >
+              {(
+                [
+                  {
+                    id: "approvals",
+                    label: "待审批",
+                    count: counts.pending,
+                    accent: counts.pending > 0,
+                  },
+                  {
+                    id: "workorders",
+                    label: "维修工单",
+                    count: woCounts.open,
+                    accent: woCounts.open > 0,
+                  },
+                ] as const
+              ).map((sec) => {
+                const active = activeSection === sec.id;
+                return (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-approvals-section={sec.id}
+                    onClick={() => setActiveSection(sec.id)}
                     className={cn(
-                      "relative z-10 font-mono text-[10.5px] tabular-nums",
-                      sec.accent
-                        ? active
-                          ? "font-semibold text-[var(--text-primary)]"
-                          : "text-[var(--text-secondary)]"
-                        : "opacity-55",
+                      "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      active
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                     )}
                   >
-                    {sec.count}
-                  </span>
-                </button>
-              );
-            })}
+                    {active && (
+                      <motion.span
+                        layoutId="approvals-section-pill"
+                        transition={APPLE_SPRING}
+                        aria-hidden="true"
+                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{sec.label}</span>
+                    <span
+                      data-section-badge={sec.id}
+                      className={cn(
+                        "relative z-10 font-mono text-[10.5px] tabular-nums",
+                        sec.accent
+                          ? active
+                            ? "font-semibold text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)]"
+                          : "opacity-55",
+                      )}
+                    >
+                      {sec.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {userRole === "admin" && (
+              <button
+                type="button"
+                data-approval-archive-toggle="true"
+                aria-hidden={activeSection !== "approvals"}
+                disabled={activeSection !== "approvals"}
+                onClick={() => setShowArchived((value) => !value)}
+                className={cn(
+                  "min-w-[7.5rem] rounded-full border border-[var(--glass-border)] px-3 py-1.5 text-center text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                  activeSection !== "approvals" && "invisible pointer-events-none",
+                )}
+              >
+                {showArchived ? "查看当前审批" : "查看已归档"}
+              </button>
+            )}
           </div>
-          {userRole === "admin" && activeSection === "approvals" && (
-            <button type="button" onClick={() => setShowArchived((value) => !value)}
-              className="rounded-full border border-[var(--glass-border)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-              {showArchived ? "查看当前审批" : "查看已归档"}
-            </button>
-          )}
         </div>
 
         {/* Sub-Filter Bar + Refresh */}
