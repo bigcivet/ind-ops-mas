@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Annotated, Any
+from typing import Annotated, Any, Final
 from uuid import uuid4
 
-from fastapi import APIRouter, Path, Query, Request
-from sqlalchemy import desc, func, or_, select, text, update
+from fastapi import APIRouter, Body, Path, Query, Request
+from sqlalchemy import desc, func, select, text, update
 from sqlalchemy.orm import Session
 
 from ind_ops_mas.api.auth import resolve_auth_context
@@ -19,6 +19,7 @@ from ind_ops_mas.contracts.api import (
     WorkorderCompleteResponse,
     WorkorderContextItem,
     WorkorderListResponse,
+    WorkorderStartRequest,
     WorkorderStartResponse,
 )
 from ind_ops_mas.contracts.common import (
@@ -50,6 +51,13 @@ _ACTIVE_ALERT_STATUSES: tuple[str, ...] = (
 _COMPLETABLE_WORKORDER_STATUSES: tuple[str, ...] = (
     WorkorderStatus.APPROVED.value,
     WorkorderStatus.IN_PROGRESS.value,
+)
+_RESTORABLE_DEVICE_STATUSES: Final[frozenset[DeviceStatus]] = frozenset(
+    {
+        DeviceStatus.MAINTENANCE,
+        DeviceStatus.FAULT,
+        DeviceStatus.WARNING,
+    }
 )
 
 
@@ -290,6 +298,7 @@ def list_workorders(
 def start_workorder(
     request: Request,
     workorder_id: Annotated[str, Path(min_length=3, max_length=64)],
+    _payload: Annotated[WorkorderStartRequest | None, Body()] = None,
 ) -> WorkorderStartResponse:
     runtime = _get_runtime(request)
     auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
@@ -500,27 +509,25 @@ def complete_workorder(
                 )
             target_device_id = device.device_id
 
-            # 1. Optional device recovery from maintenance/fault/warning/etc. -> running
+            # 1. Optional device recovery strictly from maintenance/fault/warning -> running
             previous_device_status = DeviceStatus(device.status)
             device_restored = False
-            if payload.restore_device_running and previous_device_status != DeviceStatus.RUNNING:
+            if (
+                payload.restore_device_running
+                and previous_device_status in _RESTORABLE_DEVICE_STATUSES
+            ):
                 device.status = DeviceStatus.RUNNING.value
                 device.updated_at = now
                 device_restored = True
             current_device_status = DeviceStatus(device.status)
 
-            # 2. Optional resolution of linked alert + all active alerts on this device
+            # 2. Optional resolution of all active alerts strictly belonging to this device
             resolved_alerts_count = 0
             if payload.resolve_related_alerts:
-                alert_match = (
-                    or_(Alert.device_id == wo.device_id, Alert.alert_id == wo.alert_id)
-                    if wo.alert_id
-                    else (Alert.device_id == wo.device_id)
-                )
                 alert_upd = session.execute(
                     update(Alert)
                     .where(
-                        alert_match,
+                        Alert.device_id == wo.device_id,
                         Alert.status.in_(_ACTIVE_ALERT_STATUSES),
                     )
                     .values(
@@ -595,7 +602,7 @@ def complete_workorder(
             raise
 
     # Post-commit side effects: clear simulator fault regime & 0s hot-reload knowledge index
-    if payload.restore_device_running and runtime.live_stream is not None and target_device_id:
+    if device_restored and runtime.live_stream is not None and target_device_id:
         clear_fn = getattr(runtime.live_stream, "clear_device_fault", None)
         if callable(clear_fn):
             clear_fn(target_device_id)

@@ -982,6 +982,12 @@ class WorkorderListResponse(BaseModel):
     items: list[WorkorderContextItem] = Field(default_factory=list)
 
 
+class WorkorderStartRequest(BaseModel):
+    """Optional empty request body for ``POST /api/workorders/{workorder_id}/start``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class WorkorderStartResponse(BaseModel):
     """Response body for ``POST /api/workorders/{workorder_id}/start``."""
 
@@ -1116,5 +1122,6 @@ __all__ = [
     "WorkorderCompleteResponse",
     "WorkorderContextItem",
     "WorkorderListResponse",
+    "WorkorderStartRequest",
     "WorkorderStartResponse",
 ]

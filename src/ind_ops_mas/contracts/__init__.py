@@ -88,6 +88,7 @@ from ind_ops_mas.contracts.api import (
     WorkorderCompleteResponse,
     WorkorderContextItem,
     WorkorderListResponse,
+    WorkorderStartRequest,
     WorkorderStartResponse,
 )
 from ind_ops_mas.contracts.common import (
@@ -275,6 +276,7 @@ __all__ = [
     "WorkorderDetail",
     "WorkorderListResponse",
     "WorkorderPriority",
+    "WorkorderStartRequest",
     "WorkorderStartResponse",
     "WorkorderStatus",
     "WorkorderSummary",

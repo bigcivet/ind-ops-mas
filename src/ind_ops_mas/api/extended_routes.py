@@ -743,10 +743,16 @@ def update_device(
 
         fields_set = payload.model_fields_set
         threshold_changes: dict[str, dict[str, float | None]] = {}
+        null_non_nullable_thresholds: list[str] = []
         for field_name in ("temp_threshold", "vibration_threshold", "current_threshold"):
+            if field_name not in fields_set:
+                continue
             new_val = getattr(payload, field_name)
+            if new_val is None:
+                null_non_nullable_thresholds.append(field_name)
+                continue
             old_val = getattr(device, field_name)
-            if field_name in fields_set and new_val is not None and new_val != old_val:
+            if new_val != old_val:
                 threshold_changes[field_name] = {"old": old_val, "new": new_val}
         for field_name in ("rpm_min_threshold", "rpm_max_threshold"):
             if field_name in fields_set:
@@ -755,8 +761,11 @@ def update_device(
                 if new_val != old_val:
                     threshold_changes[field_name] = {"old": old_val, "new": new_val}
 
+        restricted_threshold_fields = sorted(
+            set(threshold_changes.keys()) | set(null_non_nullable_thresholds)
+        )
         if (
-            threshold_changes
+            restricted_threshold_fields
             and auth_ctx.user is not None
             and UserRole(auth_ctx.user.role) != UserRole.ADMIN
         ):
@@ -768,7 +777,18 @@ def update_device(
                     "device_id": device_id,
                     "role": auth_ctx.user.role,
                     "required_roles": [UserRole.ADMIN.value],
-                    "restricted_fields": sorted(threshold_changes.keys()),
+                    "restricted_fields": restricted_threshold_fields,
+                },
+            )
+
+        if null_non_nullable_thresholds:
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                f"核心告警阈值不允许置空：{', '.join(null_non_nullable_thresholds)}。",
+                detail={
+                    "device_id": device_id,
+                    "fields": null_non_nullable_thresholds,
                 },
             )
 

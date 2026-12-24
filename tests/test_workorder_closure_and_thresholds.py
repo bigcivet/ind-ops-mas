@@ -863,3 +863,212 @@ def test_workorder_full_hitl_approval_to_closure_and_concurrent_double_complete_
             wo_row = session.scalar(select(Workorder).where(Workorder.workorder_id == "wo-demo-001"))
             assert wo_row is not None and wo_row.sop_doc_id is None
 
+
+# ---------------------------------------------------------------------------
+# 5. PR #19 Review Hardening Regression Tests (P1-1, P1-2, P2-1, P2-2)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_patch_device_explicit_null_non_nullable_thresholds_fail_closed(
+    tmp_path: Path,
+) -> None:
+    # Auth-enabled mode: operator gets 403 FORBIDDEN, admin gets 422 VALIDATION_ERROR
+    app_auth = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_null_thresh_auth.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app_auth) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+
+        for field_name in ("temp_threshold", "vibration_threshold", "current_threshold"):
+            r_op = client.patch(
+                "/api/devices/cnc-01",
+                json={field_name: None},
+                headers=op_hdrs,
+            )
+            assert r_op.status_code == 403, f"Expected 403 for operator null {field_name}"
+            err_op = ApiErrorResponse.model_validate(r_op.json())
+            assert err_op.error_code == "FORBIDDEN"
+            assert "修改设备告警阈值仅限系统管理员操作" in err_op.message
+
+            r_admin = client.patch(
+                "/api/devices/cnc-01",
+                json={field_name: None},
+                headers=admin_hdrs,
+            )
+            assert r_admin.status_code == 422, f"Expected 422 for admin null {field_name}"
+            err_admin = ApiErrorResponse.model_validate(r_admin.json())
+            assert err_admin.error_code == "VALIDATION_ERROR"
+
+    # Anonymous compat mode (auth_required=False): explicit null also fails closed with 422
+    app_anon = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_null_thresh_anon.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app_anon) as client:
+        r_anon = client.patch("/api/devices/cnc-01", json={"temp_threshold": None})
+        assert r_anon.status_code == 422
+        assert ApiErrorResponse.model_validate(r_anon.json()).error_code == "VALIDATION_ERROR"
+
+
+def test_p1_complete_workorder_does_not_restore_offline_or_idle_devices_or_clear_fault(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_offline_idle_guard.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        cleared_devices: list[str] = []
+
+        class _StubLiveStream:
+            def clear_device_fault(self, device_id: str) -> None:
+                cleared_devices.append(device_id)
+
+        app.state.runtime.live_stream = _StubLiveStream()
+
+        # 1. Offline device MUST stay offline with device_restored=False and NO clear_device_fault
+        assert client.patch("/api/devices/cnc-01", json={"status": "offline"}).status_code == 200
+        wo_off = _seed_workorder(app, device_id="cnc-01", status=WorkorderStatus.APPROVED)
+        r_off = client.post(
+            f"/api/workorders/{wo_off}/complete",
+            json={
+                "resolution_notes": "离线设备现场排查完毕，但硬件仍处于断网离线状态。",
+                "restore_device_running": True,
+            },
+        )
+        assert r_off.status_code == 200, r_off.text
+        rec_off = WorkorderCompleteResponse.model_validate(r_off.json())
+        assert rec_off.device_restored is False
+        assert rec_off.previous_device_status == DeviceStatus.OFFLINE
+        assert rec_off.current_device_status == DeviceStatus.OFFLINE
+        assert cleared_devices == []
+
+        # 2. Idle device MUST stay idle with device_restored=False and NO clear_device_fault
+        assert client.patch("/api/devices/robot-01", json={"status": "idle"}).status_code == 200
+        wo_idle = _seed_workorder(app, device_id="robot-01", status=WorkorderStatus.APPROVED)
+        r_idle = client.post(
+            f"/api/workorders/{wo_idle}/complete",
+            json={
+                "resolution_notes": "待机机械臂例行校准完毕，继续保持待机状态。",
+                "restore_device_running": True,
+            },
+        )
+        assert r_idle.status_code == 200, r_idle.text
+        rec_idle = WorkorderCompleteResponse.model_validate(r_idle.json())
+        assert rec_idle.device_restored is False
+        assert rec_idle.previous_device_status == DeviceStatus.IDLE
+        assert rec_idle.current_device_status == DeviceStatus.IDLE
+        assert cleared_devices == []
+
+        # 3. Warning/Fault devices ARE restored to running and trigger clear_device_fault
+        assert client.patch("/api/devices/pump-01", json={"status": "warning"}).status_code == 200
+        wo_warn = _seed_workorder(app, device_id="pump-01", status=WorkorderStatus.APPROVED)
+        r_warn = client.post(
+            f"/api/workorders/{wo_warn}/complete",
+            json={
+                "resolution_notes": "已更换液压泵吸油滤芯，消除告警并恢复正常运行。",
+                "restore_device_running": True,
+            },
+        )
+        assert r_warn.status_code == 200, r_warn.text
+        rec_warn = WorkorderCompleteResponse.model_validate(r_warn.json())
+        assert rec_warn.device_restored is True
+        assert rec_warn.previous_device_status == DeviceStatus.WARNING
+        assert rec_warn.current_device_status == DeviceStatus.RUNNING
+        assert cleared_devices == ["pump-01"]
+
+
+def test_p2_resolve_related_alerts_never_closes_cross_device_dirty_linked_alert(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p2_cross_device_alert.db"),
+        settings=Settings(_env_file=None, auth_required=False, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        # Simulate dirty workorder on cnc-01 whose alert_id points to an alert on pump-01
+        foreign_alert_id = _seed_alert(
+            app,
+            device_id="pump-01",
+            category="high_vibration",
+            message="pump-01 跨设备脏引用告警",
+            status=AlertStatus.OPEN,
+        )
+        own_alert_id = _seed_alert(
+            app,
+            device_id="cnc-01",
+            category="over_temperature",
+            message="cnc-01 自身告警",
+            status=AlertStatus.OPEN,
+        )
+        wo_dirty = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=foreign_alert_id,
+            status=WorkorderStatus.APPROVED,
+        )
+
+        resp = client.post(
+            f"/api/workorders/{wo_dirty}/complete",
+            json={
+                "resolution_notes": "已完成 cnc-01 维修闭环，验证不会误消警 pump-01 的告警。",
+                "resolve_related_alerts": True,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+        with app.state.runtime.session_factory() as session:
+            own_row = session.scalar(select(Alert).where(Alert.alert_id == own_alert_id))
+            foreign_row = session.scalar(select(Alert).where(Alert.alert_id == foreign_alert_id))
+            assert own_row is not None and own_row.status == AlertStatus.RESOLVED.value
+            assert foreign_row is not None and foreign_row.status == AlertStatus.OPEN.value
+
+
+def test_p2_start_workorder_forbids_extra_fields_while_accepting_empty_or_empty_json(
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p2_start_body_guard.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+
+        wo_spoof = _seed_workorder(app, status=WorkorderStatus.APPROVED)
+        wo_empty_json = _seed_workorder(app, status=WorkorderStatus.APPROVED)
+        wo_no_body = _seed_workorder(app, status=WorkorderStatus.APPROVED)
+
+        # Extra/spoofed field MUST be rejected with 422 VALIDATION_ERROR
+        r_spoof = client.post(
+            f"/api/workorders/{wo_spoof}/start",
+            json={"started_by": "admin"},
+            headers=op_hdrs,
+        )
+        assert r_spoof.status_code == 422
+        assert ApiErrorResponse.model_validate(r_spoof.json()).error_code == "VALIDATION_ERROR"
+
+        # Empty JSON object '{}' succeeds with 200
+        r_empty_json = client.post(
+            f"/api/workorders/{wo_empty_json}/start",
+            json={},
+            headers=op_hdrs,
+        )
+        assert r_empty_json.status_code == 200, r_empty_json.text
+        assert WorkorderStartResponse.model_validate(r_empty_json.json()).workorder.started_by == "operator"
+
+        # Completely empty body succeeds with 200
+        r_no_body = client.post(
+            f"/api/workorders/{wo_no_body}/start",
+            headers=op_hdrs,
+        )
+        assert r_no_body.status_code == 200, r_no_body.text
+        assert WorkorderStartResponse.model_validate(r_no_body.json()).workorder.started_by == "operator"
+
+
