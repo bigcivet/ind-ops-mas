@@ -1019,6 +1019,7 @@ export function App() {
                     scale: 1,
                     filter: "blur(0px)",
                     transition: APPLE_VIEW_TRANSITION.enter,
+                    transitionEnd: { filter: "none" },
                   }
             }
             exit={

@@ -14,7 +14,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
-import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
+import {
+  APPLE_EASE,
+  APPLE_EASE_EXIT,
+  APPLE_SPRING,
+  appleStaggerDelay,
+} from "../lib/motion";
 import { cn, formatDateTime } from "../lib/utils";
 import type {
   ApprovalActionType,
@@ -715,16 +720,31 @@ export function ApprovalsView({
                   key={item.approval_id}
                   layout
                   initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
+                  animate={{
+                    opacity: 1,
+                    y: 0,
+                    transition: {
+                      duration: 0.24,
+                      delay: appleStaggerDelay(idx, 0.03),
+                      ease: APPLE_EASE,
+                    },
+                  }}
                   exit={
                     prefersReduced
-                      ? { opacity: 0, transition: { duration: 0.1 } }
-                      : { opacity: 0, scale: 0.985, y: -4 }
+                      ? { opacity: 0, transition: { duration: 0.1, delay: 0 } }
+                      : {
+                          opacity: 0,
+                          scale: 0.985,
+                          y: -4,
+                          transition: {
+                            duration: 0.14,
+                            delay: 0,
+                            ease: APPLE_EASE_EXIT,
+                          },
+                        }
                   }
                   transition={{
-                    duration: 0.24,
-                    delay: appleStaggerDelay(idx, 0.03),
-                    ease: APPLE_EASE,
+                    layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
                   }}
                   onPointerMove={cardSpotlight.onPointerMove}
                   onPointerLeave={cardSpotlight.onPointerLeave}
@@ -1073,12 +1093,7 @@ export function ApprovalsView({
       >
         <DialogContent className="max-w-[440px] rounded-[28px] p-6 sm:p-7">
           {modalState && (
-            <motion.div
-              initial={prefersReduced ? false : { opacity: 0, scale: 0.97, y: 4 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              transition={{ duration: 0.18, ease: APPLE_EASE }}
-              className="space-y-5"
-            >
+            <div className="space-y-5">
               <div className="flex flex-col items-center text-center">
                 <div
                   className={cn(
@@ -1186,7 +1201,7 @@ export function ApprovalsView({
                   取消
                 </button>
               </div>
-            </motion.div>
+            </div>
           )}
         </DialogContent>
       </Dialog>

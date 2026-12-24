@@ -46,11 +46,13 @@ export function useAppleSpotlight<T extends HTMLElement>() {
   );
 
   const handlePointerLeave = React.useCallback((e: React.PointerEvent<T>) => {
-    if (rafRef.current !== null) {
-      window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
+    if (pendingRef.current?.el === e.currentTarget) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      pendingRef.current = null;
     }
-    pendingRef.current = null;
     e.currentTarget.style.setProperty("--spot-opacity", "0");
   }, []);
 
@@ -79,22 +81,23 @@ export const AppleSurface = React.forwardRef<HTMLDivElement, AppleSurfaceProps>(
     },
     ref,
   ) => {
-    const spot = useAppleSpotlight<HTMLDivElement>();
+    const { onPointerMove: spotMove, onPointerLeave: spotLeave } =
+      useAppleSpotlight<HTMLDivElement>();
 
     const mergedPointerMove = React.useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
-        if (spotlight) spot.onPointerMove(e);
+        if (spotlight) spotMove(e);
         onPointerMove?.(e);
       },
-      [onPointerMove, spot, spotlight],
+      [onPointerMove, spotMove, spotlight],
     );
 
     const mergedPointerLeave = React.useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
-        if (spotlight) spot.onPointerLeave(e);
+        if (spotlight) spotLeave(e);
         onPointerLeave?.(e);
       },
-      [onPointerLeave, spot, spotlight],
+      [onPointerLeave, spotLeave, spotlight],
     );
 
     const Tag = as;

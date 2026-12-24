@@ -121,7 +121,7 @@
   --semantic-danger-border: rgba(200, 30, 50, 0.24);
 
   --spotlight-color: rgba(0, 0, 0, 0.022);
-  --apple-spot-surface: rgba(255, 255, 255, 0.55);
+  --apple-spot-surface: rgba(15, 23, 42, 0.028);
   --apple-spot-rim: rgba(15, 23, 42, 0.12);
 }
 
@@ -411,12 +411,10 @@
   }
 
   .apple-dialog-content[data-state="open"] {
-    will-change: transform, opacity;
     animation: apple-dialog-in 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
   .apple-dialog-content[data-state="closed"] {
-    will-change: transform, opacity;
     animation: apple-dialog-out 140ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
   }
 

@@ -61,7 +61,7 @@ export function DotMatrixThinkingOrb({
   themeRef.current = theme;
 
   useEffect(() => {
-    if (size <= 0) return;
+    if (!Number.isFinite(size) || size <= 0) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -78,6 +78,14 @@ export function DotMatrixThinkingOrb({
     let t = 0;
 
     // Smoothly damped state (zero React setState)
+    let pointerActive = false;
+    let lastClientX = 0;
+    let lastClientY = 0;
+    let cachedCenterX = 0;
+    let cachedCenterY = 0;
+    let cachedSpan = 260;
+    let boundsDirty = true;
+
     let targetPtrX = 0;
     let targetPtrY = 0;
     let targetHover = 0;
@@ -87,21 +95,27 @@ export function DotMatrixThinkingOrb({
     let speedMix = thinkingRef.current ? 1 : focusedRef.current ? 0.4 : 0;
     let pulseEnergy = thinkingRef.current ? 1 : focusedRef.current ? 0.35 : 0;
 
+    const refreshBounds = () => {
+      const rect = canvas.getBoundingClientRect();
+      cachedCenterX = rect.left + rect.width / 2;
+      cachedCenterY = rect.top + rect.height / 2;
+      cachedSpan = Math.max(240, Math.min(window.innerWidth, window.innerHeight) * 0.48);
+      boundsDirty = false;
+    };
+
+    const markBoundsDirty = () => {
+      boundsDirty = true;
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       if (e.pointerType === "touch") return;
-      const rect = canvas.getBoundingClientRect();
-      const centerX = rect.left + rect.width / 2;
-      const centerY = rect.top + rect.height / 2;
-      const span = Math.max(240, Math.min(window.innerWidth, window.innerHeight) * 0.48);
-      const dx = (e.clientX - centerX) / span;
-      const dy = (e.clientY - centerY) / span;
-      targetPtrX = Math.max(-1, Math.min(1, dx));
-      targetPtrY = Math.max(-1, Math.min(1, dy));
-      const dist = Math.hypot(dx, dy);
-      targetHover = Math.max(0, Math.min(1, 1 - dist * 0.55));
+      lastClientX = e.clientX;
+      lastClientY = e.clientY;
+      pointerActive = true;
     };
 
     const handlePointerLeave = () => {
+      pointerActive = false;
       targetPtrX = 0;
       targetPtrY = 0;
       targetHover = 0;
@@ -211,12 +225,25 @@ export function DotMatrixThinkingOrb({
     }
 
     if (interactive) {
+      refreshBounds();
       window.addEventListener("pointermove", handlePointerMove, { passive: true });
       document.addEventListener("pointerleave", handlePointerLeave);
       window.addEventListener("blur", handlePointerLeave);
+      window.addEventListener("resize", markBoundsDirty, { passive: true });
+      window.addEventListener("scroll", markBoundsDirty, { passive: true, capture: true });
     }
 
     const tick = () => {
+      if (interactive && pointerActive) {
+        if (boundsDirty) refreshBounds();
+        const dx = (lastClientX - cachedCenterX) / cachedSpan;
+        const dy = (lastClientY - cachedCenterY) / cachedSpan;
+        targetPtrX = Math.max(-1, Math.min(1, dx));
+        targetPtrY = Math.max(-1, Math.min(1, dy));
+        const dist = Math.hypot(dx, dy);
+        targetHover = Math.max(0, Math.min(1, 1 - dist * 0.55));
+      }
+
       const targetSpeed = thinkingRef.current ? 1 : focusedRef.current ? 0.42 : 0;
       const targetPulse = thinkingRef.current ? 1 : focusedRef.current ? 0.38 : 0;
 
@@ -242,6 +269,8 @@ export function DotMatrixThinkingOrb({
         window.removeEventListener("pointermove", handlePointerMove);
         document.removeEventListener("pointerleave", handlePointerLeave);
         window.removeEventListener("blur", handlePointerLeave);
+        window.removeEventListener("resize", markBoundsDirty);
+        window.removeEventListener("scroll", markBoundsDirty, true);
       }
     };
   }, [interactive, prefersReduced, size, theme]);
