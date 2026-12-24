@@ -464,6 +464,84 @@ def test_approval_lifecycle_409_conflict_effects_and_audit_logs(tmp_path: Path) 
         assert ApiErrorResponse.model_validate(blank_rev.json()).error_code == "VALIDATION_ERROR"
 
 
+def test_approval_archive_rbac_states_json_safety_and_idempotence(tmp_path: Path) -> None:
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "approval-archive-api.db"),
+        settings=_make_settings(auth_required=True),
+        mount_frontend=False,
+    )
+    hostile_text = '</pre><script>alert("xss")</script> & still-valid-json'
+    payload = {"message": hostile_text, "newline": "line1\nline2", "quote": '"quoted"'}
+    with TestClient(app) as client:
+        pending = ApprovalRequest(
+            approval_id="appr-archive-pending", run_id=None,
+            action_type=ApprovalActionType.REQUEST_SHUTDOWN_ADVICE.value,
+            target_id="cnc-01", caller_agent="operations", tool_name="shutdown",
+            payload_json=json.dumps(payload, ensure_ascii=False), summary="pending",
+            status=ApprovalStatus.PENDING.value, created_at=utc_now(),
+        )
+        decided = ApprovalRequest(
+            approval_id="appr-archive-decided", run_id=None,
+            action_type=ApprovalActionType.REQUEST_SHUTDOWN_ADVICE.value,
+            target_id="cnc-01", caller_agent="operations", tool_name="shutdown",
+            payload_json=json.dumps(payload, ensure_ascii=False), summary="decided",
+            status=ApprovalStatus.APPROVED.value, reviewer="admin", created_at=utc_now(),
+            decided_at=utc_now(),
+        )
+        with app.state.runtime.session_factory() as session:
+            session.add_all([pending, decided])
+            session.commit()
+
+        def login(username: str, password: str) -> dict[str, str]:
+            response = client.post("/api/auth/login", json={"username": username, "password": password})
+            assert response.status_code == 200
+            return {"Authorization": f"Bearer {response.json()['token']}"}
+
+        viewer_headers = login("viewer", "viewer123")
+        operator_headers = login("operator", "operator123")
+        admin_headers = login("admin", "admin123")
+
+        assert client.post("/api/approvals/appr-archive-decided/archive", headers=viewer_headers).status_code == 403
+        assert client.post("/api/approvals/appr-archive-decided/archive", headers=operator_headers).status_code == 403
+        assert client.post("/api/approvals/appr-archive-pending/archive", headers=admin_headers).status_code == 409
+        assert ApiErrorResponse.model_validate(
+            client.post("/api/approvals/appr-archive-pending/archive", headers=admin_headers).json()
+        ).error_code == "APPROVAL_PENDING_CANNOT_ARCHIVE"
+
+        archived = client.post("/api/approvals/appr-archive-decided/archive", headers=admin_headers)
+        assert archived.status_code == 200
+        assert archived.json()["payload"] == payload
+        assert archived.json()["payload"]["message"] == hostile_text
+        assert client.get("/api/approvals", params={"archived": True}, headers=admin_headers).json()["total"] == 1
+        active_ids = {
+            item["approval_id"]
+            for item in client.get("/api/approvals", headers=admin_headers).json()["approvals"]
+        }
+        assert "appr-archive-pending" in active_ids
+        assert "appr-archive-decided" not in active_ids
+
+        decision = client.post(
+            "/api/approvals/appr-archive-decided/decision",
+            json={"decision": "rejected", "reviewer": "operator"}, headers=operator_headers,
+        )
+        assert decision.status_code == 409
+        assert ApiErrorResponse.model_validate(decision.json()).error_code == "APPROVAL_ARCHIVED"
+
+        with app.state.runtime.session_factory() as session:
+            archive_count = len(session.scalars(select(AuditLog).where(AuditLog.tool_name == "approval_archive")).all())
+            repeat_archive = client.post("/api/approvals/appr-archive-decided/archive", headers=admin_headers)
+            assert repeat_archive.status_code == 200
+        with app.state.runtime.session_factory() as session:
+            assert len(session.scalars(select(AuditLog).where(AuditLog.tool_name == "approval_archive")).all()) == archive_count
+
+        assert client.post("/api/approvals/appr-archive-decided/restore", headers=admin_headers).status_code == 200
+        with app.state.runtime.session_factory() as session:
+            restore_count = len(session.scalars(select(AuditLog).where(AuditLog.tool_name == "approval_restore")).all())
+        assert client.post("/api/approvals/appr-archive-decided/restore", headers=admin_headers).status_code == 200
+        with app.state.runtime.session_factory() as session:
+            assert len(session.scalars(select(AuditLog).where(AuditLog.tool_name == "approval_restore")).all()) == restore_count
+
+
 def test_mcp_hotplug_toggle_503_guardrail_and_collab_interception(tmp_path: Path) -> None:
     app = create_app(
         db_url=_sqlite_url(tmp_path / "mcp.db"),

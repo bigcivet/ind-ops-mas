@@ -499,6 +499,7 @@ class ApprovalRequest(Base):
         index=True,
     )
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True, index=True)
 
     agent_run: Mapped[AgentRun | None] = relationship(back_populates="approval_requests")
 

@@ -454,6 +454,7 @@ def get_agent_run(
 def list_approvals(
     request: Request,
     status: ApprovalStatus | None = None,
+    archived: bool = False,
 ) -> ApprovalListResponse:
     runtime = _get_runtime(request)
     resolve_auth_context(request)
@@ -464,6 +465,12 @@ def list_approvals(
         )
         if status is not None:
             stmt = stmt.where(ApprovalRequest.status == status.value)
+        archive_filter = (
+            ApprovalRequest.archived_at.is_not(None)
+            if archived
+            else ApprovalRequest.archived_at.is_(None)
+        )
+        stmt = stmt.where(archive_filter)
         rows = list(session.scalars(stmt).all())
 
         items = [
@@ -481,11 +488,105 @@ def list_approvals(
                 review_comment=row.review_comment,
                 created_at=row.created_at,
                 decided_at=row.decided_at,
+                archived_at=row.archived_at,
             )
             for row in rows
         ]
 
     return ApprovalListResponse(approvals=items, total=len(items))
+
+
+@router.post(
+    "/api/approvals/{approval_id}/archive", response_model=ApprovalItem, tags=["approvals"]
+)
+def archive_approval(
+    request: Request, approval_id: Annotated[str, Path(min_length=3, max_length=64)]
+) -> ApprovalItem:
+    runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    if auth_ctx.user is None:
+        raise ApiServiceError(401, "UNAUTHORIZED", "Administrator authentication is required.")
+    username = auth_ctx.user.username if auth_ctx.user else "admin"
+    return _set_approval_archived(runtime, approval_id, username, archived=True)
+
+
+@router.post(
+    "/api/approvals/{approval_id}/restore", response_model=ApprovalItem, tags=["approvals"]
+)
+def restore_approval(
+    request: Request, approval_id: Annotated[str, Path(min_length=3, max_length=64)]
+) -> ApprovalItem:
+    runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    if auth_ctx.user is None:
+        raise ApiServiceError(401, "UNAUTHORIZED", "Administrator authentication is required.")
+    username = auth_ctx.user.username if auth_ctx.user else "admin"
+    return _set_approval_archived(runtime, approval_id, username, archived=False)
+
+
+@router.delete("/api/approvals/{approval_id}", tags=["approvals"])
+def delete_approval(
+    request: Request, approval_id: Annotated[str, Path(min_length=3, max_length=64)]
+) -> dict[str, str]:
+    runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    if auth_ctx.user is None:
+        raise ApiServiceError(401, "UNAUTHORIZED", "Administrator authentication is required.")
+    with runtime.session_factory() as session:
+        row = session.scalar(select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id))
+        if row is None:
+            raise ApiServiceError(404, "RESOURCE_NOT_FOUND", f"Approval request '{approval_id}' not found.")
+        if row.archived_at is None or row.status == ApprovalStatus.PENDING.value:
+            raise ApiServiceError(
+                409,
+                "APPROVAL_DELETE_NOT_ALLOWED",
+                "Only archived, decided approvals can be deleted; pending requests must stay linked to their workflow.",
+            )
+        session.add(AuditLog(
+            trace_id=f"trace-appr-{uuid4().hex[:12]}", server_name="approval-api",
+            caller_agent=auth_ctx.user.username, tool_name="approval_delete",
+            arguments_json=json.dumps({"approval_id": approval_id, "target_id": row.target_id}, ensure_ascii=False),
+            ok=True, error_message=None, latency_ms=0.0, created_at=utc_now(),
+        ))
+        session.delete(row)
+        session.commit()
+    return {"approval_id": approval_id, "status": "deleted"}
+
+
+def _set_approval_archived(
+    runtime: ApiRuntime, approval_id: str, username: str, *, archived: bool
+) -> ApprovalItem:
+    with runtime.session_factory() as session:
+        row = session.scalar(select(ApprovalRequest).where(ApprovalRequest.approval_id == approval_id))
+        if row is None:
+            raise ApiServiceError(404, "RESOURCE_NOT_FOUND", f"Approval request '{approval_id}' not found.")
+        if archived and row.status == ApprovalStatus.PENDING.value:
+            raise ApiServiceError(409, "APPROVAL_PENDING_CANNOT_ARCHIVE", "Pending approvals cannot be archived.")
+        if (row.archived_at is not None) == archived:
+            return ApprovalItem(
+                approval_id=row.approval_id, run_id=row.run_id, action_type=ApprovalActionType(row.action_type),
+                target_id=row.target_id, caller_agent=row.caller_agent, tool_name=row.tool_name,
+                payload=_parse_json_object(row.payload_json), summary=row.summary, status=ApprovalStatus(row.status),
+                reviewer=row.reviewer, review_comment=row.review_comment, created_at=row.created_at,
+                decided_at=row.decided_at, archived_at=row.archived_at,
+            )
+        row.archived_at = utc_now() if archived else None
+        now = utc_now()
+        session.add(AuditLog(
+            trace_id=f"trace-appr-{uuid4().hex[:12]}", server_name="approval-api", caller_agent=username,
+            tool_name="approval_archive" if archived else "approval_restore",
+            arguments_json=json.dumps({"approval_id": approval_id, "archived": archived}, ensure_ascii=False),
+            ok=True, error_message=None, latency_ms=0.0, created_at=now,
+        ))
+        session.commit()
+        session.refresh(row)
+        return ApprovalItem(
+            approval_id=row.approval_id, run_id=row.run_id, action_type=ApprovalActionType(row.action_type),
+            target_id=row.target_id, caller_agent=row.caller_agent, tool_name=row.tool_name,
+            payload=_parse_json_object(row.payload_json), summary=row.summary, status=ApprovalStatus(row.status),
+            reviewer=row.reviewer, review_comment=row.review_comment, created_at=row.created_at,
+            decided_at=row.decided_at, archived_at=row.archived_at,
+        )
 
 
 @router.post(
@@ -516,6 +617,7 @@ def decide_approval(
                 .where(
                     ApprovalRequest.approval_id == approval_id,
                     ApprovalRequest.status == ApprovalStatus.PENDING.value,
+                    ApprovalRequest.archived_at.is_(None),
                 )
                 .values(
                     status=decision_req.decision,
@@ -537,6 +639,8 @@ def decide_approval(
                         f"Approval request '{approval_id}' not found.",
                         detail={"approval_id": approval_id},
                     )
+                if existing.archived_at is not None:
+                    raise ApiServiceError(409, "APPROVAL_ARCHIVED", "Archived approvals cannot be decided; restore it first.")
                 raise ApiServiceError(
                     409,
                     "APPROVAL_ALREADY_DECIDED",

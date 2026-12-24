@@ -263,6 +263,7 @@ export interface ApprovalItem {
   review_comment?: string | null;
   created_at: string;
   decided_at?: string | null;
+  archived_at?: string | null;
 }
 
 export interface ApprovalListResponse {
