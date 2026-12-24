@@ -410,7 +410,7 @@ export function ApprovalsView({
   );
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [expandedDetails, setExpandedDetails] = useState<Record<string, boolean>>({});
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [shimmerId, setShimmerId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -480,7 +480,7 @@ export function ApprovalsView({
   }, [loadApprovals]);
 
   const deviceNameById = useMemo(() => {
-    const map: Record<string, string> = {};
+    const map: Record<string, string> = Object.create(null);
     for (const d of devices) {
       map[d.device_id] = d.name;
     }
@@ -712,7 +712,7 @@ export function ApprovalsView({
               const isPending = item.status === "pending";
               const safePayload = isPlainRecord(item.payload) ? item.payload : {};
               const model = buildHumanApprovalModel(item, deviceNameById);
-              const isDetailOpen = Boolean(expandedDetails[item.approval_id]);
+              const isDetailOpen = expandedDetails.has(item.approval_id);
               const showWave = shimmerId === item.approval_id;
               const approvalCopyKey = `appr-${item.approval_id}`;
               const targetCopyKey = `target-${item.approval_id}`;
@@ -969,10 +969,15 @@ export function ApprovalsView({
                       aria-expanded={isDetailOpen}
                       data-approval-detail-toggle={item.approval_id}
                       onClick={() =>
-                        setExpandedDetails((prev) => ({
-                          ...prev,
-                          [item.approval_id]: !prev[item.approval_id],
-                        }))
+                        setExpandedDetails((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(item.approval_id)) {
+                            next.delete(item.approval_id);
+                          } else {
+                            next.add(item.approval_id);
+                          }
+                          return next;
+                        })
                       }
                       className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer self-start sm:self-auto"
                     >

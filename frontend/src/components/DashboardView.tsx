@@ -234,7 +234,7 @@ export function DashboardView({
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [sparklinesByDevice, setSparklinesByDevice] = useState<
     Record<string, TelemetryPoint[]>
-  >({});
+  >(() => Object.create(null) as Record<string, TelemetryPoint[]>);
   const [otherAlertsOpen, setOtherAlertsOpen] = useState<boolean>(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState<boolean>(false);
   const [moreMenuCoords, setMoreMenuCoords] = useState<FloatingCoords | null>(null);
@@ -318,6 +318,10 @@ export function DashboardView({
     }
   }, []);
 
+  useEffect(() => {
+    closeMoreMenu(false);
+  }, [selectedDeviceId, closeMoreMenu]);
+
   useLayoutEffect(() => {
     if (!moreMenuOpen) return;
     updateMoreMenuPos();
@@ -393,7 +397,7 @@ export function DashboardView({
         );
         if (controller.signal.aborted || sparklinesAbortRef.current !== controller) return;
 
-        const patch: Record<string, TelemetryPoint[]> = {};
+        const patch: Record<string, TelemetryPoint[]> = Object.create(null);
         let updated = false;
         for (const res of settled) {
           if (res.status === "fulfilled") {
@@ -404,7 +408,9 @@ export function DashboardView({
           }
         }
         if (updated) {
-          setSparklinesByDevice((prev) => ({ ...prev, ...patch }));
+          setSparklinesByDevice((prev) =>
+            Object.assign(Object.create(null) as Record<string, TelemetryPoint[]>, prev, patch),
+          );
         }
       } finally {
         parentSignal?.removeEventListener("abort", onParentAbort);
@@ -452,10 +458,14 @@ export function DashboardView({
         setAlerts(alertRes.alerts);
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
           setTelemetry(telRes.records);
-          setSparklinesByDevice((prev) => ({
-            ...prev,
-            [targetDeviceId]: sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT),
-          }));
+          setSparklinesByDevice((prev) => {
+            const next = Object.assign(
+              Object.create(null) as Record<string, TelemetryPoint[]>,
+              prev,
+            );
+            next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            return next;
+          });
         }
         setSelectedDeviceId((prev) => {
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
@@ -521,10 +531,14 @@ export function DashboardView({
       .then((res) => {
         if (!controller.signal.aborted) {
           setTelemetry(res.records);
-          setSparklinesByDevice((prev) => ({
-            ...prev,
-            [selectedDeviceId]: sortTelemetryAsc(res.records).slice(-SPARKLINE_LIMIT),
-          }));
+          setSparklinesByDevice((prev) => {
+            const next = Object.assign(
+              Object.create(null) as Record<string, TelemetryPoint[]>,
+              prev,
+            );
+            next[selectedDeviceId] = sortTelemetryAsc(res.records).slice(-SPARKLINE_LIMIT);
+            return next;
+          });
         }
       })
       .catch((err) => {
@@ -594,10 +608,14 @@ export function DashboardView({
         setAlerts(alertRes.alerts);
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
           setTelemetry(telRes.records);
-          setSparklinesByDevice((prev) => ({
-            ...prev,
-            [targetDeviceId]: sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT),
-          }));
+          setSparklinesByDevice((prev) => {
+            const next = Object.assign(
+              Object.create(null) as Record<string, TelemetryPoint[]>,
+              prev,
+            );
+            next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            return next;
+          });
         }
         setSelectedDeviceId((prev) => {
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
@@ -680,7 +698,7 @@ export function DashboardView({
   }, [devices, productionLines]);
 
   const deviceNameById = useMemo(() => {
-    const map: Record<string, string> = {};
+    const map: Record<string, string> = Object.create(null);
     for (const d of devices) {
       map[d.device_id] = d.name;
     }
@@ -708,7 +726,9 @@ export function DashboardView({
     return alerts
       .filter((a) => a.status !== "resolved")
       .sort((a, b) => {
-        const diff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+        const diff =
+          (getOwn(SEVERITY_ORDER, a.severity) ?? 99) -
+          (getOwn(SEVERITY_ORDER, b.severity) ?? 99);
         if (diff !== 0) return diff;
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       });

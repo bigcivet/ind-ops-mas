@@ -213,6 +213,9 @@ export function App() {
   const platformMenuRef = useRef<HTMLDivElement | null>(null);
   const platformMenuFocusRafRef = useRef<number | null>(null);
   const platformMenuId = useId();
+  const mobileConfigTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileConfigFocusRafRef = useRef<number | null>(null);
+  const mobileConfigSheetId = useId();
 
   const authRef = useRef<AuthState>(auth);
   const globalSyncInFlightRef = useRef<boolean>(false);
@@ -232,6 +235,10 @@ export function App() {
       if (platformMenuFocusRafRef.current !== null) {
         cancelAnimationFrame(platformMenuFocusRafRef.current);
         platformMenuFocusRafRef.current = null;
+      }
+      if (mobileConfigFocusRafRef.current !== null) {
+        cancelAnimationFrame(mobileConfigFocusRafRef.current);
+        mobileConfigFocusRafRef.current = null;
       }
     };
   }, []);
@@ -603,19 +610,40 @@ export function App() {
     };
   }, [closePlatformMenu, platformMenuOpen]);
 
+  const closeMobileConfig = useCallback((restoreFocus = false) => {
+    setMobileConfigOpen(false);
+    if (mobileConfigFocusRafRef.current !== null) {
+      cancelAnimationFrame(mobileConfigFocusRafRef.current);
+      mobileConfigFocusRafRef.current = null;
+    }
+    if (restoreFocus) {
+      mobileConfigFocusRafRef.current = requestAnimationFrame(() => {
+        mobileConfigFocusRafRef.current = null;
+        mobileConfigTriggerRef.current?.focus();
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    closePlatformMenu(false);
+    closeUserMenu(false);
+    closeMobileConfig(false);
+  }, [activeTab, closeMobileConfig, closePlatformMenu, closeUserMenu]);
+
   useEffect(() => {
     if (!mobileConfigOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        setMobileConfigOpen(false);
+        e.stopPropagation();
+        closeMobileConfig(true);
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [mobileConfigOpen]);
+  }, [closeMobileConfig, mobileConfigOpen]);
 
   const handleLoginSuccess = (res: LoginResponse) => {
     unauthorizedNotifiedRef.current = false;
@@ -1051,6 +1079,7 @@ export function App() {
                     closeUserMenu(false);
                   } else {
                     closePlatformMenu(false);
+                    closeMobileConfig(false);
                     const rect = userTriggerRef.current?.getBoundingClientRect();
                     if (rect && !isTriggerOutsideViewport(rect)) {
                       setUserMenuCoords(
@@ -1645,6 +1674,7 @@ export function App() {
                   className="absolute inset-0 bg-black/40 backdrop-blur-sm"
                 />
                 <motion.div
+                  id={mobileConfigSheetId}
                   role="menu"
                   aria-label="移动端平台配置菜单"
                   data-mobile-config-sheet="true"
@@ -1778,12 +1808,23 @@ export function App() {
           })}
 
           <button
+            ref={mobileConfigTriggerRef}
             type="button"
             role="tab"
             aria-selected={isConfigActive || mobileConfigOpen}
+            aria-haspopup="menu"
             aria-expanded={mobileConfigOpen}
+            aria-controls={mobileConfigOpen ? mobileConfigSheetId : undefined}
             data-mobile-tab-id="platform"
-            onClick={() => setMobileConfigOpen((v) => !v)}
+            onClick={() => {
+              if (mobileConfigOpen) {
+                closeMobileConfig(false);
+              } else {
+                closeUserMenu(false);
+                closePlatformMenu(false);
+                setMobileConfigOpen(true);
+              }
+            }}
             className={cn(
               "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
               isConfigActive || mobileConfigOpen
