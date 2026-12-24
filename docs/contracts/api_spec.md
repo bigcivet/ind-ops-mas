@@ -246,3 +246,32 @@
 - **SSRF 防护（422）**：仅允许 `http://` / `https://`，拒绝 `file://`、`gopher://`、`ftp://`、内嵌凭证 `user:pass@host`、控制字符、云元数据地址（`169.254.169.254`、`169.254.0.0/16`、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal`）及 `0.0.0.0`；禁止自动跟随 HTTP 重定向，强制超时 `<= 10s` 与响应体 `<= 1 MB`。允许本机环回（`127.0.0.1`/`localhost`/`::1`）与工业局域网私网以便对接本地 Ollama 或私有 MCP 服务。
 - **RBAC 硬隔离**：`viewer` 与 `operator` 调用 `/api/llm/config*` 或 `/api/mcp/servers` 写/测/删接口一律返回 `403 FORBIDDEN`；未登录（开启鉴权时）或无效 Token 一律返回 `401 UNAUTHORIZED`。
 - **HITL 写保护**：标记为 `permission_mode="hitl_write"` 的外部 MCP 服务通过 `McpToolGateway.call_external_tool` 调用时，严禁直接触达远端，必须写入 `approval_requests`（`action_type="external_mcp_write"`）并返回冻结的 `PendingApprovalResult`，仅经人工在 `/api/approvals/{approval_id}/decision` 批准后执行。
+
+---
+
+## 7. 维修工单全生命周期执行闭环与设备阈值管理员风控（PR #19）
+
+> 严格守住 **HITL 不可绕过红线**：未通过人工审批（`pending_approval`）或已驳回（`rejected`）的工单严禁直接开工或完工（一律返回 `409 INVALID_STATE_TRANSITION`）；设备告警阈值变更收紧为仅 `admin` 可改，且变更前后旧/新值强制写入只追加 `audit_logs`。
+
+### 7.1 维修工单执行闭环接口总表
+
+| 分组 | 方法 | 路径 | 角色要求 | 请求体 / 查询参数 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 工单台账 | `GET` | `/api/workorders` | 全角色 | Query: `status?`, `device_id?`, `priority?`, `limit? (1..200, 默认 50)` → `WorkorderListResponse`（含各状态聚合计数 `counts` 与设备实时状态 `device_status`、未消警数 `active_alert_count`） |
+| 接单开工 | `POST` | `/api/workorders/{workorder_id}/start` | `admin` / `operator` | 可选空请求体 `WorkorderStartRequest`（`extra="forbid"`，冗余字段返 `422`） → `WorkorderStartResponse`（仅允许 `approved` → `in_progress`，原子更新防并发竞态，强绑定 `started_by = auth_ctx.user.username`，写 `audit_logs`） |
+| 完工闭环 | `POST` | `/api/workorders/{workorder_id}/complete` | `admin` / `operator` | `WorkorderCompleteRequest` → `WorkorderCompleteResponse`（仅允许 `approved` / `in_progress` → `resolved`，支持解除 `maintenance`/`fault`/`warning` 复归 `running`、自动消警、一键沉淀设备专属 SOP 并 0 秒热重载 `knowledge-mcp`，写 `audit_logs`） |
+
+### 7.2 完工闭环校验与联动约定
+
+- `WorkorderCompleteRequest`：`resolution_notes` 必填（去首尾空白后长度 `5..4000`），`replaced_parts` 选填（`0..500`），`sop_title` 选填（留空自动生成 `【实战沉淀】{device_name} — {wo.title}`），所有文本字段严格拒绝 `\x00`（NUL 字节）并返回 `422 VALIDATION_ERROR`；
+- 仅 `approved` 或 `in_progress` 状态工单可调用 `/complete`，重复提交或未审批/已驳回工单一律返回 `409 INVALID_STATE_TRANSITION`；
+- `restore_device_running=true` 且设备当前处于 `{maintenance, fault, warning}` 时，恢复 `devices.status='running'` 并清除后台 `LiveTelemetryStream` 对应设备的故障注入态；对 `offline` / `idle` 保持原状态且 `device_restored=false`；
+- `resolve_related_alerts=true` 时，仅将该设备自身（`Alert.device_id == wo.device_id`）所有活跃告警（`open` / `acknowledged`）批量置为 `resolved` 并记录 `resolved_at`；
+- `save_as_sop=true` 时，自动生成结构化 Markdown 维修复盘文档，切分写入 `sop_documents`（`scope_type="device"`, `device_id=wo.device_id`）与 `sop_chunks`，回填 `workorders.sop_doc_id` 并 0 秒热重载 `knowledge-mcp` 索引。
+
+### 7.3 设备告警阈值管理员风控与审计规则
+
+- 受控阈值字段共 5 项：`temp_threshold`、`vibration_threshold`、`current_threshold`、`rpm_min_threshold`、`rpm_max_threshold`；
+- `PATCH /api/devices/{device_id}`：当请求显式传入且试图修改上述任一阈值（或对前 3 项核心非空阈值显式传 `null`）时，非 `admin` 一律返回 `403 FORBIDDEN`（中文提示 `"修改设备告警阈值仅限系统管理员操作，请联系管理员进行变更。"`）；`admin` 或匿名兼容模式对前 3 项非空阈值显式传 `null` 时严格返回 `422 VALIDATION_ERROR`；`operator` 修改设备名称、产线、协议、模拟器开关等非阈值字段保持允许；
+- `POST /api/devices`：`operator` 可使用系统预置机型默认阈值创建设备，若传入任意非 `None` 自定义阈值覆盖则返回 `403 FORBIDDEN`；`admin` 允许自定义阈值；
+- 凡发生阈值设定或修改，均原子写入只追加 `audit_logs`（`server_name="asset-api"`, `tool_name="update_device_thresholds"`，记录 `{device_id, changed_by, action, changes: {field: {old, new}}}`）。

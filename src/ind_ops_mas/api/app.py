@@ -23,6 +23,7 @@ from ind_ops_mas.api.extensions_routes import extensions_router
 from ind_ops_mas.api.knowledge_routes import knowledge_router
 from ind_ops_mas.api.routes import router
 from ind_ops_mas.api.runtime import ApiServiceError, build_runtime
+from ind_ops_mas.api.workorder_routes import workorder_router
 from ind_ops_mas.config import Settings
 from ind_ops_mas.contracts.agents import MaxStepsExceededError
 from ind_ops_mas.contracts.api import ApiErrorResponse
@@ -320,6 +321,7 @@ def create_app(
     application.include_router(extended_router)
     application.include_router(knowledge_router)
     application.include_router(extensions_router)
+    application.include_router(workorder_router)
 
     if mount_frontend:
         dist_dir = _resolve_frontend_dist_dir()

@@ -385,6 +385,12 @@ class LiveTelemetryStream:
         """Total number of sampling ticks executed since startup."""
         return self._tick_count
 
+    def clear_device_fault(self, device_id: str) -> None:
+        """Clear any simulated fault scenario for ``device_id`` after maintenance completion."""
+        with self._state_lock:
+            self._fault_scenarios[device_id] = FaultScenario.NORMAL
+            self._states.pop(device_id, None)
+
     def _set_mqtt_connected(self, connected: bool) -> None:
         if self._mqtt_connected != connected:
             self._mqtt_connected = connected
