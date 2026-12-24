@@ -8,13 +8,14 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
 import {
   computeFloatingCoords,
   isTriggerOutsideViewport,
   type FloatingCoords,
 } from "../../lib/floating";
+import { APPLE_POPOVER_TRANSITION } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 
 export interface GhostSelectOption {
@@ -49,6 +50,7 @@ export function GhostSelect({
   mono = false,
   disabled = false,
 }: GhostSelectProps) {
+  const prefersReduced = useReducedMotion();
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<FloatingCoords | null>(null);
   const [activeIndex, setActiveIndex] = useState<number>(() => {
@@ -261,18 +263,33 @@ export function GhostSelect({
                 aria-activedescendant={activeOptionId}
                 data-ghost-select-menu="true"
                 data-side={coords.side}
-                initial={{
-                  opacity: 0,
-                  y: coords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
+                initial={
+                  prefersReduced
+                    ? { opacity: 0 }
+                    : {
+                        opacity: 0,
+                        y: coords.side === "bottom" ? -4 : 4,
+                        scale: 0.97,
+                      }
+                }
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  scale: 1,
+                  transition: prefersReduced
+                    ? { duration: 0.1 }
+                    : APPLE_POPOVER_TRANSITION.enter,
                 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{
-                  opacity: 0,
-                  y: coords.side === "bottom" ? -4 : 4,
-                  scale: 0.98,
-                }}
-                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                exit={
+                  prefersReduced
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : {
+                        opacity: 0,
+                        y: coords.side === "bottom" ? -3 : 3,
+                        scale: 0.97,
+                        transition: APPLE_POPOVER_TRANSITION.exit,
+                      }
+                }
                 style={{
                   position: "fixed",
                   left: coords.left,

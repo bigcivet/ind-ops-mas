@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,6 +10,7 @@ import {
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
 import { useTheme } from "../context/ThemeContext";
+import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AlertItem,
@@ -20,6 +22,7 @@ import type {
   UserRole,
 } from "../types/api";
 import { TelemetryChart } from "./TelemetryChart";
+import { AppleSurface } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
@@ -221,6 +224,7 @@ export function DashboardView({
   onJumpToMcp,
   onJumpToAssets,
 }: DashboardViewProps) {
+  const prefersReduced = useReducedMotion();
   const canDiagnose = userRole === "admin" || userRole === "operator";
   const { theme } = useTheme();
   const [productionLines, setProductionLines] = useState<ProductionLineItem[]>([]);
@@ -661,13 +665,21 @@ export function DashboardView({
                 data-monitor-line-tab="all"
                 onClick={() => setLineFilter("all")}
                 className={cn(
-                  "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   lineFilter === "all"
-                    ? "liquid-pill-active text-[var(--text-primary)]"
+                    ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                 )}
               >
-                全部
+                {lineFilter === "all" && (
+                  <motion.span
+                    layoutId="monitor-line-filter-pill"
+                    transition={APPLE_SPRING}
+                    aria-hidden="true"
+                    className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                  />
+                )}
+                <span className="relative z-10">全部</span>
               </button>
               {lineOptions.map((line) => {
                 const active = lineFilter === line.lineId;
@@ -679,13 +691,21 @@ export function DashboardView({
                     data-monitor-line-tab={line.lineId}
                     onClick={() => setLineFilter(line.lineId)}
                     className={cn(
-                      "rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      "relative rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                       active
-                        ? "liquid-pill-active text-[var(--text-primary)]"
+                        ? "text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                     )}
                   >
-                    {line.lineId}
+                    {active && (
+                      <motion.span
+                        layoutId="monitor-line-filter-pill"
+                        transition={APPLE_SPRING}
+                        aria-hidden="true"
+                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{line.lineId}</span>
                   </button>
                 );
               })}
@@ -750,7 +770,7 @@ export function DashboardView({
               </div>
             ) : (
               <div className="space-y-0.5">
-                {filteredDevices.map((dev) => {
+                {filteredDevices.map((dev, idx) => {
                   const isSelected = dev.device_id === selectedDeviceId;
                   const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                   const score = dev.latest_health_score;
@@ -767,10 +787,19 @@ export function DashboardView({
                     latestTemp !== null && latestTemp > dev.temp_threshold;
 
                   return (
-                    <div
+                    <motion.div
                       key={dev.device_id}
                       role="button"
                       tabIndex={0}
+                      initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{
+                        duration: 0.24,
+                        delay: appleStaggerDelay(idx, 0.028),
+                        ease: APPLE_EASE,
+                      }}
+                      data-monitor-device-item={dev.device_id}
+                      data-selected={isSelected ? "true" : undefined}
                       onClick={() => setSelectedDeviceId(dev.device_id)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
@@ -779,13 +808,20 @@ export function DashboardView({
                         }
                       }}
                       className={cn(
-                        "flex items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                        isSelected
-                          ? "bg-black/[0.048] dark:bg-white/[0.068]"
-                          : "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]",
+                        "relative flex items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        !isSelected &&
+                          "hover:bg-black/[0.025] dark:hover:bg-white/[0.03]",
                       )}
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      {isSelected && (
+                        <motion.div
+                          layoutId="monitor-device-active"
+                          transition={APPLE_SPRING}
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 rounded-xl bg-black/[0.052] dark:bg-white/[0.075] ring-1 ring-inset ring-black/[0.045] dark:ring-white/[0.08]"
+                        />
+                      )}
+                      <div className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5">
                         <span
                           title={st.label}
                           className={cn("h-1.5 w-1.5 shrink-0 rounded-full", st.dot)}
@@ -832,7 +868,7 @@ export function DashboardView({
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="relative z-10 flex shrink-0 items-center gap-2.5">
                         <MiniSparkline
                           points={sparkPoints}
                           threshold={dev.temp_threshold}
@@ -858,7 +894,7 @@ export function DashboardView({
                           )}
                         </div>
                       </div>
-                    </div>
+                    </motion.div>
                   );
                 })}
               </div>
@@ -869,7 +905,10 @@ export function DashboardView({
         {/* RIGHT IMMERSIVE SINGLE-DEVICE STAGE (8 Cols) */}
         <section className="lg:col-span-8">
           {selectedDevice ? (
-            <div className="liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-7 space-y-6">
+            <AppleSurface
+              data-monitor-stage-card="true"
+              className="liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-7 space-y-6"
+            >
               {/* Restrained Semantic Top Ambient Wash + Whisper-Thin Top Edge Sheen */}
               <div
                 aria-hidden="true"
@@ -1044,30 +1083,40 @@ export function DashboardView({
                   </div>
                 )}
 
-                {otherAlertsOpen && otherDeviceAlerts.length > 0 && (
-                  <div className="space-y-1 pt-3 border-t border-[var(--glass-hairline)]">
-                    {otherDeviceAlerts.map((alert) => (
-                      <button
-                        key={alert.alert_id}
-                        type="button"
-                        onClick={() => setSelectedDeviceId(alert.device_id)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                      >
-                        <span className="truncate">
-                          <strong className="font-mono font-medium text-[var(--text-primary)]">
-                            {alert.device_id}
-                          </strong>{" "}
-                          · {alert.message}
-                        </span>
-                        <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                          查看 →
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <AnimatePresence initial={false}>
+                  {otherAlertsOpen && otherDeviceAlerts.length > 0 && (
+                    <motion.div
+                      initial={prefersReduced ? false : { opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                      transition={{ duration: 0.2, ease: APPLE_EASE }}
+                      className="overflow-hidden"
+                    >
+                      <div className="space-y-1 pt-3 border-t border-[var(--glass-hairline)]">
+                        {otherDeviceAlerts.map((alert) => (
+                          <button
+                            key={alert.alert_id}
+                            type="button"
+                            onClick={() => setSelectedDeviceId(alert.device_id)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                          >
+                            <span className="truncate">
+                              <strong className="font-mono font-medium text-[var(--text-primary)]">
+                                {alert.device_id}
+                              </strong>{" "}
+                              · {alert.message}
+                            </span>
+                            <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                              查看 →
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
-            </div>
+            </AppleSurface>
           ) : (
             <div className="liquid-glass flex h-[420px] items-center justify-center rounded-2xl text-xs text-[var(--text-muted)]">
               请选择左侧设备查看实时遥测趋势。

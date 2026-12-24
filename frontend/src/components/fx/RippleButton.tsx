@@ -1,6 +1,7 @@
 import * as React from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { cva, type VariantProps } from "class-variance-authority";
+import { APPLE_EASE, APPLE_PRESS_TAP } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 
 const rippleButtonVariants = cva(
@@ -9,13 +10,13 @@ const rippleButtonVariants = cva(
     variants: {
       variant: {
         apple:
-          "rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 shadow-sm",
+          "apple-cta-surface rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-100",
         primary:
-          "rounded-full bg-[#0071e3] dark:bg-[#0a84ff] text-white hover:bg-[#0077ed] dark:hover:bg-[#2393ff] shadow-sm",
+          "apple-cta-surface rounded-full bg-[#0071e3] dark:bg-[#0a84ff] text-white hover:bg-[#0077ed] dark:hover:bg-[#2393ff]",
         glass:
           "rounded-full bg-[var(--glass-pill-bg)] backdrop-blur-md text-[var(--text-primary)] border border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
         approve:
-          "rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 shadow-sm",
+          "apple-cta-surface rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-100",
         reject:
           "rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] border border-[var(--glass-border)] hover:text-rose-600 dark:hover:text-rose-400 hover:border-[var(--semantic-danger-border)]",
         danger:
@@ -92,8 +93,8 @@ export const RippleButton = React.forwardRef<HTMLButtonElement, RippleButtonProp
       <motion.button
         ref={ref}
         type={type}
-        whileTap={prefersReduced ? undefined : { scale: 0.97 }}
-        transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+        whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
+        transition={{ duration: 0.14, ease: APPLE_EASE }}
         onClick={handleClick}
         className={cn(rippleButtonVariants({ variant, size }), className)}
         {...props}
@@ -106,7 +107,7 @@ export const RippleButton = React.forwardRef<HTMLButtonElement, RippleButtonProp
               initial={{ opacity: 0.28, scale: 0 }}
               animate={{ opacity: 0, scale: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.4, ease: APPLE_EASE }}
               style={{
                 left: r.x - r.size / 2,
                 top: r.y - r.size / 2,

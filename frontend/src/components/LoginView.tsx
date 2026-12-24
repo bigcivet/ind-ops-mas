@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   AlertCircle,
   ChevronDown,
@@ -14,9 +14,11 @@ import {
 import { toast } from "sonner";
 import { ApiClientError, apiClient, setAuthToken } from "../api/client";
 import { useTheme } from "../context/ThemeContext";
+import { APPLE_EASE, APPLE_PRESS_TAP } from "../lib/motion";
 import { cn } from "../lib/utils";
 import type { LoginResponse, UserRole } from "../types/api";
 import { AmbientMeshBackground } from "./fx/AmbientMeshBackground";
+import { AppleSurface } from "./fx/AppleSurface";
 import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
 import { RippleButton } from "./fx/RippleButton";
 
@@ -58,12 +60,12 @@ const DEMO_ACCOUNTS: Array<{
   },
 ];
 
-const EASE = [0.22, 1, 0.36, 1] as const;
-
 export function LoginView({ onLoginSuccess }: LoginViewProps) {
   const { theme, toggleTheme } = useTheme();
+  const prefersReduced = useReducedMotion();
   const [username, setUsername] = useState<string>("");
   const [password, setPassword] = useState<string>("");
+  const [formFocused, setFormFocused] = useState<boolean>(false);
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [demoOpen, setDemoOpen] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -112,12 +114,16 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
       className="relative flex min-h-screen flex-col items-center justify-center px-4 py-10"
     >
       <AmbientMeshBackground />
+      <div
+        aria-hidden="true"
+        className="apple-login-aurora pointer-events-none fixed inset-0 z-0"
+      />
 
       {/* Top-right quiet theme switcher */}
       <div className="fixed right-5 top-4 z-30 flex items-center gap-2">
         <motion.button
           type="button"
-          whileTap={{ scale: 0.92 }}
+          whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
           onClick={toggleTheme}
           aria-label={
             theme === "dark" ? "切换至浅色珍珠白模式" : "切换至深色纯黑模式"
@@ -132,32 +138,58 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
         </motion.button>
       </div>
 
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.28, ease: EASE }}
-        className="relative z-10 w-full max-w-[404px] space-y-6"
-      >
-        {/* Sculptural Orb & Minimal Editorial Brand */}
+      <div className="relative z-10 w-full max-w-[404px] space-y-6">
+        {/* Sculptural Orb & Minimal Editorial Brand (Apple Staggered Entrance) */}
         <div className="flex flex-col items-center text-center">
-          <DotMatrixThinkingOrb active={submitting} size={74} />
-          <div className="mt-4 flex items-center gap-2 text-[10.5px] font-medium uppercase tracking-[0.22em] text-[var(--text-muted)]">
-            <span>MULTI-AGENT INDUSTRIAL O&amp;M</span>
-            <span>·</span>
-            <span className="liquid-metal-text font-mono text-xs font-bold tracking-wider">
-              MAS
-            </span>
-          </div>
-          <h1 className="mt-2 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
-            工业运维协同控制台
-          </h1>
-          <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-            使用 RBAC 身份会话接入统一协议数据面与多智能体工作台
-          </p>
+          <motion.div
+            initial={prefersReduced ? false : { opacity: 0, scale: 0.92, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            transition={{ duration: 0.28, ease: APPLE_EASE }}
+          >
+            <DotMatrixThinkingOrb
+              active={submitting}
+              focused={formFocused}
+              size={74}
+            />
+          </motion.div>
+
+          <motion.div
+            initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.28, delay: 0.055, ease: APPLE_EASE }}
+            className="flex flex-col items-center"
+          >
+            <div className="mt-4 flex items-center gap-2 text-[10.5px] font-medium uppercase tracking-[0.22em] text-[var(--text-muted)]">
+              <span>MULTI-AGENT INDUSTRIAL O&amp;M</span>
+              <span>·</span>
+              <span className="liquid-metal-text font-mono text-xs font-bold tracking-wider">
+                MAS
+              </span>
+            </div>
+            <h1 className="mt-2 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+              工业运维协同控制台
+            </h1>
+            <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+              使用 RBAC 身份会话接入统一协议数据面与多智能体工作台
+            </p>
+          </motion.div>
         </div>
 
-        {/* Pure Restrained Login Surface */}
-        <div className="minimal-composer rounded-[26px] p-6 sm:p-7">
+        {/* Pure Restrained Login Surface with Apple Specular Refraction */}
+        <motion.div
+          initial={prefersReduced ? false : { opacity: 0, y: 12, scale: 0.99 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.3, delay: 0.11, ease: APPLE_EASE }}
+        >
+          <AppleSurface
+            onFocus={() => setFormFocused(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setFormFocused(false);
+              }
+            }}
+            className="minimal-composer rounded-[26px] p-6 sm:p-7"
+          >
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)]">
@@ -265,7 +297,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: "auto" }}
                   exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.18, ease: EASE }}
+                  transition={{ duration: 0.2, ease: APPLE_EASE }}
                   className="overflow-hidden"
                 >
                   <div className="mt-2.5 grid grid-cols-3 gap-2">
@@ -279,7 +311,7 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
                           onClick={() => fillDemoAccount(acct)}
                           title={`${acct.title}：${acct.summary}`}
                           className={cn(
-                            "flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                            "flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-[background-color,border-color,transform] duration-150 active:scale-[0.975] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                             active
                               ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
                               : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
@@ -302,8 +334,9 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
               )}
             </AnimatePresence>
           </div>
-        </div>
-      </motion.div>
+          </AppleSurface>
+        </motion.div>
+      </div>
     </div>
   );
 }

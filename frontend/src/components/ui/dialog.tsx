@@ -15,7 +15,7 @@ export const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      "fixed inset-0 z-50 bg-slate-950/55 dark:bg-slate-950/72 backdrop-blur-xl transition-opacity duration-200",
+      "apple-dialog-overlay fixed inset-0 z-50 bg-slate-950/55 dark:bg-slate-950/72 backdrop-blur-xl",
       className,
     )}
     {...props}
@@ -32,7 +32,7 @@ export const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "liquid-glass-elevated liquid-glass-rim fixed left-1/2 top-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 rounded-[28px] p-6 focus:outline-none",
+        "apple-dialog-content liquid-glass-elevated liquid-glass-rim fixed left-1/2 top-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 rounded-[28px] p-6 focus:outline-none",
         className,
       )}
       {...props}
@@ -40,7 +40,7 @@ export const DialogContent = React.forwardRef<
       <div className="relative z-10">{children}</div>
       <DialogPrimitive.Close
         aria-label="关闭弹窗"
-        className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] backdrop-blur-md transition-colors hover:bg-white/15 hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
+        className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] backdrop-blur-md transition-[background-color,color,transform] duration-150 hover:bg-white/15 hover:text-[var(--text-primary)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer"
       >
         <X className="h-4 w-4" />
       </DialogPrimitive.Close>
