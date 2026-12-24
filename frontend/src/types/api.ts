@@ -42,6 +42,7 @@ export type LlmProvider =
   | "ollama"
   | "custom";
 export type LlmConfigSource = "custom" | "env" | "offline";
+export type MetricSource = "builtin" | "custom" | "discovered";
 export type AgentRole = "coordinator" | "diagnostics" | "operations";
 export type RunMode = "multi_agent" | "single_agent" | "offline_rule";
 
@@ -99,6 +100,7 @@ export interface TelemetryPoint {
   rpm: number;
   health_score: number;
   is_anomaly: boolean;
+  extra?: Readonly<Record<string, number>>;
 }
 
 export interface DeviceTelemetryResponse {
@@ -589,10 +591,10 @@ export interface DeviceTokenRotateResponse {
 }
 
 export interface HttpTelemetryIngestRequest {
-  temperature: number;
-  vibration: number;
-  current: number;
-  rpm: number;
+  temperature?: number | null;
+  vibration?: number | null;
+  current?: number | null;
+  rpm?: number | null;
   timestamp?: string | null;
   status_hint?: DeviceStatus | null;
   extra?: Record<string, unknown> | null;
@@ -721,4 +723,59 @@ export interface KnowledgeSearchResult {
   query: string;
   results: SopDocChunk[];
   total: number;
+}
+
+// ---------------------------------------------------------------------------
+// IIoT Custom Device Thing-Model Metric Contracts (PR #21 / #22)
+// ---------------------------------------------------------------------------
+
+export interface DeviceMetricItem {
+  metric_key: string;
+  display_name: string;
+  unit: string;
+  min_threshold: number | null;
+  max_threshold: number | null;
+  precision: number;
+  visible: boolean;
+  source: MetricSource;
+  sort_order: number;
+  is_builtin: boolean;
+  last_value: number | null;
+  last_seen_at: string | null;
+}
+
+export interface DeviceMetricListResponse {
+  device_id: string;
+  total: number;
+  builtin_count: number;
+  custom_count: number;
+  discovered_count: number;
+  items: DeviceMetricItem[];
+}
+
+export interface DeviceMetricCreateRequest {
+  metric_key: string;
+  display_name: string;
+  unit?: string;
+  min_threshold?: number | null;
+  max_threshold?: number | null;
+  precision?: number;
+  visible?: boolean;
+  sort_order?: number;
+}
+
+export interface DeviceMetricUpdateRequest {
+  display_name?: string | null;
+  unit?: string | null;
+  min_threshold?: number | null;
+  max_threshold?: number | null;
+  precision?: number | null;
+  visible?: boolean | null;
+  sort_order?: number | null;
+}
+
+export interface DeviceMetricDeleteResponse {
+  ok: true;
+  device_id: string;
+  deleted_metric_key: string;
 }

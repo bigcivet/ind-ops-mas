@@ -1,4 +1,4 @@
-import { useCallback, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import {
   Area,
@@ -10,42 +10,44 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ArrowRight, Radio } from "lucide-react";
+import { ArrowRight, Radio, SlidersHorizontal } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
 import { APPLE_SPRING } from "../lib/motion";
+import {
+  buildFallbackBuiltinMetrics,
+  clampPrecision,
+  compactTabUnit,
+  evaluateMetricThresholds,
+  formatThresholdRangeText,
+  readTelemetryMetricValue,
+} from "../lib/thingModel";
 import { cn, formatShortTime } from "../lib/utils";
-import type { DeviceItem, TelemetryPoint } from "../types/api";
+import type {
+  DeviceItem,
+  DeviceMetricItem,
+  TelemetryPoint,
+  UserRole,
+} from "../types/api";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
 
-type MetricKey = "temperature" | "vibration" | "current" | "rpm";
-
-interface MetricConfig {
-  key: MetricKey;
-  label: string;
-  unit: string;
-  compactUnit: string;
-  threshold?: number;
-  decimals: number;
-  trendEpsilon: number;
-}
-
 interface TelemetryChartProps {
   device: DeviceItem;
   records: TelemetryPoint[];
+  metrics?: DeviceMetricItem[];
+  metricsLoadedForDevice?: string | null;
   loading: boolean;
   liveEnabled?: boolean;
+  userRole?: UserRole;
   onJumpToAssets?: () => void;
+  onOpenThingModel?: () => void;
 }
 
 interface ChartRow {
   ts: string;
   timeLabel: string;
-  temperature: number;
-  vibration: number;
-  current: number;
-  rpm: number;
+  activeValue: number | null;
   health_score: number;
   is_anomaly: boolean;
 }
@@ -57,27 +59,54 @@ function formatFinite(value: number | null | undefined, decimals: number): strin
   return value.toFixed(decimals);
 }
 
+function trendEpsilonForMetric(metricKey: string, decimals: number): number {
+  if (metricKey === "temperature" || metricKey === "current") return 0.05;
+  if (metricKey === "vibration") return 0.03;
+  if (metricKey === "rpm") return 2;
+  if (decimals >= 3) return 0.005;
+  if (decimals === 2) return 0.02;
+  if (decimals === 1) return 0.05;
+  return 0.5;
+}
+
+function computeNiceStep(roughStep: number): number {
+  if (!Number.isFinite(roughStep) || roughStep <= 0) return 1;
+  const exponent = Math.floor(Math.log10(roughStep));
+  const magnitude = 10 ** exponent;
+  const fraction = roughStep / magnitude;
+  if (fraction <= 1) return 1 * magnitude;
+  if (fraction <= 2) return 2 * magnitude;
+  if (fraction <= 5) return 5 * magnitude;
+  return 10 * magnitude;
+}
+
 /**
- * Compute a quantized, stable candidate Y-axis envelope for a metric so live
- * 2.5s ticks never jitter axis bounds or tick labels unless a value genuinely
- * breaches the latched envelope.
+ * Compute a quantized, stable candidate Y-axis envelope for any built-in or
+ * dynamic extension metric so live 2.5s ticks never jitter axis bounds or tick
+ * labels unless a value genuinely breaches the latched envelope.
  */
 function computeCandidateEnvelope(
-  metric: MetricKey,
+  metricKey: string,
   finiteVals: number[],
-  threshold?: number,
+  minThreshold: number | null,
+  maxThreshold: number | null,
 ): { domain: [number, number]; step: number } {
-  const dataMin = Math.min(...finiteVals);
-  const dataMax = Math.max(...finiteVals);
-  const rawMin = threshold !== undefined ? Math.min(dataMin, threshold) : dataMin;
-  const rawMax = threshold !== undefined ? Math.max(dataMax, threshold) : dataMax;
+  const anchors = [...finiteVals];
+  if (typeof minThreshold === "number" && Number.isFinite(minThreshold)) {
+    anchors.push(minThreshold);
+  }
+  if (typeof maxThreshold === "number" && Number.isFinite(maxThreshold)) {
+    anchors.push(maxThreshold);
+  }
+  const rawMin = Math.min(...anchors);
+  const rawMax = Math.max(...anchors);
 
-  if (metric === "temperature") {
+  if (metricKey === "temperature") {
     const step = 10;
     const lowAnchor =
-      threshold !== undefined ? Math.min(rawMin, threshold * 0.72) : rawMin;
+      maxThreshold !== null ? Math.min(rawMin, maxThreshold * 0.72) : rawMin;
     const highAnchor =
-      threshold !== undefined ? Math.max(rawMax, threshold * 1.22) : rawMax;
+      maxThreshold !== null ? Math.max(rawMax, maxThreshold * 1.22) : rawMax;
     const domainMin = Math.max(0, Math.floor((lowAnchor - 5) / step) * step);
     const domainMax = Math.max(
       domainMin + step * 3,
@@ -86,12 +115,12 @@ function computeCandidateEnvelope(
     return { domain: [domainMin, domainMax], step };
   }
 
-  if (metric === "vibration") {
+  if (metricKey === "vibration") {
     const step = 2;
     const lowAnchor =
-      threshold !== undefined ? Math.min(rawMin, threshold * 0.35) : rawMin;
+      maxThreshold !== null ? Math.min(rawMin, maxThreshold * 0.35) : rawMin;
     const highAnchor =
-      threshold !== undefined ? Math.max(rawMax, threshold * 1.32) : rawMax;
+      maxThreshold !== null ? Math.max(rawMax, maxThreshold * 1.32) : rawMax;
     const domainMin = Math.max(0, Math.floor((lowAnchor - 1) / step) * step);
     const domainMax = Math.max(
       domainMin + step * 3,
@@ -100,12 +129,12 @@ function computeCandidateEnvelope(
     return { domain: [domainMin, domainMax], step };
   }
 
-  if (metric === "current") {
+  if (metricKey === "current") {
     const step = 5;
     const lowAnchor =
-      threshold !== undefined ? Math.min(rawMin, threshold * 0.58) : rawMin;
+      maxThreshold !== null ? Math.min(rawMin, maxThreshold * 0.58) : rawMin;
     const highAnchor =
-      threshold !== undefined ? Math.max(rawMax, threshold * 1.22) : rawMax;
+      maxThreshold !== null ? Math.max(rawMax, maxThreshold * 1.22) : rawMax;
     const domainMin = Math.max(0, Math.floor((lowAnchor - 3) / step) * step);
     const domainMax = Math.max(
       domainMin + step * 3,
@@ -114,19 +143,34 @@ function computeCandidateEnvelope(
     return { domain: [domainMin, domainMax], step };
   }
 
-  // RPM: scale-aware regular step (handles idle 0 RPM up to 3000+ RPM cleanly)
-  if (rawMax <= 0) {
-    return { domain: [0, 200], step: 50 };
+  if (metricKey === "rpm") {
+    if (rawMax <= 0) {
+      return { domain: [0, 200], step: 50 };
+    }
+    const step = rawMax >= 2000 ? 200 : rawMax >= 600 ? 100 : 50;
+    const span = Math.max(rawMax - rawMin, step);
+    const pad = Math.max(step * 0.75, span * 0.25);
+    const domainMin = Math.max(0, Math.floor((rawMin - pad) / step) * step);
+    const domainMax = Math.max(
+      domainMin + step * 3,
+      Math.ceil((rawMax + pad) / step) * step,
+    );
+    return { domain: [domainMin, domainMax], step };
   }
-  const step = rawMax >= 2000 ? 200 : rawMax >= 600 ? 100 : 50;
-  const span = Math.max(rawMax - rawMin, step);
-  const pad = Math.max(step * 0.75, span * 0.25);
-  const domainMin = Math.max(0, Math.floor((rawMin - pad) / step) * step);
+
+  // Generic dynamic thing-model metric (supports arbitrary scales & negative values)
+  const rawSpan = rawMax - rawMin;
+  const baseScale = Math.max(rawSpan, Math.abs(rawMax) * 0.35, 1);
+  const step = computeNiceStep(baseScale / 4);
+  const pad = Math.max(step * 0.75, rawSpan * 0.22);
+  const allowNegative = rawMin < 0;
+  const unclampedMin = Math.floor((rawMin - pad) / step) * step;
+  const domainMin = allowNegative ? unclampedMin : Math.max(0, unclampedMin);
   const domainMax = Math.max(
     domainMin + step * 3,
     Math.ceil((rawMax + pad) / step) * step,
   );
-  return { domain: [domainMin, domainMax], step };
+  return { domain: [Number(domainMin.toFixed(4)), Number(domainMax.toFixed(4))], step };
 }
 
 function buildStableYTicks(min: number, max: number, baseStep: number): number[] {
@@ -163,20 +207,57 @@ function buildStableYTicks(min: number, max: number, baseStep: number): number[]
 interface CustomTooltipProps {
   active?: boolean;
   payload?: Array<{ payload: ChartRow }>;
-  activeConfig: MetricConfig;
+  activeMetric: DeviceMetricItem;
 }
 
-function TelemetryTooltip({ active, payload, activeConfig }: CustomTooltipProps) {
+function TelemetryTooltip({ active, payload, activeMetric }: CustomTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const point = payload[0].payload;
-  const val = point[activeConfig.key];
-  const hasVal = Number.isFinite(val);
-  const delta =
-    hasVal && activeConfig.threshold !== undefined ? val - activeConfig.threshold : null;
-  const isOver = delta !== null && delta > 0;
+  const val = point.activeValue;
+  const dec = clampPrecision(activeMetric.precision);
+  const evalResult = evaluateMetricThresholds(
+    val,
+    activeMetric.min_threshold,
+    activeMetric.max_threshold,
+  );
+  const hasVal = typeof val === "number" && Number.isFinite(val);
+
+  let statusLabel = "正常区间";
+  if (!hasVal) {
+    statusLabel = "未上报";
+  } else if (evalResult.overMax) {
+    statusLabel = "高于上限";
+  } else if (evalResult.belowMin) {
+    statusLabel = "低于下限";
+  } else if (!evalResult.hasThreshold) {
+    statusLabel = "参考读数";
+  }
+
+  let deltaLabel: string | null = null;
+  let deltaText: string | null = null;
+  if (hasVal) {
+    if (evalResult.overMax && activeMetric.max_threshold !== null) {
+      deltaLabel = "超出上限";
+      deltaText = `+${(val - activeMetric.max_threshold).toFixed(dec)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`;
+    } else if (evalResult.belowMin && activeMetric.min_threshold !== null) {
+      deltaLabel = "低于下限";
+      deltaText = `-${(activeMetric.min_threshold - val).toFixed(dec)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`;
+    } else if (activeMetric.max_threshold !== null && activeMetric.min_threshold === null) {
+      const diff = val - activeMetric.max_threshold;
+      deltaLabel = "距上限";
+      deltaText = `${diff > 0 ? "+" : ""}${diff.toFixed(dec)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`;
+    } else if (activeMetric.min_threshold !== null && activeMetric.max_threshold === null) {
+      const diff = val - activeMetric.min_threshold;
+      deltaLabel = "距下限";
+      deltaText = `${diff > 0 ? "+" : ""}${diff.toFixed(dec)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`;
+    } else if (activeMetric.min_threshold !== null && activeMetric.max_threshold !== null) {
+      deltaLabel = "额定区间";
+      deltaText = `${activeMetric.min_threshold.toFixed(dec)} – ${activeMetric.max_threshold.toFixed(dec)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`;
+    }
+  }
 
   return (
-    <div className="liquid-popover min-w-[172px] rounded-2xl px-3.5 py-2.5">
+    <div className="liquid-popover min-w-[184px] rounded-2xl px-3.5 py-2.5">
       <div className="flex items-center justify-between gap-3 border-b border-[var(--glass-hairline)] pb-1.5">
         <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
           {point.timeLabel}
@@ -185,36 +266,41 @@ function TelemetryTooltip({ active, payload, activeConfig }: CustomTooltipProps)
           <span
             className={cn(
               "h-1.5 w-1.5 rounded-full",
-              isOver ? "bg-rose-500/90 dark:bg-rose-400" : "bg-emerald-500/80",
+              evalResult.exceeded
+                ? "bg-rose-500/90 dark:bg-rose-400"
+                : hasVal
+                  ? "bg-emerald-500/80"
+                  : "bg-zinc-400/70",
             )}
           />
-          <span>{isOver ? "高于阈值" : "正常区间"}</span>
+          <span>{statusLabel}</span>
         </span>
       </div>
 
       <div className="mt-2 flex items-baseline justify-between gap-4">
-        <span className="text-xs text-[var(--text-muted)]">{activeConfig.label}</span>
+        <span className="text-xs text-[var(--text-muted)]">{activeMetric.display_name}</span>
         <span className="font-mono text-sm font-medium tabular-nums text-[var(--text-primary)]">
-          {formatFinite(val, activeConfig.decimals)}
-          <span className="ml-1 text-[11px] font-normal text-[var(--text-muted)]">
-            {activeConfig.unit}
-          </span>
+          {formatFinite(val, dec)}
+          {activeMetric.unit && (
+            <span className="ml-1 text-[11px] font-normal text-[var(--text-muted)]">
+              {activeMetric.unit}
+            </span>
+          )}
         </span>
       </div>
 
-      {delta !== null && (
+      {deltaLabel && deltaText && (
         <div className="mt-1 flex items-center justify-between gap-4 text-[11px]">
-          <span className="text-[var(--text-muted)]">距阈值</span>
+          <span className="text-[var(--text-muted)]">{deltaLabel}</span>
           <span
             className={cn(
               "font-mono tabular-nums",
-              isOver
+              evalResult.exceeded
                 ? "text-rose-600 dark:text-rose-400"
                 : "text-[var(--text-secondary)]",
             )}
           >
-            {delta > 0 ? "+" : ""}
-            {delta.toFixed(activeConfig.decimals)} {activeConfig.unit}
+            {deltaText}
           </span>
         </div>
       )}
@@ -231,132 +317,195 @@ interface TipDotProps {
 export function TelemetryChart({
   device,
   records,
+  metrics,
+  metricsLoadedForDevice,
   loading,
   liveEnabled = true,
+  userRole = "viewer",
   onJumpToAssets,
+  onOpenThingModel,
 }: TelemetryChartProps) {
   const { theme } = useTheme();
   const prefersReduced = useReducedMotion();
-  const [metric, setMetric] = useState<MetricKey>("temperature");
+  const [activeMetricKey, setActiveMetricKey] = useState<string>("temperature");
   const safeUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const envelopeCacheRef = useRef<Map<string, [number, number]>>(new Map());
+  const activeTabRef = useRef<HTMLButtonElement | null>(null);
 
-  const metrics: MetricConfig[] = useMemo(
-    () => [
-      {
-        key: "temperature",
-        label: "温度",
-        unit: "°C",
-        compactUnit: "°",
-        threshold: device.temp_threshold,
-        decimals: 1,
-        trendEpsilon: 0.05,
-      },
-      {
-        key: "vibration",
-        label: "振动",
-        unit: "mm/s",
-        compactUnit: "",
-        threshold: device.vibration_threshold,
-        decimals: 1,
-        trendEpsilon: 0.03,
-      },
-      {
-        key: "current",
-        label: "电流",
-        unit: "A",
-        compactUnit: "A",
-        threshold: device.current_threshold,
-        decimals: 1,
-        trendEpsilon: 0.05,
-      },
-      {
-        key: "rpm",
-        label: "转速",
-        unit: "RPM",
-        compactUnit: "",
-        decimals: 0,
-        trendEpsilon: 2,
-      },
-    ],
-    [device.current_threshold, device.temp_threshold, device.vibration_threshold],
+  const isMetricsReadyForDevice = metricsLoadedForDevice === device.device_id;
+
+  const effectiveMetrics = useMemo<DeviceMetricItem[]>(() => {
+    if (isMetricsReadyForDevice && metrics) {
+      return metrics;
+    }
+    if (metrics && metrics.length > 0 && metricsLoadedForDevice === undefined) {
+      return metrics;
+    }
+    return buildFallbackBuiltinMetrics(device);
+  }, [device, isMetricsReadyForDevice, metrics, metricsLoadedForDevice]);
+
+  const visibleMetrics = useMemo(
+    () => effectiveMetrics.filter((m) => m.visible),
+    [effectiveMetrics],
   );
 
-  const activeConfig = metrics.find((m) => m.key === metric) ?? metrics[0];
+  // Sync activeMetricKey only after metrics for this device have loaded, preserving
+  // the same key across devices when available and gracefully falling back otherwise.
+  useEffect(() => {
+    if (!isMetricsReadyForDevice) return;
+    if (visibleMetrics.length === 0) return;
+    if (!visibleMetrics.some((m) => m.metric_key === activeMetricKey)) {
+      setActiveMetricKey(visibleMetrics[0].metric_key);
+    }
+  }, [activeMetricKey, isMetricsReadyForDevice, visibleMetrics]);
 
-  const chartData: ChartRow[] = useMemo(() => {
+  const activeMetric: DeviceMetricItem | null = useMemo(() => {
+    if (visibleMetrics.length === 0) return null;
+    return (
+      visibleMetrics.find((m) => m.metric_key === activeMetricKey) ?? visibleMetrics[0]
+    );
+  }, [activeMetricKey, visibleMetrics]);
+
+  // Keep the active metric tab scrolled into view inside the horizontal scroller (e.g. mobile 390px)
+  useEffect(() => {
+    const el = activeTabRef.current;
+    if (!el || typeof el.scrollIntoView !== "function") return;
+    el.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      inline: "nearest",
+      block: "nearest",
+    });
+  }, [activeMetric?.metric_key, device.device_id, prefersReduced]);
+
+  const activeDecimals = clampPrecision(activeMetric?.precision ?? 1);
+
+  const sortedWindowedRecords = useMemo(() => {
     const sorted = [...records].sort((a, b) => {
       const diff = new Date(a.ts).getTime() - new Date(b.ts).getTime();
       if (diff !== 0) return diff;
       return (a.id ?? 0) - (b.id ?? 0);
     });
-    const windowed =
-      sorted.length > SLIDING_WINDOW_SIZE
-        ? sorted.slice(-SLIDING_WINDOW_SIZE)
-        : sorted;
-    return windowed.map((r) => ({
+    return sorted.length > SLIDING_WINDOW_SIZE
+      ? sorted.slice(-SLIDING_WINDOW_SIZE)
+      : sorted;
+  }, [records]);
+
+  const chartData: ChartRow[] = useMemo(() => {
+    const key = activeMetric?.metric_key ?? "temperature";
+    return sortedWindowedRecords.map((r) => ({
       ts: r.ts,
       timeLabel: formatShortTime(r.ts),
-      temperature: r.temperature,
-      vibration: r.vibration,
-      current: r.current,
-      rpm: r.rpm,
+      activeValue: readTelemetryMetricValue(r, key),
       health_score: r.health_score,
       is_anomaly: r.is_anomaly,
     }));
-  }, [records]);
+  }, [activeMetric?.metric_key, sortedWindowedRecords]);
 
-  const latestRow = chartData.length > 0 ? chartData[chartData.length - 1] : null;
+  // Prototype-safe latest finite value map for every visible metric tab
+  const latestTabValueByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of visibleMetrics) {
+      let found: number | null = null;
+      for (let i = sortedWindowedRecords.length - 1; i >= 0; i--) {
+        const v = readTelemetryMetricValue(sortedWindowedRecords[i], m.metric_key);
+        if (v !== null) {
+          found = v;
+          break;
+        }
+      }
+      if (found === null && typeof m.last_value === "number" && Number.isFinite(m.last_value)) {
+        found = m.last_value;
+      }
+      if (found !== null) {
+        map.set(m.metric_key, found);
+      }
+    }
+    return map;
+  }, [sortedWindowedRecords, visibleMetrics]);
 
   const stats = useMemo(() => {
-    if (chartData.length === 0) return null;
-    const finiteVals = chartData
-      .map((d) => d[activeConfig.key])
-      .filter((v): v is number => Number.isFinite(v));
-    if (finiteVals.length === 0) return null;
+    if (!activeMetric || chartData.length === 0) return null;
 
-    const latest = chartData[chartData.length - 1];
-    const prev = chartData.length >= 2 ? chartData[chartData.length - 2] : null;
-    const latestVal = latest[activeConfig.key];
-    const prevVal = prev ? prev[activeConfig.key] : null;
-    const trendDiff =
-      prevVal !== null && Number.isFinite(latestVal) && Number.isFinite(prevVal)
-        ? latestVal - prevVal
-        : null;
+    const finiteEntries: Array<{ idx: number; val: number; row: ChartRow }> = [];
+    for (let i = 0; i < chartData.length; i++) {
+      const val = chartData[i].activeValue;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        finiteEntries.push({ idx: i, val, row: chartData[i] });
+      }
+    }
+
+    const latestFrame = chartData[chartData.length - 1];
+    if (finiteEntries.length === 0) {
+      const fallbackVal =
+        typeof activeMetric.last_value === "number" && Number.isFinite(activeMetric.last_value)
+          ? activeMetric.last_value
+          : null;
+      const evalFallback = evaluateMetricThresholds(
+        fallbackVal,
+        activeMetric.min_threshold,
+        activeMetric.max_threshold,
+      );
+      return {
+        hasSeriesPoints: false,
+        latestTimeLabel: activeMetric.last_seen_at
+          ? formatShortTime(activeMetric.last_seen_at)
+          : latestFrame.timeLabel,
+        latestVal: fallbackVal,
+        lastFiniteIndex: -1,
+        trendDiff: null as number | null,
+        trendDirection: "flat" as "up" | "down" | "flat",
+        peak: null as number | null,
+        avg: null as number | null,
+        overMax: evalFallback.overMax,
+        belowMin: evalFallback.belowMin,
+        isExceeded: evalFallback.exceeded,
+        anyExceeded: evalFallback.exceeded,
+        domain: [0, 10] as [number, number],
+        yTicks: [0, 2.5, 5, 7.5, 10],
+      };
+    }
+
+    const finiteVals = finiteEntries.map((e) => e.val);
+    const lastEntry = finiteEntries[finiteEntries.length - 1];
+    const prevEntry =
+      finiteEntries.length >= 2 ? finiteEntries[finiteEntries.length - 2] : null;
+    const latestVal = lastEntry.val;
+    const trendDiff = prevEntry ? latestVal - prevEntry.val : null;
+    const eps = trendEpsilonForMetric(activeMetric.metric_key, activeDecimals);
     const trendDirection: "up" | "down" | "flat" =
-      trendDiff === null || Math.abs(trendDiff) <= activeConfig.trendEpsilon
+      trendDiff === null || Math.abs(trendDiff) <= eps
         ? "flat"
         : trendDiff > 0
           ? "up"
           : "down";
 
     const peak = Math.max(...finiteVals);
+    const trough = Math.min(...finiteVals);
     const avg = finiteVals.reduce((acc, v) => acc + v, 0) / finiteVals.length;
-    const delta =
-      activeConfig.threshold !== undefined && Number.isFinite(latestVal)
-        ? latestVal - activeConfig.threshold
-        : null;
-    const isOver = delta !== null && delta > 0;
-    const anyOver =
-      activeConfig.threshold !== undefined && peak > activeConfig.threshold;
+    const evalLatest = evaluateMetricThresholds(
+      latestVal,
+      activeMetric.min_threshold,
+      activeMetric.max_threshold,
+    );
+    const anyOverMax =
+      activeMetric.max_threshold !== null && peak > activeMetric.max_threshold;
+    const anyBelowMin =
+      activeMetric.min_threshold !== null && trough < activeMetric.min_threshold;
+    const anyExceeded = anyOverMax || anyBelowMin;
 
     const { domain: candidateDomain, step } = computeCandidateEnvelope(
-      activeConfig.key,
+      activeMetric.metric_key,
       finiteVals,
-      activeConfig.threshold,
+      activeMetric.min_threshold,
+      activeMetric.max_threshold,
     );
-    const cacheKey = `${device.device_id}:${activeConfig.key}`;
+    const cacheKey = `${device.device_id}:${activeMetric.metric_key}:${activeMetric.min_threshold ?? "n"}:${activeMetric.max_threshold ?? "n"}`;
     const latched = envelopeCacheRef.current.get(cacheKey);
-    const dataMin = Math.min(...finiteVals);
-    const dataMax = Math.max(...finiteVals);
-    const requiredMin =
-      activeConfig.threshold !== undefined
-        ? Math.min(dataMin, activeConfig.threshold)
-        : dataMin;
-    const requiredMax =
-      activeConfig.threshold !== undefined
-        ? Math.max(dataMax, activeConfig.threshold)
-        : dataMax;
+    const anchors = [trough, peak];
+    if (activeMetric.min_threshold !== null) anchors.push(activeMetric.min_threshold);
+    if (activeMetric.max_threshold !== null) anchors.push(activeMetric.max_threshold);
+    const requiredMin = Math.min(...anchors);
+    const requiredMax = Math.max(...anchors);
 
     let lockedDomain: [number, number];
     if (!latched) {
@@ -377,28 +526,25 @@ export function TelemetryChart({
     const yTicks = buildStableYTicks(lockedDomain[0], lockedDomain[1], step);
 
     return {
-      latest,
+      hasSeriesPoints: true,
+      latestTimeLabel: lastEntry.row.timeLabel,
       latestVal,
+      lastFiniteIndex: lastEntry.idx,
       trendDiff,
       trendDirection,
       peak,
       avg,
-      delta,
-      isOver,
-      anyOver,
+      overMax: evalLatest.overMax,
+      belowMin: evalLatest.belowMin,
+      isExceeded: evalLatest.exceeded,
+      anyExceeded,
       domain: lockedDomain,
       yTicks,
     };
-  }, [
-    activeConfig.key,
-    activeConfig.threshold,
-    activeConfig.trendEpsilon,
-    chartData,
-    device.device_id,
-  ]);
+  }, [activeDecimals, activeMetric, chartData, device.device_id]);
 
-  // 95% monochrome architectural curve + 5% warm coral accent ONLY when over threshold
-  const strokeColor = stats?.anyOver
+  // 95% monochrome architectural curve + 5% warm coral accent ONLY when breaching threshold
+  const strokeColor = stats?.anyExceeded
     ? theme === "dark"
       ? "#fb7185"
       : "#e11d48"
@@ -406,7 +552,7 @@ export function TelemetryChart({
       ? "#e4e4e7"
       : "#1d1d1f";
 
-  const areaTopOpacity = stats?.anyOver
+  const areaTopOpacity = stats?.anyExceeded
     ? theme === "dark"
       ? 0.13
       : 0.085
@@ -417,8 +563,8 @@ export function TelemetryChart({
   const gridStroke = theme === "dark" ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.045)";
   const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
   const gradientId = `tel-grad-${safeUid}`;
-  const lastIndex = chartData.length - 1;
-  const tickerResetKey = `${device.device_id}:${activeConfig.key}`;
+  const lastFiniteIndex = stats?.lastFiniteIndex ?? -1;
+  const tickerResetKey = `${device.device_id}:${activeMetric?.metric_key ?? "none"}`;
 
   const xTicks = useMemo(() => {
     if (chartData.length <= 5) return chartData.map((d) => d.timeLabel);
@@ -440,7 +586,8 @@ export function TelemetryChart({
     (dotProps: TipDotProps) => {
       const { cx, cy, index } = dotProps;
       if (
-        index !== lastIndex ||
+        lastFiniteIndex < 0 ||
+        index !== lastFiniteIndex ||
         typeof cx !== "number" ||
         typeof cy !== "number" ||
         !Number.isFinite(cx) ||
@@ -473,7 +620,7 @@ export function TelemetryChart({
         </g>
       );
     },
-    [lastIndex, liveEnabled, prefersReduced, strokeColor, theme],
+    [lastFiniteIndex, liveEnabled, prefersReduced, strokeColor, theme],
   );
 
   const trendArrow =
@@ -484,44 +631,102 @@ export function TelemetryChart({
         : "—";
 
   const trendTitle =
-    stats && stats.trendDiff !== null
-      ? `较上一采样点 ${stats.trendDiff > 0 ? "+" : ""}${stats.trendDiff.toFixed(activeConfig.decimals)} ${activeConfig.unit}`
+    stats && stats.trendDiff !== null && activeMetric
+      ? `较上一采样点 ${stats.trendDiff > 0 ? "+" : ""}${stats.trendDiff.toFixed(activeDecimals)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`
       : "等待更多采样点计算趋势";
 
   const statusInlineText = useMemo(() => {
-    if (!stats) return null;
-    if (stats.isOver && stats.delta !== null) {
-      return `${trendArrow} 高于阈值 ${stats.delta.toFixed(activeConfig.decimals)}${activeConfig.unit}`;
+    if (!stats || !activeMetric) return null;
+    const unitSuffix = activeMetric.unit
+      ? activeMetric.unit === "°C" || activeMetric.unit === "%"
+        ? activeMetric.unit
+        : ` ${activeMetric.unit}`
+      : "";
+    if (stats.latestVal === null) {
+      return "等待上报采样";
     }
-    if (stats.delta !== null) {
-      return `${trendArrow} 低于阈值 ${Math.abs(stats.delta).toFixed(activeConfig.decimals)}${activeConfig.unit}`;
+    if (stats.overMax && activeMetric.max_threshold !== null) {
+      return `${trendArrow} 高于上限 ${(stats.latestVal - activeMetric.max_threshold).toFixed(activeDecimals)}${unitSuffix}`;
     }
-    return `${trendArrow} 实时参考曲线`;
-  }, [activeConfig.decimals, activeConfig.unit, stats, trendArrow]);
+    if (stats.belowMin && activeMetric.min_threshold !== null) {
+      return `${trendArrow} 低于下限 ${(activeMetric.min_threshold - stats.latestVal).toFixed(activeDecimals)}${unitSuffix}`;
+    }
+    if (activeMetric.min_threshold !== null && activeMetric.max_threshold !== null) {
+      return `${trendArrow} 位于额定区间`;
+    }
+    if (activeMetric.max_threshold !== null) {
+      return `${trendArrow} 低于上限 ${(activeMetric.max_threshold - stats.latestVal).toFixed(activeDecimals)}${unitSuffix}`;
+    }
+    if (activeMetric.min_threshold !== null) {
+      return `${trendArrow} 高于下限 ${(stats.latestVal - activeMetric.min_threshold).toFixed(activeDecimals)}${unitSuffix}`;
+    }
+    return activeMetric.source === "discovered"
+      ? `${trendArrow} 自动发现参考曲线`
+      : `${trendArrow} 实时参考曲线`;
+  }, [activeDecimals, activeMetric, stats, trendArrow]);
+
+  const thresholdRangeText = activeMetric
+    ? formatThresholdRangeText(
+        activeMetric.min_threshold,
+        activeMetric.max_threshold,
+        activeMetric.unit,
+        activeDecimals,
+      )
+    : null;
+
+  // Graceful fallback when an admin has hidden every metric on this device
+  if (isMetricsReadyForDevice && visibleMetrics.length === 0) {
+    return (
+      <div
+        data-metrics-all-hidden="true"
+        className="flex h-[360px] flex-col items-center justify-center gap-3 px-6 text-center"
+      >
+        <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+          <SlidersHorizontal className="h-4 w-4" />
+        </div>
+        <div className="space-y-1">
+          <p className="m-0 text-sm font-medium text-[var(--text-primary)]">
+            当前设备暂无可见监控指标
+          </p>
+          <p className="m-0 text-xs text-[var(--text-muted)]">
+            设备 <code className="font-mono">{device.device_id}</code> 的所有物模型指标已被设为隐藏，请重新开启至少一项展示指标。
+          </p>
+        </div>
+        {onOpenThingModel && (
+          <RippleButton variant="glass" size="xs" onClick={onOpenThingModel}>
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>{userRole === "admin" ? "配置物模型指标" : "查看物模型指标"}</span>
+          </RippleButton>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* Apple Stocks Hero Primary Reading + Frameless Inline Spec Strip */}
-      {stats ? (
+      {/* Apple Stocks Hero Primary Reading + Frameless Inline Spec Strip (0.000px jitter lock) */}
+      {stats && activeMetric ? (
         <div className="space-y-3" data-hero-telemetry="true">
-          <div className="flex min-h-[46px] sm:min-h-[50px] items-baseline justify-between gap-x-3 sm:gap-x-4">
+          <div className="flex h-[46px] sm:h-[50px] items-baseline justify-between gap-x-3 sm:gap-x-4">
             <div className="flex min-w-0 items-baseline gap-x-3 sm:gap-x-3.5 overflow-hidden">
               <div
                 data-hero-reading="true"
-                className="flex shrink-0 items-baseline whitespace-nowrap font-sans text-[40px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
+                className="flex h-[46px] sm:h-[48px] shrink-0 items-baseline whitespace-nowrap font-sans text-[40px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
               >
-                {Number.isFinite(stats.latestVal) ? (
+                {stats.latestVal !== null && Number.isFinite(stats.latestVal) ? (
                   <NumberTicker
                     value={stats.latestVal}
-                    decimals={activeConfig.decimals}
+                    decimals={activeDecimals}
                     resetKey={tickerResetKey}
                   />
                 ) : (
                   "—"
                 )}
-                <span className="ml-1.5 text-base font-normal tracking-normal text-[var(--text-muted)]">
-                  {activeConfig.unit}
-                </span>
+                {activeMetric.unit && (
+                  <span className="ml-1.5 text-base font-normal leading-none tracking-normal text-[var(--text-muted)]">
+                    {activeMetric.unit}
+                  </span>
+                )}
               </div>
 
               {statusInlineText && (
@@ -530,7 +735,7 @@ export function TelemetryChart({
                   data-trend-indicator={stats.trendDirection}
                   className={cn(
                     "min-w-0 truncate whitespace-nowrap text-[13px] leading-none font-medium tabular-nums",
-                    stats.isOver
+                    stats.isExceeded
                       ? "text-rose-600/90 dark:text-rose-400/95"
                       : "text-[var(--text-muted)]",
                   )}
@@ -541,30 +746,32 @@ export function TelemetryChart({
             </div>
 
             <span className="shrink-0 whitespace-nowrap font-mono text-[11px] leading-none tabular-nums text-[var(--text-muted)]">
-              更新于 {stats.latest.timeLabel}
+              更新于 {stats.latestTimeLabel}
             </span>
           </div>
 
-          {/* Borderless Apple Spec Strip (Zero vertical divider table boxes) */}
+          {/* Borderless Apple Spec Strip (Strict single-line height on sm+ for 0.000px shift) */}
           <div
             data-secondary-stats="true"
-            className="flex min-h-[20px] flex-wrap sm:flex-nowrap items-center gap-x-4 sm:gap-x-5 gap-y-1 text-xs leading-[20px]"
+            className="flex min-h-[20px] sm:h-[20px] flex-wrap sm:flex-nowrap items-center gap-x-3.5 sm:gap-x-5 gap-y-1 text-xs leading-[20px] overflow-hidden"
           >
             <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">峰值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
-                {Number.isFinite(stats.peak) ? (
+                {stats.peak !== null && Number.isFinite(stats.peak) ? (
                   <NumberTicker
                     value={stats.peak}
-                    decimals={activeConfig.decimals}
+                    decimals={activeDecimals}
                     resetKey={tickerResetKey}
                   />
                 ) : (
                   "—"
                 )}
-                <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
-                  {activeConfig.unit}
-                </span>
+                {activeMetric.unit && stats.peak !== null && (
+                  <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
+                    {activeMetric.unit}
+                  </span>
+                )}
               </span>
             </div>
 
@@ -573,128 +780,163 @@ export function TelemetryChart({
             <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">均值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
-                {Number.isFinite(stats.avg) ? (
+                {stats.avg !== null && Number.isFinite(stats.avg) ? (
                   <NumberTicker
                     value={stats.avg}
-                    decimals={activeConfig.decimals}
+                    decimals={activeDecimals}
                     resetKey={tickerResetKey}
                   />
                 ) : (
                   "—"
                 )}
-                <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
-                  {activeConfig.unit}
-                </span>
+                {activeMetric.unit && stats.avg !== null && (
+                  <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
+                    {activeMetric.unit}
+                  </span>
+                )}
               </span>
             </div>
 
             <span className="text-[var(--glass-border-strong)] select-none">·</span>
 
-            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
-              <span className="text-[var(--text-muted)]">额定阈值</span>
-              <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
-                {activeConfig.threshold !== undefined ? (
-                  <>
-                    <NumberTicker
-                      value={activeConfig.threshold}
-                      decimals={activeConfig.decimals}
-                      resetKey={tickerResetKey}
-                    />
-                    <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
-                      {activeConfig.unit}
-                    </span>
-                  </>
-                ) : (
-                  <span className="font-sans font-normal text-[var(--text-muted)]">
-                    参考曲线
-                  </span>
-                )}
-              </span>
+            <div className="inline-flex min-w-0 items-baseline gap-1.5 whitespace-nowrap">
+              <span className="shrink-0 text-[var(--text-muted)]">额定阈值</span>
+              {thresholdRangeText ? (
+                <span
+                  data-threshold-summary="true"
+                  className="font-mono font-medium tabular-nums text-[var(--text-secondary)]"
+                >
+                  {thresholdRangeText}
+                </span>
+              ) : (
+                <span
+                  data-threshold-summary="unset"
+                  className="inline-flex items-center gap-2 font-sans font-normal text-[var(--text-muted)]"
+                >
+                  <span>未设阈值</span>
+                  {userRole === "admin" && onOpenThingModel && (
+                    <button
+                      type="button"
+                      data-inline-config-metric-btn="true"
+                      onClick={onOpenThingModel}
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-600 dark:text-sky-400 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
+                    >
+                      <span>配置物模型指标</span>
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
           </div>
         </div>
       ) : (
         loading && (
           <div className="space-y-3">
-            <Skeleton className="h-11 w-48 rounded-xl" />
-            <Skeleton className="h-4 w-72 rounded-md" />
+            <Skeleton className="h-[46px] sm:h-[50px] w-48 rounded-xl" />
+            <Skeleton className="h-[20px] w-72 rounded-md" />
           </div>
         )
       )}
 
-      {/* Restrained Monochrome Apple Segmented Metric Control */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Restrained Monochrome Apple Single-Row Horizontally Scrollable Metric Tab Strip */}
+      <div className="min-w-0 max-w-full">
         <div
-          role="tablist"
-          aria-label="遥测维度切换"
-          className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl sm:rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+          data-metric-tab-scroller="true"
+          className="no-scrollbar max-w-full overflow-x-auto"
         >
-          {metrics.map((m) => {
-            const active = metric === m.key;
-            const previewVal = latestRow ? latestRow[m.key] : null;
-            const hasPreview =
-              typeof previewVal === "number" && Number.isFinite(previewVal);
-            const metricOver =
-              hasPreview && m.threshold !== undefined && previewVal > m.threshold;
+          <div
+            role="tablist"
+            aria-label="遥测维度切换"
+            className="inline-flex flex-nowrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5 whitespace-nowrap"
+          >
+            {visibleMetrics.map((m) => {
+              const active = activeMetric?.metric_key === m.metric_key;
+              const dec = clampPrecision(m.precision);
+              const previewVal = latestTabValueByKey.get(m.metric_key);
+              const hasPreview =
+                typeof previewVal === "number" && Number.isFinite(previewVal);
+              const evalTab = evaluateMetricThresholds(
+                previewVal,
+                m.min_threshold,
+                m.max_threshold,
+              );
+              const compactUnit = compactTabUnit(m.metric_key, m.unit);
+              const isDiscovered = m.source === "discovered";
 
-            return (
-              <button
-                key={m.key}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-metric-tab={m.key}
-                onClick={() => setMetric(m.key)}
-                className={cn(
-                  "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                  active
-                    ? "text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                )}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="monitor-metric-pill"
-                    transition={APPLE_SPRING}
-                    className="liquid-pill-active absolute inset-0 rounded-full"
-                  />
-                )}
-                <span className="relative z-10 inline-flex items-center gap-1.5">
-                  <span>{m.label}</span>
-                  {hasPreview && (
-                    <span
-                      className={cn(
-                        "font-mono text-[11px] tabular-nums transition-colors",
-                        active
-                          ? "text-[var(--text-secondary)]"
-                          : "text-[var(--text-muted)]/80",
-                      )}
-                    >
-                      {previewVal.toFixed(m.decimals)}
-                      {m.compactUnit}
-                    </span>
+              return (
+                <button
+                  key={m.metric_key}
+                  ref={active ? activeTabRef : undefined}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-metric-tab={m.metric_key}
+                  data-metric-source={m.source}
+                  title={
+                    isDiscovered
+                      ? `${m.display_name}（自动发现指标 · 可前往物模型纳管并配置阈值）`
+                      : m.display_name
+                  }
+                  onClick={() => setActiveMetricKey(m.metric_key)}
+                  className={cn(
+                    "relative inline-flex h-[28px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    active
+                      ? "text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                   )}
-                  {metricOver && (
-                    <span
-                      title={`${m.label}超过额定阈值`}
-                      className="h-1 w-1 shrink-0 rounded-full bg-rose-500/85 dark:bg-rose-400/90"
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="monitor-metric-pill"
+                      transition={APPLE_SPRING}
+                      className="liquid-pill-active absolute inset-0 rounded-full"
                     />
                   )}
-                </span>
-              </button>
-            );
-          })}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
+                    {isDiscovered && (
+                      <span
+                        data-metric-discovered-dot={m.metric_key}
+                        aria-label="自动发现指标"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/85 dark:bg-sky-400/90"
+                      />
+                    )}
+                    <span>{m.display_name}</span>
+                    {hasPreview && (
+                      <span
+                        className={cn(
+                          "font-mono text-[11px] tabular-nums transition-colors",
+                          active
+                            ? "text-[var(--text-secondary)]"
+                            : "text-[var(--text-muted)]/80",
+                        )}
+                      >
+                        {previewVal.toFixed(dec)}
+                        {compactUnit}
+                      </span>
+                    )}
+                    {evalTab.exceeded && (
+                      <span
+                        data-metric-exceeded-dot={m.metric_key}
+                        title={`${m.display_name}${evalTab.overMax ? "超过上限阈值" : "低于下限阈值"}`}
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500/90 dark:bg-rose-400/95"
+                      />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
-      {/* Airy Unobstructed Recharts AreaChart Canvas */}
+      {/* Airy Unobstructed Recharts AreaChart Canvas (Strict 296px height lock) */}
       <div>
         {loading ? (
-          <Skeleton className="h-[292px] w-full rounded-2xl" />
+          <Skeleton className="h-[296px] w-full rounded-2xl" />
         ) : chartData.length === 0 ? (
           <div
             data-telemetry-empty="true"
-            className="flex h-[288px] flex-col items-center justify-center gap-3 px-6 text-center"
+            className="flex h-[296px] flex-col items-center justify-center gap-3 px-6 text-center"
           >
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
               <Radio className="h-4 w-4" />
@@ -710,6 +952,31 @@ export function TelemetryChart({
             {onJumpToAssets && (
               <RippleButton variant="glass" size="xs" onClick={onJumpToAssets}>
                 <span>前往设备接入查看配置</span>
+                <ArrowRight className="h-3 w-3" />
+              </RippleButton>
+            )}
+          </div>
+        ) : !stats?.hasSeriesPoints && activeMetric ? (
+          <div
+            data-metric-no-points="true"
+            className="flex h-[296px] flex-col items-center justify-center gap-3 px-6 text-center"
+          >
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+              <Radio className="h-4 w-4" />
+            </div>
+            <div className="space-y-1">
+              <p className="m-0 text-sm font-medium text-[var(--text-primary)]">
+                指标「{activeMetric.display_name}」暂无遥测曲线数据
+              </p>
+              <p className="m-0 text-xs text-[var(--text-muted)]">
+                最近 {chartData.length} 帧遥测尚未上报字段{" "}
+                <code className="font-mono">{activeMetric.metric_key}</code>
+                ，推送包含该字段的 HTTP / MQTT 数据后将自动绘制曲线。
+              </p>
+            </div>
+            {onJumpToAssets && (
+              <RippleButton variant="glass" size="xs" onClick={onJumpToAssets}>
+                <span>前往设备接入推送测试帧</span>
                 <ArrowRight className="h-3 w-3" />
               </RippleButton>
             )}
@@ -747,42 +1014,72 @@ export function TelemetryChart({
                   tickLine={false}
                   axisLine={false}
                   width={48}
-                  tickFormatter={(v: number) =>
-                    formatFinite(v, activeConfig.decimals)
-                  }
+                  tickFormatter={(v: number) => formatFinite(v, activeDecimals)}
                 />
-                <Tooltip
-                  cursor={{
-                    stroke: theme === "dark" ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)",
-                    strokeWidth: 1,
-                    strokeDasharray: "3 3",
-                  }}
-                  content={<TelemetryTooltip activeConfig={activeConfig} />}
-                />
-                {activeConfig.threshold !== undefined && (
+                {activeMetric && (
+                  <Tooltip
+                    cursor={{
+                      stroke:
+                        theme === "dark" ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)",
+                      strokeWidth: 1,
+                      strokeDasharray: "3 3",
+                    }}
+                    content={<TelemetryTooltip activeMetric={activeMetric} />}
+                  />
+                )}
+                {activeMetric && activeMetric.max_threshold !== null && (
                   <ReferenceLine
-                    y={activeConfig.threshold}
+                    y={activeMetric.max_threshold}
                     stroke={
-                      stats?.anyOver
+                      stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.42)"
-                          : "rgba(225,29,72,0.38)"
+                          ? "rgba(251,113,133,0.44)"
+                          : "rgba(225,29,72,0.40)"
                         : theme === "dark"
-                          ? "rgba(255,255,255,0.16)"
-                          : "rgba(0,0,0,0.16)"
+                          ? "rgba(255,255,255,0.18)"
+                          : "rgba(0,0,0,0.18)"
                     }
                     strokeWidth={1}
                     strokeDasharray="4 4"
                     label={{
-                      value: `阈值 ${formatFinite(activeConfig.threshold, activeConfig.decimals)} ${activeConfig.unit}`,
+                      value: `${activeMetric.min_threshold !== null ? "上限" : "阈值"} ${formatFinite(activeMetric.max_threshold, activeDecimals)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`,
                       position: "insideTopRight",
-                      fill: stats?.anyOver
+                      fill: stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.82)"
-                          : "rgba(190,18,60,0.85)"
+                          ? "rgba(251,113,133,0.85)"
+                          : "rgba(190,18,60,0.88)"
                         : theme === "dark"
-                          ? "rgba(161,161,170,0.85)"
-                          : "rgba(82,82,91,0.85)",
+                          ? "rgba(161,161,170,0.88)"
+                          : "rgba(82,82,91,0.88)",
+                      fontSize: 10.5,
+                      fontWeight: 500,
+                    }}
+                  />
+                )}
+                {activeMetric && activeMetric.min_threshold !== null && (
+                  <ReferenceLine
+                    y={activeMetric.min_threshold}
+                    stroke={
+                      stats?.anyExceeded
+                        ? theme === "dark"
+                          ? "rgba(251,113,133,0.44)"
+                          : "rgba(225,29,72,0.40)"
+                        : theme === "dark"
+                          ? "rgba(56,189,248,0.34)"
+                          : "rgba(2,132,199,0.34)"
+                    }
+                    strokeWidth={1}
+                    strokeDasharray="4 4"
+                    label={{
+                      value: `下限 ${formatFinite(activeMetric.min_threshold, activeDecimals)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`,
+                      position: "insideBottomRight",
+                      fill: stats?.anyExceeded
+                        ? theme === "dark"
+                          ? "rgba(251,113,133,0.85)"
+                          : "rgba(190,18,60,0.88)"
+                        : theme === "dark"
+                          ? "rgba(125,211,252,0.88)"
+                          : "rgba(3,105,161,0.88)",
                       fontSize: 10.5,
                       fontWeight: 500,
                     }}
@@ -790,7 +1087,8 @@ export function TelemetryChart({
                 )}
                 <Area
                   type="monotone"
-                  dataKey={activeConfig.key}
+                  dataKey="activeValue"
+                  connectNulls={false}
                   stroke={strokeColor}
                   strokeWidth={1.75}
                   fill={`url(#${gradientId})`}

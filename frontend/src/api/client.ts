@@ -21,6 +21,11 @@ import type {
   DeviceDeleteResponse,
   DeviceItem,
   DeviceListResponse,
+  DeviceMetricCreateRequest,
+  DeviceMetricDeleteResponse,
+  DeviceMetricItem,
+  DeviceMetricListResponse,
+  DeviceMetricUpdateRequest,
   DeviceStatus,
   DeviceTelemetryResponse,
   DeviceTokenRotateResponse,
@@ -377,6 +382,64 @@ export const apiClient = {
     return requestJson<DeviceTelemetryResponse>(
       `/api/devices/${encodeURIComponent(deviceId)}/telemetry${suffix}`,
       { signal: params?.signal },
+    );
+  },
+
+  // -------------------------------------------------------------------------
+  // IIoT Custom Device Thing-Model Metrics (Dual-Track)
+  // -------------------------------------------------------------------------
+  getDeviceMetrics(
+    deviceId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceMetricListResponse> {
+    return requestJson<DeviceMetricListResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/metrics`,
+      { signal: options?.signal },
+    );
+  },
+
+  createDeviceMetric(
+    deviceId: string,
+    payload: DeviceMetricCreateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceMetricItem> {
+    return requestJson<DeviceMetricItem>(
+      `/api/devices/${encodeURIComponent(deviceId)}/metrics`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+    );
+  },
+
+  updateDeviceMetric(
+    deviceId: string,
+    metricKey: string,
+    payload: DeviceMetricUpdateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceMetricItem> {
+    return requestJson<DeviceMetricItem>(
+      `/api/devices/${encodeURIComponent(deviceId)}/metrics/${encodeURIComponent(metricKey)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+    );
+  },
+
+  deleteDeviceMetric(
+    deviceId: string,
+    metricKey: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceMetricDeleteResponse> {
+    return requestJson<DeviceMetricDeleteResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/metrics/${encodeURIComponent(metricKey)}`,
+      {
+        method: "DELETE",
+        signal: options?.signal,
+      },
     );
   },
 

@@ -194,6 +194,10 @@ export function App() {
     deviceId: string | null;
     seq: number;
   }>({ deviceId: null, seq: 0 });
+  const [assetsMetricsTarget, setAssetsMetricsTarget] = useState<{
+    deviceId: string | null;
+    seq: number;
+  }>({ deviceId: null, seq: 0 });
 
   // User Portal Menu state (0px layout shift)
   const [userMenuOpen, setUserMenuOpen] = useState<boolean>(false);
@@ -676,6 +680,7 @@ export function App() {
       setCollabDraft({ deviceId: "cnc-01", query: "" });
       setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
       setKnowledgeTarget({ deviceId: null, seq: 0 });
+      setAssetsMetricsTarget({ deviceId: null, seq: 0 });
       setActiveTab("home");
       setAuth((prev) => ({
         ...prev,
@@ -711,6 +716,14 @@ export function App() {
       }));
     }
     setActiveTab("knowledge");
+  };
+
+  const handleJumpToDeviceMetrics = (deviceId: string) => {
+    setAssetsMetricsTarget((prev) => ({
+      deviceId,
+      seq: prev.seq + 1,
+    }));
+    setActiveTab("assets");
   };
 
   const toasterNode = (
@@ -1589,6 +1602,7 @@ export function App() {
                 onJumpToMcp={() => setActiveTab("mcp")}
                 onJumpToAssets={() => setActiveTab("assets")}
                 onJumpToKnowledge={handleJumpToKnowledge}
+                onJumpToDeviceMetrics={handleJumpToDeviceMetrics}
               />
             )}
             {activeTab === "approvals" && (
@@ -1602,6 +1616,11 @@ export function App() {
             {activeTab === "assets" && (
               <AssetIngestView
                 userRole={effectiveRole}
+                initialMetricsDeviceId={assetsMetricsTarget.deviceId}
+                initialMetricsSeq={assetsMetricsTarget.seq}
+                onClearInitialMetricsDevice={() =>
+                  setAssetsMetricsTarget((prev) => ({ ...prev, deviceId: null }))
+                }
                 onJumpToMonitor={handleJumpToMonitor}
                 onJumpToKnowledge={handleJumpToKnowledge}
               />
