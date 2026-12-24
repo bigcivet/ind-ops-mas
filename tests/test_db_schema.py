@@ -84,7 +84,7 @@ def test_legacy_approval_table_rebuild_adds_archived_at_idempotently(tmp_path: P
                 tool_name VARCHAR(64) NOT NULL, payload_json TEXT NOT NULL,
                 summary TEXT NOT NULL, status VARCHAR(32) NOT NULL,
                 reviewer VARCHAR(64), review_comment TEXT,
-                created_at DATETIME NOT NULL, decided_at DATETIME,
+                created_at DATETIME NOT NULL, decided_at DATETIME, archived_at DATETIME,
                 CONSTRAINT ck_approval_requests_action_type CHECK (
                     action_type IN ('draft_workorder', 'request_status_change', 'request_shutdown_advice')
                 ),
@@ -98,10 +98,11 @@ def test_legacy_approval_table_rebuild_adds_archived_at_idempotently(tmp_path: P
         conn.execute(text("""
             INSERT INTO approval_requests
             (approval_id, run_id, action_type, target_id, caller_agent, tool_name, payload_json,
-             summary, status, reviewer, review_comment, created_at, decided_at)
+             summary, status, reviewer, review_comment, created_at, decided_at, archived_at)
             VALUES ('appr-legacy-001', NULL, 'draft_workorder', 'wo-legacy', 'ops', 'draft',
                     '{"keep":"<script>alert(1)</script>"}', 'legacy row', 'approved',
-                    'admin', 'kept', '2025-01-01T00:00:00', '2025-01-01T00:01:00')
+                    'admin', 'kept', '2025-01-01T00:00:00', '2025-01-01T00:01:00',
+                    '2025-01-02T03:04:05')
         """))
         conn.execute(text("DROP TABLE approval_requests_current"))
     engine.dispose()
@@ -114,7 +115,7 @@ def test_legacy_approval_table_rebuild_adds_archived_at_idempotently(tmp_path: P
         with migrated.connect() as conn:
             row = conn.execute(text("SELECT approval_id, status, archived_at, payload_json FROM approval_requests WHERE approval_id = 'appr-legacy-001'")).one()
             assert tuple(row) == (
-                "appr-legacy-001", "approved", None, '{"keep":"<script>alert(1)</script>"}'
+                "appr-legacy-001", "approved", "2025-01-02T03:04:05", '{"keep":"<script>alert(1)</script>"}'
             )
         migrated.dispose()
 
