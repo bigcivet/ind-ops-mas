@@ -295,8 +295,40 @@
 
 - **`POST /api/ingest/http/{device_id}`** 与 **MQTT 订阅入库** 共用同一管线：
   - HTTP 单帧请求体上限 **`64 KiB`（65536 字节）**，超限返回 `413 PAYLOAD_TOO_LARGE`；单帧扩展键总数上限 **`128` 键**，超限返回 `422 VALIDATION_ERROR`；
-  - 支持在 `extra` 对象或顶层未知键中携带任意合规有限数值指标（`int`/`float`，拒绝超大整数如 `10**310` 溢出与 `NaN`/`Inf` 返回 `422`，MQTT 核心字段同样严格拒绝 Python `bool`，自动过滤原型键 `__proto__`/`constructor`/`prototype` 与非法键名）；支持完整 4 核心字段、4 核心 + 扩展字段或纯自定义字段（空荷载或越界核心值仍返 `422`）；
+  - 支持在 `extra` 对象或顶层未知键中携带任意合规有限数值指标（`int`/`float`，拒绝超大整数如 `10**310` 溢出、`4300+` 位超长 JSON 整数如 `10**4500` 触发 CPython `int_max_str_digits` `ValueError` 与 `NaN`/`Inf`，HTTP 端统一干净返回 `422 VALIDATION_ERROR` 零 `500`，MQTT 端同样安全拦截并返回受控校验错误；MQTT 核心字段同样严格拒绝 Python `bool`，自动过滤原型键 `__proto__`/`constructor`/`prototype` 与非法键名）；支持完整 4 核心字段、4 核心 + 扩展字段或纯自定义字段（空荷载或越界核心值仍返 `422`）；
   - 未知合法键在 `BEGIN IMMEDIATE` 写锁保护与 `24` 指标上限内原子自动发现为 `source="discovered"`，超过上限静默忽略防 DoS 刷表且零 `500`；
   - 扩展指标配置 `min_threshold` / `max_threshold` 后，入库越限时自动扣减设备健康分、标记 `is_anomaly=true`，并在 `alerts` 表按 `(device_id, f"custom_{metric_key}")` 原地去重生成/更新含中文指标名、数值、单位与阈值的告警。
 - **`GET /api/devices/{device_id}/telemetry`** 与 **`telemetry-mcp.get_device_telemetry`**：每条 `TelemetryPoint` 完整返回已解析的 `extra: dict[str, float]`；
 - **`telemetry-mcp.detect_device_anomaly`**：同步评估并透出扩展指标越限发现（`findings`）与中文摘要，且对纯自定义扩展指标设备（核心占位全 0）不产生假阳性 `rpm_drop` 误报，同时完整保留真实停机/失速设备的 `critical rpm_drop` 检测。
+
+---
+
+## 9. 仅管理员只读审计日志接口规范（PR #23）
+
+> 面向底层只追加 `audit_logs` 表（具备 SQLite `BEFORE UPDATE / DELETE` 触发器防篡改保护）提供严格的只读、分页、多维筛选查询能力，并执行强制 RBAC 隔离与凭证二次脱敏兜底。
+
+### 9.1 接口定义与权限矩阵
+
+| 分组 | 方法 | 路径 | 角色要求 | 查询参数 → 响应体模型 |
+| --- | --- | --- | --- | --- |
+| 审计日志查询 | `GET` | `/api/audit-logs` | **`admin` 专属** | Query: `limit? (1..200, 默认 50)`, `offset? (0..100000, 默认 0)`, `server_name? (<=64)`, `tool_name? (<=128)`, `caller_agent? (<=64)`, `status? (<=32: success/error/blocked)`, `keyword? (<=128)` → `AuditLogListResponse` |
+
+- **RBAC 红线**：与 `GET /api/users` 权限规范完全一致——开启鉴权时未登录返回 `401 UNAUTHORIZED`，`operator` 与 `viewer` 调用返回 `403 FORBIDDEN`，仅 `admin`（或未开启鉴权的匿名兼容模式）允许访问。
+- **排序、分页与参数校验**：按 `created_at DESC, id DESC` 倒序返回，支持 `limit`（1..200）与 `offset`（0..100000）边界校验；`status` 严格采用 fail-closed 枚举校验（仅允许 `success` / `error` / `blocked`，忽略大小写与首尾空白，传入非法枚举值返 `422 VALIDATION_ERROR`）；所有字符串筛选参数（`server_name` / `tool_name` / `caller_agent` / `status` / `keyword`）均严格拒绝 `\x00` NUL 字节并返 `422 VALIDATION_ERROR`。
+
+### 9.2 响应模型与统计口径
+
+- `AuditLogItem`（严格只读，与 `AuditLog` ORM 真实列 1:1 映射衍生）：
+  - `id`、`trace_id`、`caller_agent`、`server_name`、`tool_name`、`args_summary`（脱敏后的 `arguments_json`）、`status`（`success` / `error` / `blocked`，由 `ok` 与 `error_message` 拦截特征确定性派生）、`result_summary`、`error_message`、`latency_ms`、`created_at`。
+- `AuditLogListResponse`：
+  - `items`: 当前页脱敏后的 `AuditLogItem` 列表；
+  - `total`: 符合当前全部过滤条件（含 `status`）的总条数；
+  - `limit` / `offset`: 回显分页参数；
+  - `available_servers`: 全表去重升序 `server_name` 列表（供前端筛选下拉使用）；
+  - `available_agents`: 全表去重升序 `caller_agent` 列表（供前端筛选下拉使用）；
+  - `status_counts`: `{"success": int, "error": int, "blocked": int}`，统计口径为**当前非 `status` 过滤条件（`server_name` / `tool_name` / `caller_agent` / `keyword`）命中的各状态记录数**（无过滤条件时等价于全表状态分布，便于前端状态筛选 Tab 展示实时角标）。
+
+### 9.3 安全防护约定
+
+- **零 SQL 注入子串检索**：`keyword` 对 `tool_name`、`arguments_json`（`args_summary`）、`error_message`、`caller_agent`、`server_name`、`trace_id` 做大小写不敏感子串过滤，严格使用 SQLAlchemy 参数化 `LIKE ... ESCAPE '\'` 并对 `%`、`_`、`\` 通配符转义。
+- **凭证二次脱敏兜底**：返回每条 `AuditLogItem` 前，对 `args_summary`、`result_summary`、`error_message` 强制经过 JSON 敏感键（支持含转义引号 `\"` 的字符串值）及 `redact_secret(...)` 全形态脱敏规则（覆盖 `Bearer <token>`、`Basic <base64>`、大小写 `sk-...`/`SK-...`、`indops_...`、URL 嵌入式凭证 `https://user:pass@host`、以及 `api_key`/`auth_token`/`ingest_token`/`password`/`token`/`X-Device-Token` 等键值/请求头形态），确保历史或未来任意审计日志绝不回显明文密钥或设备 Token。

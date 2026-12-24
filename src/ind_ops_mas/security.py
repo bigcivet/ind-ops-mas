@@ -32,7 +32,28 @@ _BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"\bBearer\s+[A-Za-z0-9._~+/=-]{4,}",
     flags=re.IGNORECASE,
 )
-_SK_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\bsk-[A-Za-z0-9_-]{4,}")
+_BASIC_AUTH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bBasic\s+[A-Za-z0-9+/=]{4,}",
+    flags=re.IGNORECASE,
+)
+_URL_EMBEDDED_CRED_RE: Final[re.Pattern[str]] = re.compile(
+    r"(https?://[^/\s:@]+:)([^@\s/]+)(@)",
+    flags=re.IGNORECASE,
+)
+_KV_SECRET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(\b(?:api_key|auth_token|ingest_token|access_token|refresh_token|password|"
+    r"password_hash|secret|secret_key|token|x-device-token)\s*[:=]\s*)"
+    r"(?!\[REDACTED\])([^\s,'\";&}\]]+)",
+    flags=re.IGNORECASE,
+)
+_SK_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bsk-[A-Za-z0-9_-]{4,}",
+    flags=re.IGNORECASE,
+)
+_INDOPS_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bindops_[A-Za-z0-9._~+/=-]{4,}",
+    flags=re.IGNORECASE,
+)
 _KEY_FILE_LOCK = threading.Lock()
 
 MAX_SAFE_HTTP_RESPONSE_BYTES: Final[int] = 1_048_576  # 1 MiB
@@ -153,6 +174,7 @@ ROLE_PERMISSIONS: Final[dict[UserRole, tuple[str, ...]]] = {
         "mcp:manage",
         "llm:manage",
         "users:manage",
+        "audit:read",
     ),
 }
 
@@ -396,8 +418,12 @@ def redact_secret(text: str, *secrets_to_mask: str | None) -> str:
         if token in sanitized:
             sanitized = sanitized.replace(token, "[REDACTED]")
 
+    sanitized = _URL_EMBEDDED_CRED_RE.sub(r"\1[REDACTED]\3", sanitized)
     sanitized = _BEARER_TOKEN_RE.sub("[REDACTED]", sanitized)
+    sanitized = _BASIC_AUTH_RE.sub("[REDACTED]", sanitized)
+    sanitized = _KV_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
     sanitized = _SK_KEY_RE.sub("[REDACTED]", sanitized)
+    sanitized = _INDOPS_TOKEN_RE.sub("[REDACTED]", sanitized)
     return sanitized
 
 

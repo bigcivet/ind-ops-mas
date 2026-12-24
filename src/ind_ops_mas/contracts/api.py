@@ -1268,6 +1268,45 @@ class DeviceMetricDeleteResponse(BaseModel):
     deleted_metric_key: str
 
 
+# ---------------------------------------------------------------------------
+# Admin-Only Read-Only Audit Logs Contracts (PR #23)
+# ---------------------------------------------------------------------------
+
+AuditLogStatus = Literal["success", "error", "blocked"]
+
+
+class AuditLogItem(BaseModel):
+    """Read-only sanitized audit log entry derived 1:1 from ``AuditLog`` ORM rows."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    id: int = Field(ge=1)
+    trace_id: str
+    caller_agent: str
+    server_name: str
+    tool_name: str
+    args_summary: str
+    status: AuditLogStatus
+    result_summary: str
+    error_message: str | None = None
+    latency_ms: float = Field(ge=0.0)
+    created_at: datetime
+
+
+class AuditLogListResponse(BaseModel):
+    """Response body for ``GET /api/audit-logs`` (admin-only read-only audit trail)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AuditLogItem] = Field(default_factory=list)
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0, le=100_000)
+    available_servers: list[str] = Field(default_factory=list)
+    available_agents: list[str] = Field(default_factory=list)
+    status_counts: dict[str, int] = Field(default_factory=dict)
+
+
 __all__ = [
     "API_ROUTES",
     "MAX_HTTP_TELEMETRY_BODY_BYTES",
@@ -1286,6 +1325,9 @@ __all__ = [
     "ApprovalDecisionResponse",
     "ApprovalItem",
     "ApprovalListResponse",
+    "AuditLogItem",
+    "AuditLogListResponse",
+    "AuditLogStatus",
     "AuthMeResponse",
     "CollaborationRequest",
     "CollaborationResponse",
