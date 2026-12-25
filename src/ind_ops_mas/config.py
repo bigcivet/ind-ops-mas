@@ -141,9 +141,33 @@ class Settings(BaseSettings):
         description="Filesystem path for the auto-generated local master encryption key.",
     )
 
-    # FastAPI server binding
+    # FastAPI server binding & reverse-proxy external URL trust boundary
     api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000, ge=1, le=65535)
+    public_base_url: str = Field(
+        default="",
+        description=(
+            "Explicit canonical public base URL (e.g. https://mas.aisort.cc.cd). "
+            "Takes highest priority over request host and reverse-proxy headers."
+        ),
+    )
+    trusted_proxy_hosts: str = Field(
+        default="127.0.0.1,::1,localhost",
+        description=(
+            "Comma-separated list of trusted reverse-proxy client hosts/IPs/CIDRs "
+            "allowed to supply X-Forwarded-Proto and X-Forwarded-Host."
+        ),
+    )
+
+    @property
+    def trusted_proxy_host_entries(self) -> tuple[str, ...]:
+        """Return normalized non-empty trusted proxy host/IP/CIDR entries."""
+        entries: list[str] = []
+        for raw in self.trusted_proxy_hosts.split(","):
+            cleaned = raw.strip().lower()
+            if cleaned:
+                entries.append(cleaned)
+        return tuple(entries)
 
     @property
     def has_llm_api_key(self) -> bool:

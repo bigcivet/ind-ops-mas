@@ -77,8 +77,12 @@ import type {
 
 export const AUTH_TOKEN_STORAGE_KEY = "ind_ops_auth_token";
 let memoryAuthToken: string | null = null;
+let storageWriteFailed = false;
 
 export function getAuthToken(): string | null {
+  if (storageWriteFailed) {
+    return memoryAuthToken;
+  }
   try {
     const raw = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
     const cleaned = raw && raw.trim() ? raw.trim() : null;
@@ -98,8 +102,14 @@ export function setAuthToken(token: string): void {
     } else {
       window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     }
+    storageWriteFailed = false;
   } catch {
-    // Ignore storage quota/privacy mode failures; memoryAuthToken preserves active session
+    storageWriteFailed = true;
+    try {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    } catch {
+      // Ignore secondary cleanup failure; memoryAuthToken remains authoritative
+    }
   }
 }
 
@@ -107,8 +117,9 @@ export function clearAuthToken(): void {
   memoryAuthToken = null;
   try {
     window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    storageWriteFailed = false;
   } catch {
-    // Ignore storage access failures cleanly
+    storageWriteFailed = true;
   }
 }
 
@@ -196,10 +207,10 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
 
   if (!response.ok) {
     if (response.status === 401 && !skipAuth && !suppressUnauthorizedEvent) {
-      // Only clear active token if it still matches the token sent by this request,
-      // preventing stale in-flight 401s from wiping a freshly switched account session.
+      // Strictly compare against the token originally sent by this request so an in-flight
+      // anonymous (sentToken === null) or previous-session 401 never wipes a freshly set token.
       const currentToken = getAuthToken();
-      if (!sentToken || currentToken === sentToken) {
+      if (currentToken === sentToken) {
         clearAuthToken();
         unauthorizedHandler?.();
       }

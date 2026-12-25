@@ -272,6 +272,23 @@ export function App() {
     current.abort();
   }, []);
 
+  const resetWorkspaceTransientState = useCallback(() => {
+    setUserMenuOpen(false);
+    setPlatformMenuOpen(false);
+    setMobileConfigOpen(false);
+    setLlmModalOpen(false);
+    setStatusOpen(false);
+    setPendingApprovals(0);
+    setHealth(null);
+    setHealthError(false);
+    setCollabDraft({ deviceId: "cnc-01", query: "" });
+    setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
+    setKnowledgeTarget({ deviceId: null, seq: 0 });
+    setAssetsMetricsTarget({ deviceId: null, seq: 0 });
+    setActiveTab("home");
+    setSessionGeneration((g) => g + 1);
+  }, []);
+
   // Bootstrap authentication state via GET /api/auth/me
   useEffect(() => {
     const controller = new AbortController();
@@ -341,27 +358,29 @@ export function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       const currentAuth = authRef.current;
+      const wasUnauthenticated = !currentAuth.authenticated && currentAuth.user === null;
       abortGlobalSync();
-      setUserMenuOpen(false);
-      setPlatformMenuOpen(false);
-      setMobileConfigOpen(false);
-      setLlmModalOpen(false);
-
-      if (!currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
-        return;
-      }
+      resetWorkspaceTransientState();
 
       if (!unauthorizedNotifiedRef.current) {
         unauthorizedNotifiedRef.current = true;
-        toast.warning("登录会话已过期或失效，请重新登录。");
+        toast.warning(
+          wasUnauthenticated
+            ? "服务端已开启强制鉴权，请登录后继续。"
+            : "登录会话已过期或失效，请重新登录。",
+        );
       }
 
-      setSessionGeneration((g) => g + 1);
-      setLoginNotice("登录会话已过期或失效，请重新登录。");
+      setLoginNotice(
+        wasUnauthenticated
+          ? "服务端已开启强制鉴权，请登录账号。"
+          : "登录会话已过期或失效，请重新登录。",
+      );
       setManualLoginOpen(true);
       setAuth((prev) => ({
         ...prev,
         checking: false,
+        authRequired: wasUnauthenticated ? true : prev.authRequired,
         authenticated: false,
         user: null,
         permissions: [],
@@ -370,7 +389,7 @@ export function App() {
     return () => {
       setUnauthorizedHandler(null);
     };
-  }, [abortGlobalSync]);
+  }, [abortGlobalSync, resetWorkspaceTransientState]);
 
   // Synchronize logout / account switch across browser tabs sharing localStorage
   useEffect(() => {
@@ -381,10 +400,6 @@ export function App() {
       }
       syncControllerRef.current?.abort();
       abortGlobalSync();
-      setUserMenuOpen(false);
-      setPlatformMenuOpen(false);
-      setMobileConfigOpen(false);
-      setLlmModalOpen(false);
 
       const currentAuth = authRef.current;
       const nextToken = event.newValue && event.newValue.trim() ? event.newValue.trim() : null;
@@ -392,9 +407,7 @@ export function App() {
         if (event.key === null && !currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
           return;
         }
-        setPendingApprovals(0);
-        setActiveTab("home");
-        setSessionGeneration((g) => g + 1);
+        resetWorkspaceTransientState();
         setLoginNotice("已在其他标签页退出登录，请重新登录。");
         setManualLoginOpen(true);
         setAuth((prev) => ({
@@ -412,12 +425,11 @@ export function App() {
       void (async () => {
         try {
           const me = await apiClient.getAuthMe({ signal: controller.signal });
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || getAuthToken() !== nextToken) return;
           unauthorizedNotifiedRef.current = false;
+          resetWorkspaceTransientState();
           setManualLoginOpen(false);
           setLoginNotice(null);
-          setActiveTab("home");
-          setSessionGeneration((g) => g + 1);
           setAuth({
             checking: false,
             authRequired: me.auth_required,
@@ -428,7 +440,10 @@ export function App() {
         } catch (err) {
           if (controller.signal.aborted || isAbortError(err)) return;
           if (err instanceof ApiClientError && err.status === 401) {
-            clearAuthToken();
+            if (getAuthToken() === nextToken) {
+              clearAuthToken();
+            }
+            resetWorkspaceTransientState();
             setLoginNotice("登录会话已过期或失效，请重新登录。");
             setManualLoginOpen(true);
             setAuth((prev) => ({
@@ -438,7 +453,19 @@ export function App() {
               user: null,
               permissions: [],
             }));
+            return;
           }
+          // Non-401 failure during cross-tab sync: never retain stale prior-role workspace view
+          resetWorkspaceTransientState();
+          setLoginNotice("跨标签页会话同步失败，请重新登录以确认当前身份。");
+          setManualLoginOpen(true);
+          setAuth((prev) => ({
+            ...prev,
+            checking: false,
+            authenticated: false,
+            user: null,
+            permissions: [],
+          }));
         }
       })();
     };
@@ -448,7 +475,7 @@ export function App() {
       syncControllerRef.current?.abort();
       window.removeEventListener("storage", handleStorageChange);
     };
-  }, [abortGlobalSync]);
+  }, [abortGlobalSync, resetWorkspaceTransientState]);
 
   const shouldShowLogin =
     !auth.checking && (manualLoginOpen || (auth.authRequired && !auth.authenticated));
@@ -746,15 +773,10 @@ export function App() {
 
   const handleLoginSuccess = (res: LoginResponse) => {
     unauthorizedNotifiedRef.current = false;
+    setLoggingOut(false);
+    resetWorkspaceTransientState();
     setManualLoginOpen(false);
     setLoginNotice(null);
-    setPendingApprovals(0);
-    setCollabDraft({ deviceId: "cnc-01", query: "" });
-    setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
-    setKnowledgeTarget({ deviceId: null, seq: 0 });
-    setAssetsMetricsTarget({ deviceId: null, seq: 0 });
-    setActiveTab("home");
-    setSessionGeneration((g) => g + 1);
     setAuth((prev) => ({
       checking: false,
       authRequired: prev.authRequired,
@@ -779,10 +801,10 @@ export function App() {
   const handleContinueAnonymous = () => {
     if (auth.authRequired) return;
     clearAuthToken();
+    abortGlobalSync();
+    resetWorkspaceTransientState();
     setManualLoginOpen(false);
     setLoginNotice(null);
-    setActiveTab("home");
-    setSessionGeneration((g) => g + 1);
     void apiClient
       .getAuthMe()
       .then((me) => {
@@ -793,58 +815,69 @@ export function App() {
           user: me.user,
           permissions: me.permissions,
         });
+        if (me.auth_required && !me.authenticated) {
+          abortGlobalSync();
+          resetWorkspaceTransientState();
+          setLoginNotice("服务端已开启强制鉴权，请登录账号。");
+          setManualLoginOpen(true);
+        }
       })
-      .catch(() => {
-        // Keep current anonymous state if probe fails
+      .catch((err) => {
+        if (err instanceof ApiClientError && err.status === 401) {
+          clearAuthToken();
+          abortGlobalSync();
+          resetWorkspaceTransientState();
+          setLoginNotice("服务端已开启强制鉴权，请登录账号。");
+          setManualLoginOpen(true);
+          setAuth({
+            checking: false,
+            authRequired: true,
+            authenticated: false,
+            user: null,
+            permissions: [],
+          });
+        }
       });
   };
 
-  const handleLogout = async (options?: { switchAccount?: boolean }) => {
+  const handleLogout = (options?: { switchAccount?: boolean }) => {
     if (loggingOut) return;
     const switchAccount = Boolean(options?.switchAccount);
-    const tokenToRevoke = getAuthToken();
+    const previousToken = getAuthToken();
 
+    // Immediately clear local session, abort polling, reset workspace, and transition to LoginView
+    // synchronously so child views unmount before the async server revocation round-trip.
     setLoggingOut(true);
-    // Clear local credentials and abort background polling immediately to avoid races
     clearAuthToken();
     abortGlobalSync();
-    setUserMenuOpen(false);
-    setPlatformMenuOpen(false);
-    setMobileConfigOpen(false);
-    setLlmModalOpen(false);
+    unauthorizedNotifiedRef.current = false;
+    resetWorkspaceTransientState();
+    setAuth((prev) => ({
+      ...prev,
+      checking: false,
+      authenticated: false,
+      user: null,
+      permissions: [],
+    }));
+    setLoginNotice(
+      switchAccount
+        ? "已退出当前账号，请选择或输入新账号登录。"
+        : "已安全退出登录，可重新登录或切换其他角色账号。",
+    );
+    setManualLoginOpen(true);
+    toast.success(switchAccount ? "已退出当前账号，请登录新账号" : "已安全退出登录");
 
-    try {
-      if (tokenToRevoke) {
-        await apiClient.logout(tokenToRevoke);
-      }
-    } catch {
-      // Clear local session regardless of network hiccup or already-revoked token
-    } finally {
-      unauthorizedNotifiedRef.current = false;
+    if (previousToken) {
+      void apiClient
+        .logout(previousToken)
+        .catch(() => {
+          // Local session is already cleared; ignore network hiccup or already-revoked token
+        })
+        .finally(() => {
+          setLoggingOut(false);
+        });
+    } else {
       setLoggingOut(false);
-      setPendingApprovals(0);
-      setHealth(null);
-      setHealthError(false);
-      setCollabDraft({ deviceId: "cnc-01", query: "" });
-      setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
-      setKnowledgeTarget({ deviceId: null, seq: 0 });
-      setAssetsMetricsTarget({ deviceId: null, seq: 0 });
-      setActiveTab("home");
-      setSessionGeneration((g) => g + 1);
-      setAuth((prev) => ({
-        ...prev,
-        checking: false,
-        authenticated: false,
-        user: null,
-        permissions: [],
-      }));
-      setLoginNotice(
-        switchAccount
-          ? "已退出当前账号，请选择或输入新账号登录。"
-          : "已安全退出登录，可重新登录或切换其他角色账号。",
-      );
-      setManualLoginOpen(true);
-      toast.success(switchAccount ? "已退出当前账号，请登录新账号" : "已安全退出登录");
     }
   };
 
@@ -1875,6 +1908,7 @@ export function App() {
 
       {effectiveRole === "admin" && (
         <LlmConfigModal
+          key={sessionGeneration}
           open={llmModalOpen}
           onOpenChange={setLlmModalOpen}
           onConfigUpdated={() => void refreshGlobalStatus({ force: true })}

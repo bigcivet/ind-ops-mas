@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import shlex
 import time
 import urllib.parse
@@ -135,26 +137,156 @@ def _device_to_item(dev: Device, *, latest_health_score: float | None = None) ->
     )
 
 
+_HOSTNAME_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
+
+
+def _validate_strict_host(raw_host: str) -> str | None:
+    """Validate a single Host / X-Forwarded-Host header value strictly (no multi-value/path/query/fragment)."""
+    if not raw_host:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_host):
+        return None
+    if any(bad in raw_host for bad in (",", "/", "\\", "?", "#", "@")):
+        return None
+    if raw_host.endswith(":"):
+        return None
+
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw_host}")
+    except ValueError:
+        return None
+
+    if (
+        parsed.scheme != "http"
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc != raw_host
+    ):
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and not raw_host.startswith("["):
+            return None
+        return raw_host
+
+    if len(hostname) > 253:
+        return None
+    labels = hostname.split(".")
+    if any(not _HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return raw_host
+
+
+def _normalize_public_base_url(raw_url: str) -> str | None:
+    """Validate and normalize an explicitly configured public_base_url."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        return None
+    valid_host = _validate_strict_host(parsed.netloc)
+    if valid_host is None:
+        return None
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{valid_host}{path}"
+
+
+def _is_trusted_proxy(request: Request, runtime: ApiRuntime) -> bool:
+    """Return True only when request.client.host matches configured trusted_proxy_hosts."""
+    client = request.client
+    if client is None or not client.host:
+        return False
+    client_host = client.host.strip().lower()
+    if not client_host:
+        return False
+
+    trusted_entries = runtime.settings.trusted_proxy_host_entries
+    if not trusted_entries:
+        return False
+
+    if client_host in trusted_entries:
+        return True
+
+    try:
+        client_ip = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    if isinstance(client_ip, ipaddress.IPv6Address) and client_ip.ipv4_mapped is not None:
+        client_ip = client_ip.ipv4_mapped
+
+    for entry in trusted_entries:
+        if "/" in entry:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if client_ip.version == net.version and client_ip in net:
+                return True
+        else:
+            try:
+                trusted_ip = ipaddress.ip_address(entry)
+            except ValueError:
+                continue
+            if isinstance(trusted_ip, ipaddress.IPv6Address) and trusted_ip.ipv4_mapped is not None:
+                trusted_ip = trusted_ip.ipv4_mapped
+            if client_ip == trusted_ip:
+                return True
+    return False
+
+
 def _resolve_external_base_url(request: Request, runtime: ApiRuntime) -> str:
-    """Resolve external base URL respecting safe reverse-proxy X-Forwarded-Proto/Host headers."""
+    """Resolve external base URL using public_base_url first, then trusted proxy headers."""
+    configured_public = _normalize_public_base_url(runtime.settings.public_base_url)
+    if configured_public is not None:
+        return configured_public
+
+    forwarded_proto = ""
+    forwarded_host: str | None = None
+    if _is_trusted_proxy(request, runtime):
+        raw_proto = request.headers.get("x-forwarded-proto", "").strip().lower()
+        if raw_proto in ("http", "https"):
+            forwarded_proto = raw_proto
+        raw_host = request.headers.get("x-forwarded-host", "")
+        forwarded_host = _validate_strict_host(raw_host)
+
     base_url = str(request.base_url).rstrip("/")
-    forwarded_proto_raw = request.headers.get("x-forwarded-proto", "")
-    forwarded_proto = forwarded_proto_raw.split(",", 1)[0].strip().lower()
-    if forwarded_proto not in ("http", "https"):
-        forwarded_proto = ""
-
-    forwarded_host_raw = request.headers.get("x-forwarded-host", "")
-    forwarded_host = forwarded_host_raw.split(",", 1)[0].strip()
-    if forwarded_host and any(ch in forwarded_host for ch in ("\r", "\n", " ", "/", "\\", "@")):
-        forwarded_host = ""
-
     if base_url and not base_url.startswith("http://testserver"):
         parsed = urllib.parse.urlsplit(base_url)
         scheme = forwarded_proto or parsed.scheme or "http"
         netloc = forwarded_host or parsed.netloc
         return f"{scheme}://{netloc}".rstrip("/")
 
-    if forwarded_host:
+    if forwarded_host is not None:
         scheme = forwarded_proto or "http"
         return f"{scheme}://{forwarded_host}".rstrip("/")
 

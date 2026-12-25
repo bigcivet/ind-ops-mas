@@ -62,8 +62,23 @@ def _append_vary_headers(headers: MutableHeaders, tokens: tuple[str, ...]) -> No
         headers["Vary"] = ", ".join(existing_items)
 
 
+def _is_sensitive_no_store_route(path: str, method: str) -> bool:
+    if path == "/api/auth" or path.startswith("/api/auth/"):
+        return True
+    if path == "/api/devices" and method == "POST":
+        return True
+    return path.startswith("/api/devices/") and path.endswith(("/connection", "/rotate-token"))
+
+
+def _apply_no_store_headers(headers: MutableHeaders) -> None:
+    headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    headers["Pragma"] = "no-cache"
+    headers["Expires"] = "0"
+    _append_vary_headers(headers, ("Authorization", "Cookie"))
+
+
 class _AuthNoStoreMiddleware:
-    """Enforce no-store caching on /api/auth/* responses and no-cache on SPA HTML shell."""
+    """Enforce no-store caching on auth/credential routes and no-cache on SPA HTML shell."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -74,20 +89,18 @@ class _AuthNoStoreMiddleware:
             return
 
         path = str(scope.get("path") or "")
-        is_auth_route = path == "/api/auth" or path.startswith("/api/auth/")
+        method = str(scope.get("method") or "GET").upper()
+        is_no_store_route = _is_sensitive_no_store_route(path, method)
         is_html_shell = path in ("/", "/index.html")
-        if not is_auth_route and not is_html_shell:
+        if not is_no_store_route and not is_html_shell:
             await self.app(scope, receive, send)
             return
 
         async def send_wrapper(message: Message) -> None:
             if message.get("type") == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                if is_auth_route:
-                    headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
-                    headers["Pragma"] = "no-cache"
-                    headers["Expires"] = "0"
-                    _append_vary_headers(headers, ("Authorization", "Cookie"))
+                if is_no_store_route:
+                    _apply_no_store_headers(headers)
                 elif is_html_shell:
                     content_type = headers.get("content-type", "").lower()
                     if content_type.startswith("text/html") and "cache-control" not in headers:
@@ -345,7 +358,7 @@ def create_app(
         )
 
     @application.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         exc_name = type(exc).__name__
         if exc_name == "McpServerDisabledError":
             server_name = getattr(exc, "server_name", None)
@@ -357,23 +370,27 @@ def create_app(
                 if server_name is not None
                 else None
             )
-            return _error_response(
+            resp = _error_response(
                 status_code=503,
                 error_code="MCP_SERVER_DISABLED",
                 message=str(exc) or "Dependent MCP server is currently disabled.",
                 detail=detail,
             )
-        if exc_name == "LlmUnavailableError":
-            return _error_response(
+        elif exc_name == "LlmUnavailableError":
+            resp = _error_response(
                 status_code=503,
                 error_code="LLM_UNAVAILABLE",
                 message=str(exc) or "LLM provider is unavailable and offline fallback is disabled.",
             )
-        return _error_response(
-            status_code=500,
-            error_code="INTERNAL_SERVER_ERROR",
-            message="An unexpected internal server error occurred.",
-        )
+        else:
+            resp = _error_response(
+                status_code=500,
+                error_code="INTERNAL_SERVER_ERROR",
+                message="An unexpected internal server error occurred.",
+            )
+        if _is_sensitive_no_store_route(request.url.path, request.method.upper()):
+            _apply_no_store_headers(MutableHeaders(raw=resp.raw_headers))
+        return resp
 
     application.include_router(router)
     application.include_router(extended_router)
