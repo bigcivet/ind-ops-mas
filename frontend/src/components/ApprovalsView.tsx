@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   AlertTriangle,
+  Archive,
+  ArrowLeft,
   BookOpen,
   Check,
   CheckCircle2,
@@ -11,6 +13,8 @@ import {
   Lock,
   Play,
   RefreshCw,
+  RotateCcw,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -52,6 +56,7 @@ interface ApprovalsViewProps {
 }
 
 type ApprovalsSection = "approvals" | "workorders";
+type ArchivedApprovalFilterKey = "all" | "approved" | "rejected";
 type WorkorderFilterKey = "approved" | "in_progress" | "resolved" | "all";
 
 const ACTION_META: Record<
@@ -432,6 +437,14 @@ interface PendingModalState {
   headline: string;
 }
 
+type ArchiveDialogAction = "archive" | "restore" | "delete";
+
+interface ArchiveDialogState {
+  item: ApprovalItem;
+  action: ArchiveDialogAction;
+  headline: string;
+}
+
 export function ApprovalsView({
   currentUser,
   userRole,
@@ -441,30 +454,43 @@ export function ApprovalsView({
   const prefersReduced = useReducedMotion();
   const cardSpotlight = useAppleSpotlight<HTMLElement>();
   const canDecide = userRole === "admin" || userRole === "operator";
+  const canManageArchive = userRole === "admin" && currentUser?.role === "admin";
   const boundReviewer = currentUser?.username ?? null;
 
   const [activeSection, setActiveSection] = useState<ApprovalsSection>("approvals");
-  const [allApprovals, setAllApprovals] = useState<ApprovalItem[]>([]);
+  const [activeApprovals, setActiveApprovals] = useState<ApprovalItem[]>([]);
+  const [archivedApprovals, setArchivedApprovals] = useState<ApprovalItem[]>([]);
   const [allWorkorders, setAllWorkorders] = useState<WorkorderItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
+  const [archivedStatusFilter, setArchivedStatusFilter] =
+    useState<ArchivedApprovalFilterKey>("all");
   const [showArchived, setShowArchived] = useState(false);
   const [woStatusFilter, setWoStatusFilter] = useState<WorkorderFilterKey>("all");
   const [defaultReviewer, setDefaultReviewer] = useState<string>(
     boundReviewer ?? "ops-engineer-01",
   );
   const [loading, setLoading] = useState<boolean>(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedDetails, setExpandedDetails] = useState<Set<string>>(() => new Set());
   const [expandedWoDetails, setExpandedWoDetails] = useState<Set<string>>(() => new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [shimmerId, setShimmerId] = useState<string | null>(null);
   const [startingIds, setStartingIds] = useState<Set<string>>(() => new Set());
+  const [busyArchiveIds, setBusyArchiveIds] = useState<Set<string>>(() => new Set());
 
+  const mountedRef = useRef<boolean>(true);
+  const canManageArchiveRef = useRef<boolean>(canManageArchive);
+  canManageArchiveRef.current = canManageArchive;
   const copyTimerRef = useRef<number | null>(null);
   const shimmerTimerRef = useRef<number | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const startingIdsRef = useRef<Set<string>>(new Set());
+  const busyArchiveIdsRef = useRef<Set<string>>(new Set());
+  const archiveAbortRef = useRef<AbortController | null>(null);
+  const archiveSubmittingRef = useRef<boolean>(false);
+  const archiveCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const startAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const completeAbortRef = useRef<AbortController | null>(null);
 
@@ -473,6 +499,10 @@ export function ApprovalsView({
   const [modalReviewer, setModalReviewer] = useState<string>("ops-engineer-01");
   const [modalComment, setModalComment] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
+
+  // Admin archive / restore / delete confirmation modal state
+  const [archiveDialog, setArchiveDialog] = useState<ArchiveDialogState | null>(null);
+  const [archiveSubmitting, setArchiveSubmitting] = useState<boolean>(false);
 
   // Workorder completion Apple Sheet modal state
   const [completeTarget, setCompleteTarget] = useState<WorkorderItem | null>(null);
@@ -485,21 +515,43 @@ export function ApprovalsView({
   const [completing, setCompleting] = useState<boolean>(false);
 
   useEffect(() => {
+    mountedRef.current = true;
     const startMap = startAbortMapRef.current;
     const startLock = startingIdsRef.current;
+    const archiveLock = busyArchiveIdsRef.current;
     return () => {
+      mountedRef.current = false;
       loadAbortRef.current?.abort();
       completeAbortRef.current?.abort();
       completeAbortRef.current = null;
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      archiveSubmittingRef.current = false;
       for (const ctrl of startMap.values()) {
         ctrl.abort();
       }
       startMap.clear();
       startLock.clear();
+      archiveLock.clear();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       if (shimmerTimerRef.current !== null) window.clearTimeout(shimmerTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!canManageArchive) {
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      busyArchiveIdsRef.current.clear();
+      setBusyArchiveIds(new Set());
+      archiveSubmittingRef.current = false;
+      setArchiveSubmitting(false);
+      setShowArchived(false);
+      setArchivedStatusFilter("all");
+      setArchivedApprovals([]);
+      setArchiveDialog(null);
+    }
+  }, [canManageArchive]);
 
   const triggerShimmer = useCallback((id: string) => {
     setShimmerId(id);
@@ -518,11 +570,15 @@ export function ApprovalsView({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [approvalsRes, workordersRes, devicesRes] = await Promise.allSettled([
-        apiClient.listApprovals(undefined, { signal: controller.signal }, showArchived),
-        apiClient.listWorkorders({ limit: 200, signal: controller.signal }),
-        apiClient.listDevices({ signal: controller.signal }),
-      ]);
+      const [approvalsRes, workordersRes, devicesRes, archivedRes] =
+        await Promise.allSettled([
+          apiClient.listApprovals(undefined, { signal: controller.signal }, false),
+          apiClient.listWorkorders({ limit: 200, signal: controller.signal }),
+          apiClient.listDevices({ signal: controller.signal }),
+          canManageArchive
+            ? apiClient.listApprovals(undefined, { signal: controller.signal }, true)
+            : Promise.resolve({ approvals: [], total: 0 }),
+        ]);
       if (controller.signal.aborted) return;
 
       if (approvalsRes.status === "rejected" && workordersRes.status === "rejected") {
@@ -530,13 +586,16 @@ export function ApprovalsView({
       }
 
       if (approvalsRes.status === "fulfilled") {
-        setAllApprovals(approvalsRes.value.approvals);
+        setActiveApprovals(approvalsRes.value.approvals);
       }
       if (workordersRes.status === "fulfilled") {
         setAllWorkorders(workordersRes.value.items);
       }
       if (devicesRes.status === "fulfilled") {
         setDevices(devicesRes.value.devices);
+      }
+      if (archivedRes.status === "fulfilled") {
+        setArchivedApprovals(canManageArchive ? archivedRes.value.approvals : []);
       }
 
       if (approvalsRes.status === "rejected" && !isAbortError(approvalsRes.reason)) {
@@ -550,6 +609,16 @@ export function ApprovalsView({
           workordersRes.reason instanceof ApiClientError
             ? `[${workordersRes.reason.errorCode}] ${workordersRes.reason.message}`
             : "加载维修工单失败";
+        setErrorMsg(msg);
+      } else if (
+        canManageArchive &&
+        archivedRes.status === "rejected" &&
+        !isAbortError(archivedRes.reason)
+      ) {
+        const msg =
+          archivedRes.reason instanceof ApiClientError
+            ? `[${archivedRes.reason.errorCode}] ${archivedRes.reason.message}`
+            : "加载已归档审批失败";
         setErrorMsg(msg);
       }
 
@@ -578,9 +647,13 @@ export function ApprovalsView({
       }
       if (!controller.signal.aborted) {
         setLoading(false);
+        setHasLoadedOnce(true);
       }
     }
-  }, [showArchived]);
+  }, [canManageArchive]);
+
+  const loadApprovalsRef = useRef(loadApprovals);
+  loadApprovalsRef.current = loadApprovals;
 
   useEffect(() => {
     void loadApprovals(false);
@@ -598,13 +671,23 @@ export function ApprovalsView({
     let pending = 0;
     let approved = 0;
     let rejected = 0;
-    for (const a of allApprovals) {
+    for (const a of activeApprovals) {
       if (a.status === "pending") pending++;
       else if (a.status === "approved") approved++;
       else if (a.status === "rejected") rejected++;
     }
-    return { pending, approved, rejected, all: allApprovals.length };
-  }, [allApprovals]);
+    return { pending, approved, rejected, all: activeApprovals.length };
+  }, [activeApprovals]);
+
+  const archivedCounts = useMemo(() => {
+    let approved = 0;
+    let rejected = 0;
+    for (const a of archivedApprovals) {
+      if (a.status === "approved") approved++;
+      else if (a.status === "rejected") rejected++;
+    }
+    return { approved, rejected, all: archivedApprovals.length };
+  }, [archivedApprovals]);
 
   const executableWorkorders = useMemo(
     () => allWorkorders.filter((wo) => EXECUTABLE_WORKORDER_STATUSES.has(wo.status)),
@@ -629,10 +712,22 @@ export function ApprovalsView({
     };
   }, [executableWorkorders]);
 
+  const isViewingArchived = canManageArchive && showArchived;
+
   const approvals = useMemo(() => {
-    if (statusFilter === "all") return allApprovals;
-    return allApprovals.filter((a) => a.status === statusFilter);
-  }, [allApprovals, statusFilter]);
+    if (isViewingArchived) {
+      if (archivedStatusFilter === "all") return archivedApprovals;
+      return archivedApprovals.filter((a) => a.status === archivedStatusFilter);
+    }
+    if (statusFilter === "all") return activeApprovals;
+    return activeApprovals.filter((a) => a.status === statusFilter);
+  }, [
+    activeApprovals,
+    archivedApprovals,
+    archivedStatusFilter,
+    isViewingArchived,
+    statusFilter,
+  ]);
 
   const visibleWorkorders = useMemo(() => {
     if (woStatusFilter === "all") return executableWorkorders;
@@ -857,6 +952,126 @@ export function ApprovalsView({
     }
   };
 
+  const openArchiveDialog = (
+    item: ApprovalItem,
+    action: ArchiveDialogAction,
+    headline: string,
+  ) => {
+    if (!canManageArchive || !canManageArchiveRef.current) {
+      toast.warning("仅已登录管理员可执行审批归档与清理操作。");
+      return;
+    }
+    if (archiveSubmitting || archiveSubmittingRef.current) {
+      return;
+    }
+    if (action === "archive" && item.status === "pending") {
+      toast.warning("待审批记录需先完成审批决策，暂不可归档。");
+      return;
+    }
+    if (action === "delete" && (item.status === "pending" || !item.archived_at)) {
+      toast.warning("仅已归档且已决策的审批记录可永久删除。");
+      return;
+    }
+    if (busyArchiveIdsRef.current.has(item.approval_id)) return;
+    setArchiveDialog({ item, action, headline });
+  };
+
+  const handleConfirmArchiveAction = async () => {
+    if (
+      !archiveDialog ||
+      archiveSubmitting ||
+      archiveSubmittingRef.current ||
+      !canManageArchiveRef.current
+    ) {
+      return;
+    }
+    const { item, action } = archiveDialog;
+    const id = item.approval_id;
+    if (busyArchiveIdsRef.current.has(id)) return;
+
+    archiveAbortRef.current?.abort();
+    const controller = new AbortController();
+    archiveAbortRef.current = controller;
+
+    archiveSubmittingRef.current = true;
+    busyArchiveIdsRef.current.add(id);
+    setBusyArchiveIds(new Set(busyArchiveIdsRef.current));
+    setArchiveSubmitting(true);
+
+    try {
+      if (action === "archive") {
+        await apiClient.archiveApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
+        toast.success(`审批单 ${id} 已归档`, {
+          description: "记录已移入「已归档」视图，可随时恢复。",
+        });
+      } else if (action === "restore") {
+        await apiClient.restoreApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
+        toast.success(`审批单 ${id} 已恢复`, {
+          description: "记录已重新回到当前审批列表。",
+        });
+      } else {
+        await apiClient.deleteApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
+        toast.success(`已永久删除审批记录 ${id}`, {
+          description: "对应只追加审计日志仍永久保留。",
+        });
+      }
+      setArchiveDialog(null);
+      await loadApprovalsRef.current(false);
+      if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+        return;
+      }
+      onApprovalsChanged();
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        !mountedRef.current ||
+        !canManageArchiveRef.current
+      ) {
+        return;
+      }
+      if (err instanceof ApiClientError && err.status === 409) {
+        setArchiveDialog(null);
+        toast.warning(`操作已拦截（409 Conflict · ${err.errorCode}）`, {
+          description: `${err.message}，队列已自动同步。`,
+        });
+        await loadApprovalsRef.current(false);
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
+        onApprovalsChanged();
+      } else if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        const label = action === "archive" ? "归档" : action === "restore" ? "恢复" : "删除";
+        toast.error(err instanceof Error ? err.message : `${label}失败`);
+      }
+    } finally {
+      if (archiveAbortRef.current === controller) {
+        archiveAbortRef.current = null;
+      }
+      busyArchiveIdsRef.current.delete(id);
+      if (archiveAbortRef.current === null) {
+        archiveSubmittingRef.current = false;
+      }
+      if (mountedRef.current && !controller.signal.aborted) {
+        setBusyArchiveIds(new Set(busyArchiveIdsRef.current));
+        if (archiveAbortRef.current === null) {
+          setArchiveSubmitting(false);
+        }
+      }
+    }
+  };
+
   const copyText = async (key: string, value: string, label: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -895,227 +1110,93 @@ export function ApprovalsView({
 
   return (
     <div className="mx-auto max-w-[780px] space-y-6">
-      {/* Frameless Editorial Header + Lightweight Secondary Section Switch (待审批 | 维修工单) */}
-      <header className="space-y-4 pt-1">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-              {activeSection === "approvals"
-                ? "HUMAN-IN-THE-LOOP"
-                : "WORKORDER EXECUTION CLOSURE"}
-            </div>
-            <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
-              人工审批
-            </h2>
-            <p className="m-0 text-[13px] text-[var(--text-muted)]">
-              {activeSection === "approvals"
-                ? "所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志"
-                : "已批准工单在此接单开工与完工闭环，支持设备复归、消警与一键沉淀专属 SOP"}
-            </p>
-          </div>
+      {/* Frameless Editorial Header + Role-Invariant Primary Section Switch (待审批 | 维修工单) */}
+      <header className="space-y-1.5 pt-1">
+        <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
+          {activeSection === "approvals"
+            ? "HUMAN-IN-THE-LOOP"
+            : "WORKORDER EXECUTION CLOSURE"}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+          <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
+            人工审批
+          </h2>
 
           <div
-            data-approvals-header-actions="true"
-            className="flex flex-wrap items-center justify-end gap-2"
+            role="tablist"
+            aria-label="审批与维修工单切换"
+            data-approvals-section-switch="true"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
           >
-            {/* Keep the section switch and archive action in one flex item so
-                switching sections cannot change how the header distributes them. */}
-            <div
-              role="tablist"
-              aria-label="审批与维修工单切换"
-              data-approvals-section-switch="true"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
-            >
-              {(
-                [
-                  {
-                    id: "approvals",
-                    label: "待审批",
-                    count: counts.pending,
-                    accent: counts.pending > 0,
-                  },
-                  {
-                    id: "workorders",
-                    label: "维修工单",
-                    count: woCounts.open,
-                    accent: woCounts.open > 0,
-                  },
-                ] as const
-              ).map((sec) => {
-                const active = activeSection === sec.id;
-                return (
-                  <button
-                    key={sec.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-approvals-section={sec.id}
-                    onClick={() => setActiveSection(sec.id)}
+            {(
+              [
+                {
+                  id: "approvals",
+                  label: "待审批",
+                  count: counts.pending,
+                  accent: counts.pending > 0,
+                },
+                {
+                  id: "workorders",
+                  label: "维修工单",
+                  count: woCounts.open,
+                  accent: woCounts.open > 0,
+                },
+              ] as const
+            ).map((sec) => {
+              const active = activeSection === sec.id;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-approvals-section={sec.id}
+                  onClick={() => {
+                    setActiveSection(sec.id);
+                    if (showArchived) {
+                      setShowArchived(false);
+                    }
+                  }}
+                  className={cn(
+                    "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    active
+                      ? "text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="approvals-section-pill"
+                      transition={APPLE_SPRING}
+                      aria-hidden="true"
+                      className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                    />
+                  )}
+                  <span className="relative z-10">{sec.label}</span>
+                  <span
+                    data-section-badge={sec.id}
                     className={cn(
-                      "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                      active
-                        ? "text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      "relative z-10 font-mono text-[10.5px] tabular-nums",
+                      sec.accent
+                        ? active
+                          ? "font-semibold text-[var(--text-primary)]"
+                          : "text-[var(--text-secondary)]"
+                        : "opacity-55",
                     )}
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="approvals-section-pill"
-                        transition={APPLE_SPRING}
-                        aria-hidden="true"
-                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                      />
-                    )}
-                    <span className="relative z-10">{sec.label}</span>
-                    <span
-                      data-section-badge={sec.id}
-                      className={cn(
-                        "relative z-10 font-mono text-[10.5px] tabular-nums",
-                        sec.accent
-                          ? active
-                            ? "font-semibold text-[var(--text-primary)]"
-                            : "text-[var(--text-secondary)]"
-                          : "opacity-55",
-                      )}
-                    >
-                      {sec.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {userRole === "admin" && (
-              <button
-                type="button"
-                data-approval-archive-toggle="true"
-                aria-hidden={activeSection !== "approvals"}
-                disabled={activeSection !== "approvals"}
-                onClick={() => setShowArchived((value) => !value)}
-                className={cn(
-                  "min-w-[7.5rem] rounded-full border border-[var(--glass-border)] px-3 py-1.5 text-center text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-                  activeSection !== "approvals" && "invisible pointer-events-none",
-                )}
-              >
-                {showArchived ? "查看当前审批" : "查看已归档"}
-              </button>
-            )}
+                    {sec.count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
-
-        {/* Sub-Filter Bar + Refresh */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-4">
-          {activeSection === "approvals" ? (
-            <div
-              role="tablist"
-              aria-label="审批状态筛选"
-              className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
-            >
-              {(
-                [
-                  { id: "pending", label: "待审批", count: counts.pending },
-                  { id: "approved", label: "已批准", count: counts.approved },
-                  { id: "rejected", label: "已拒绝", count: counts.rejected },
-                  { id: "all", label: "全部", count: counts.all },
-                ] as const
-              ).map((opt) => {
-                const active = statusFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-approval-filter={opt.id}
-                    onClick={() => setStatusFilter(opt.id)}
-                    className={cn(
-                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                      active
-                        ? "text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                    )}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="approval-filter-pill"
-                        transition={APPLE_SPRING}
-                        className="liquid-pill-active absolute inset-0 rounded-full"
-                      />
-                    )}
-                    <span className="relative z-10">{opt.label}</span>
-                    <span
-                      className={cn(
-                        "relative z-10 font-mono text-[10.5px] tabular-nums",
-                        active ? "text-[var(--text-secondary)]" : "opacity-65",
-                      )}
-                    >
-                      {opt.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div
-              role="tablist"
-              aria-label="维修工单状态筛选"
-              className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
-            >
-              {(
-                [
-                  { id: "approved", label: "待开工", count: woCounts.approved },
-                  { id: "in_progress", label: "维修中", count: woCounts.in_progress },
-                  { id: "resolved", label: "已完工", count: woCounts.resolved },
-                  { id: "all", label: "全部", count: woCounts.all },
-                ] as const
-              ).map((opt) => {
-                const active = woStatusFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-workorder-filter={opt.id}
-                    onClick={() => setWoStatusFilter(opt.id)}
-                    className={cn(
-                      "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                      active
-                        ? "text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                    )}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="workorder-filter-pill"
-                        transition={APPLE_SPRING}
-                        className="liquid-pill-active absolute inset-0 rounded-full"
-                      />
-                    )}
-                    <span className="relative z-10">{opt.label}</span>
-                    <span
-                      className={cn(
-                        "relative z-10 font-mono text-[10.5px] tabular-nums",
-                        active ? "text-[var(--text-secondary)]" : "opacity-65",
-                      )}
-                    >
-                      {opt.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          <button
-            type="button"
-            aria-label={activeSection === "approvals" ? "刷新审批队列" : "刷新维修工单"}
-            onClick={() => void loadApprovals(true)}
-            disabled={loading}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-          </button>
-        </div>
+        <p className="m-0 text-[13px] text-[var(--text-muted)]">
+          {activeSection === "approvals"
+            ? "所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志"
+            : "已批准工单在此接单开工与完工闭环，支持设备复归、消警与一键沉淀专属 SOP"}
+        </p>
       </header>
 
       {!canDecide && (
@@ -1143,8 +1224,184 @@ export function ApprovalsView({
 
       {/* SECTION 1: HITL Approvals Queue */}
       {activeSection === "approvals" && (
-        <>
-          {loading && allApprovals.length === 0 ? (
+        <div data-approvals-section-content="true" className="space-y-5">
+          {/* Secondary Approvals Toolbar: Status Filters + Admin Archive Chip + Refresh */}
+          <div
+            data-approvals-toolbar="true"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-4"
+          >
+            {isViewingArchived ? (
+              <div
+                role="tablist"
+                aria-label="已归档审批状态筛选"
+                className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl sm:rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                {(
+                  [
+                    { id: "all", label: "全部", count: archivedCounts.all },
+                    { id: "approved", label: "已批准", count: archivedCounts.approved },
+                    { id: "rejected", label: "已拒绝", count: archivedCounts.rejected },
+                  ] as const
+                ).map((opt) => {
+                  const active = archivedStatusFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-archived-approval-filter={opt.id}
+                      onClick={() => setArchivedStatusFilter(opt.id)}
+                      className={cn(
+                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="archived-approval-filter-pill"
+                          transition={APPLE_SPRING}
+                          className="liquid-pill-active absolute inset-0 rounded-full"
+                        />
+                      )}
+                      <span className="relative z-10">{opt.label}</span>
+                      <span
+                        className={cn(
+                          "relative z-10 font-mono text-[10.5px] tabular-nums",
+                          active ? "text-[var(--text-secondary)]" : "opacity-65",
+                        )}
+                      >
+                        {opt.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                role="tablist"
+                aria-label="审批状态筛选"
+                className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl sm:rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                {(
+                  [
+                    { id: "pending", label: "待审批", count: counts.pending },
+                    { id: "approved", label: "已批准", count: counts.approved },
+                    { id: "rejected", label: "已拒绝", count: counts.rejected },
+                    { id: "all", label: "全部", count: counts.all },
+                  ] as const
+                ).map((opt) => {
+                  const active = statusFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-approval-filter={opt.id}
+                      onClick={() => setStatusFilter(opt.id)}
+                      className={cn(
+                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="approval-filter-pill"
+                          transition={APPLE_SPRING}
+                          className="liquid-pill-active absolute inset-0 rounded-full"
+                        />
+                      )}
+                      <span className="relative z-10">{opt.label}</span>
+                      <span
+                        className={cn(
+                          "relative z-10 font-mono text-[10.5px] tabular-nums",
+                          active ? "text-[var(--text-secondary)]" : "opacity-65",
+                        )}
+                      >
+                        {opt.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="ml-auto flex items-center gap-2">
+              {canManageArchive && (
+                <button
+                  type="button"
+                  data-approval-archive-toggle="true"
+                  aria-pressed={isViewingArchived}
+                  onClick={() => setShowArchived((value) => !value)}
+                  className={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    isViewingArchived
+                      ? "liquid-pill-active border-[var(--glass-border-strong)] text-[var(--text-primary)]"
+                      : "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                  <span>已归档</span>
+                  <span
+                    data-approval-archived-count="true"
+                    className={cn(
+                      "font-mono text-[10.5px] tabular-nums",
+                      isViewingArchived ? "text-[var(--text-secondary)]" : "opacity-70",
+                    )}
+                  >
+                    {archivedCounts.all}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                aria-label="刷新审批队列"
+                onClick={() => void loadApprovals(true)}
+                disabled={loading}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+              </button>
+            </div>
+          </div>
+
+          {/* Admin-only Archived Mode Status Banner */}
+          {isViewingArchived && (
+            <div
+              data-approvals-archived-banner="true"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] px-4 py-2.5 text-xs"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span>已归档审批记录</span>
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                  共 {archivedCounts.all} 条
+                </span>
+                <span className="hidden sm:inline text-[var(--text-muted)]">
+                  · 仅管理员可见，支持恢复至当前列表或彻底删除（审计日志永久保留）
+                </span>
+              </div>
+              <button
+                type="button"
+                data-approval-archive-back="true"
+                onClick={() => setShowArchived(false)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              >
+                <ArrowLeft className="h-3 w-3 shrink-0" />
+                <span>返回当前审批</span>
+              </button>
+            </div>
+          )}
+
+          {!hasLoadedOnce && loading && approvals.length === 0 ? (
             <div className="space-y-4">
               <Skeleton className="h-[236px] rounded-[24px]" />
               <Skeleton className="h-[236px] rounded-[24px]" />
@@ -1155,388 +1412,539 @@ export function ApprovalsView({
               className="flex flex-col items-center justify-center py-20 text-center"
             >
               <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
-                <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
+                {isViewingArchived ? (
+                  <Archive className="h-5 w-5" strokeWidth={1.75} />
+                ) : (
+                  <CheckCircle2 className="h-5 w-5" strokeWidth={1.75} />
+                )}
               </div>
               <p className="mt-4 mb-0 text-[15px] font-medium tracking-tight text-[var(--text-primary)]">
-                {statusFilter === "pending"
-                  ? "当前无待授权操作"
-                  : "当前筛选下暂无审批记录"}
+                {isViewingArchived
+                  ? archivedStatusFilter === "all"
+                    ? "暂无已归档审批记录"
+                    : "当前筛选下暂无已归档记录"
+                  : statusFilter === "pending"
+                    ? "当前无待授权操作"
+                    : "当前筛选下暂无审批记录"}
               </p>
               <p className="mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
-                {statusFilter === "pending"
-                  ? "所有受控写指令均已闭环，高风险操作将在落库前自动拦截并呈递至此"
-                  : "可在「工作台」发起协同诊断以生成新的受控工单或停机建议"}
+                {isViewingArchived
+                  ? "已批准或已拒绝的审批记录归档后会收纳于此，可随时恢复至当前列表或彻底清理"
+                  : statusFilter === "pending"
+                    ? "所有受控写指令均已闭环，高风险操作将在落库前自动拦截并呈递至此"
+                    : "可在「工作台」发起协同诊断以生成新的受控工单或停机建议"}
               </p>
+              {isViewingArchived && (
+                <button
+                  type="button"
+                  onClick={() => setShowArchived(false)}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>返回当前审批</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-4">
               <AnimatePresence mode="popLayout" initial={false}>
                 {approvals.map((item, idx) => {
-              const isPending = item.status === "pending";
-              const safePayload = isPlainRecord(item.payload) ? item.payload : {};
-              const model = buildHumanApprovalModel(item, deviceNameById);
-              const isDetailOpen = expandedDetails.has(item.approval_id);
-              const showWave = shimmerId === item.approval_id;
-              const approvalCopyKey = `appr-${item.approval_id}`;
-              const targetCopyKey = `target-${item.approval_id}`;
-              const payloadCopyKey = `payload-${item.approval_id}`;
-              const payloadDisplayJson = JSON.stringify(safePayload, null, 2);
+                  const isPending = item.status === "pending";
+                  const safePayload = isPlainRecord(item.payload) ? item.payload : {};
+                  const model = buildHumanApprovalModel(item, deviceNameById);
+                  const isDetailOpen = expandedDetails.has(item.approval_id);
+                  const isArchiveBusy = busyArchiveIds.has(item.approval_id);
+                  const showWave = shimmerId === item.approval_id;
+                  const approvalCopyKey = `appr-${item.approval_id}`;
+                  const targetCopyKey = `target-${item.approval_id}`;
+                  const payloadCopyKey = `payload-${item.approval_id}`;
+                  const payloadDisplayJson = JSON.stringify(safePayload, null, 2);
 
-              return (
-                <motion.article
-                  key={item.approval_id}
-                  layout
-                  initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-                  animate={{
-                    opacity: 1,
-                    y: 0,
-                    transition: {
-                      duration: 0.24,
-                      delay: appleStaggerDelay(idx, 0.03),
-                      ease: APPLE_EASE,
-                    },
-                  }}
-                  exit={
-                    prefersReduced
-                      ? { opacity: 0, transition: { duration: 0.1, delay: 0 } }
-                      : {
-                          opacity: 0,
-                          scale: 0.985,
-                          y: -4,
-                          transition: {
-                            duration: 0.14,
-                            delay: 0,
-                            ease: APPLE_EASE_EXIT,
-                          },
-                        }
-                  }
-                  transition={{
-                    layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
-                  }}
-                  onPointerMove={cardSpotlight.onPointerMove}
-                  onPointerLeave={cardSpotlight.onPointerLeave}
-                  data-apple-surface="true"
-                  data-approval-card={item.approval_id}
-                  className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
-                >
-                  {/* Brief Iridescent Shimmer Wave on Approval Decision */}
-                  {showWave && (
-                    <div
-                      aria-hidden="true"
-                      className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
-                      style={{
-                        background:
-                          "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
-                        filter: "blur(16px)",
+                  return (
+                    <motion.article
+                      key={item.approval_id}
+                      layout
+                      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                      animate={{
+                        opacity: 1,
+                        y: 0,
+                        transition: {
+                          duration: 0.24,
+                          delay: appleStaggerDelay(idx, 0.03),
+                          ease: APPLE_EASE,
+                        },
                       }}
-                    />
-                  )}
-
-                  {/* Top Quiet Metadata Line (Single Dot + Pure Text Classification + Time) */}
-                  <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-                      <span
-                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", model.dotClass)}
-                      />
-                      <span className="font-medium">{model.metaLabel}</span>
-                    </div>
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                      {formatDateTime(item.created_at)}
-                    </span>
-                  </div>
-
-                  {/* Hero Natural Chinese Decision Headline */}
-                  <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
-                    {model.headline}
-                  </h3>
-
-                  {/* Clean Human-Readable Diagnostic Summary (2-3 Lines, Airy Leading) */}
-                  <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
-                    {model.summaryText}
-                  </p>
-
-                  {/* Quiet Execution Consequence Note */}
-                  <p className="relative z-10 mt-2 mb-0 text-xs text-[var(--text-muted)]">
-                    {model.consequenceNote}
-                  </p>
-
-                  {/* Frameless Apple Spec Key Facts Row (Zero Bordered Gray Boxes) */}
-                  <div
-                    data-approval-facts="true"
-                    className="relative z-10 mt-5 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs"
-                  >
-                    {model.facts.map((fact) => (
-                      <div key={fact.label} className="inline-flex items-baseline gap-1.5">
-                        <span className="text-[var(--text-muted)]">{fact.label}</span>
-                        <span
-                          className={cn(
-                            "font-medium",
-                            fact.tone === "accent"
-                              ? "text-rose-600/90 dark:text-rose-400"
-                              : "text-[var(--text-primary)]",
-                          )}
-                        >
-                          {fact.value}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* Single Collapsible Technical & Audit Details Drawer */}
-                  <AnimatePresence initial={false}>
-                    {isDetailOpen && (
-                      <motion.div
-                        data-approval-detail-panel={item.approval_id}
-                        initial={prefersReduced ? false : { opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: "auto" }}
-                        exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
-                        transition={{ duration: 0.2, ease: APPLE_EASE }}
-                        className="relative z-10 overflow-hidden"
-                      >
-                        <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4 space-y-3.5">
-                          <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--text-muted)]">审批编号</span>
-                              <button
-                                type="button"
-                                aria-label={`复制审批编号 ${item.approval_id}`}
-                                onClick={() =>
-                                  void copyText(
-                                    approvalCopyKey,
-                                    item.approval_id,
-                                    item.approval_id,
-                                  )
-                                }
-                                className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                              >
-                                <span className="truncate">{item.approval_id}</span>
-                                {copiedKey === approvalCopyKey ? (
-                                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
-                                ) : (
-                                  <Copy className="h-3 w-3 shrink-0 opacity-55" />
-                                )}
-                              </button>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--text-muted)]">目标编号</span>
-                              <button
-                                type="button"
-                                aria-label={`复制目标编号 ${item.target_id}`}
-                                onClick={() =>
-                                  void copyText(
-                                    targetCopyKey,
-                                    item.target_id,
-                                    item.target_id,
-                                  )
-                                }
-                                className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                              >
-                                <span className="truncate">{item.target_id}</span>
-                                {copiedKey === targetCopyKey ? (
-                                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
-                                ) : (
-                                  <Copy className="h-3 w-3 shrink-0 opacity-55" />
-                                )}
-                              </button>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--text-muted)]">受控工具</span>
-                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                {model.externalToolName ?? item.tool_name}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--text-muted)]">关联运行</span>
-                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                {item.run_id ?? "独立提交"}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[var(--text-muted)]">发起角色</span>
-                              <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                {item.caller_agent}
-                              </span>
-                            </div>
-
-                            {model.alertId && (
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[var(--text-muted)]">关联告警</span>
-                                <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                  {model.alertId}
-                                </span>
-                              </div>
-                            )}
-
-                            {model.externalServerName && (
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[var(--text-muted)]">外部服务</span>
-                                <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
-                                  {model.externalServerName}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-
-                          {model.externalArgsPreview && (
-                            <div className="font-mono text-[11px] leading-relaxed text-[var(--text-muted)]">
-                              调用参数：{model.externalArgsPreview}
-                            </div>
-                          )}
-
-                          <div className="overflow-hidden rounded-2xl bg-[var(--glass-code-bg)]">
-                            <div className="flex items-center justify-between border-b border-[var(--glass-hairline)] px-4 py-2">
-                              <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
-                                PAYLOAD JSON
-                              </span>
-                              <button
-                                type="button"
-                                aria-label="复制结构化载荷 JSON"
-                                onClick={() =>
-                                  void copyText(
-                                    payloadCopyKey,
-                                    JSON.stringify(safePayload, null, 2),
-                                    "载荷 JSON",
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
-                              >
-                                {copiedKey === payloadCopyKey ? (
-                                  <>
-                                    <Check className="h-3 w-3 text-emerald-500" />
-                                    <span>已复制</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3 w-3" />
-                                    <span>复制 JSON</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
-                            <pre className="m-0 max-h-64 overflow-y-auto whitespace-pre-wrap break-words p-4 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                              {payloadDisplayJson}
-                            </pre>
-                          </div>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Minimal Hairline Footer Bar */}
-                  <div className="relative z-10 mt-5 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
-                    <button
-                      type="button"
-                      aria-expanded={isDetailOpen}
-                      data-approval-detail-toggle={item.approval_id}
-                      onClick={() =>
-                        setExpandedDetails((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(item.approval_id)) {
-                            next.delete(item.approval_id);
-                          } else {
-                            next.add(item.approval_id);
-                          }
-                          return next;
-                        })
+                      exit={
+                        prefersReduced
+                          ? { opacity: 0, transition: { duration: 0.1, delay: 0 } }
+                          : {
+                              opacity: 0,
+                              scale: 0.985,
+                              y: -4,
+                              transition: {
+                                duration: 0.14,
+                                delay: 0,
+                                ease: APPLE_EASE_EXIT,
+                              },
+                            }
                       }
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer self-start sm:self-auto"
+                      transition={{
+                        layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
+                      }}
+                      onPointerMove={cardSpotlight.onPointerMove}
+                      onPointerLeave={cardSpotlight.onPointerLeave}
+                      data-apple-surface="true"
+                      data-approval-card={item.approval_id}
+                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
                     >
-                      <span>技术与审计详情</span>
-                      <ChevronDown
-                        className={cn(
-                          "h-3.5 w-3.5 transition-transform duration-150",
-                          isDetailOpen && "rotate-180",
-                        )}
-                      />
-                    </button>
-
-                    {userRole === "admin" && (
-                      <div className="flex items-center gap-2">
-                      <RippleButton variant="glass" size="sm" onClick={() => {
-                        const action = showArchived ? "恢复" : "归档";
-                        if (!window.confirm(`确认${action}审批单 ${item.approval_id}？`)) return;
-                        void (showArchived ? apiClient.restoreApproval(item.approval_id) : apiClient.archiveApproval(item.approval_id))
-                          .then(() => { toast.success(`审批单已${action}`); void loadApprovals(false); })
-                          .catch((err: unknown) => toast.error(err instanceof Error ? err.message : `${action}失败`));
-                      }}>
-                        {showArchived ? "恢复" : "归档"}
-                      </RippleButton>
-                      {showArchived && item.status !== "pending" && (
-                        <RippleButton variant="danger" size="sm" onClick={() => {
-                          if (!window.confirm(`将永久删除已归档审批单 ${item.approval_id} 及其审批队列记录。审计日志仍保留。此操作不可撤销，确认删除？`)) return;
-                          void apiClient.deleteApproval(item.approval_id)
-                            .then(() => { toast.success("审批记录已删除"); void loadApprovals(false); })
-                            .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "删除失败"));
-                        }}>删除</RippleButton>
+                      {/* Brief Iridescent Shimmer Wave on Approval Decision */}
+                      {showWave && (
+                        <div
+                          aria-hidden="true"
+                          className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
+                          style={{
+                            background:
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
+                            filter: "blur(16px)",
+                          }}
+                        />
                       )}
-                      </div>
-                    )}
 
-                    {isPending ? (
-                      <div className="flex w-full sm:w-auto items-center gap-2">
-                        <RippleButton
-                          variant="ghost"
-                          size="md"
-                          disabled={!canDecide}
-                          title={!canDecide ? "只读巡检视角无审批权限" : undefined}
-                          data-approval-reject-btn={item.approval_id}
-                          className="flex-1 sm:flex-initial h-9 px-4 text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-400"
-                          onClick={() =>
-                            openDecisionDialog(item, "rejected", model.headline)
-                          }
-                        >
-                          拒绝
-                        </RippleButton>
-                        <RippleButton
-                          variant="apple"
-                          size="md"
-                          disabled={!canDecide}
-                          title={!canDecide ? "只读巡检视角无审批权限" : undefined}
-                          data-approval-approve-btn={item.approval_id}
-                          className="flex-1 sm:flex-initial h-9 px-5 font-medium"
-                          onClick={() =>
-                            openDecisionDialog(item, "approved", model.headline)
-                          }
-                        >
-                          批准执行
-                        </RippleButton>
-                      </div>
-                    ) : (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
-                        <span>
-                          审批人{" "}
-                          <strong className="font-mono font-medium text-[var(--text-primary)]">
-                            {item.reviewer ?? "—"}
-                          </strong>
-                        </span>
-                        <span className="font-mono tabular-nums">
-                          {item.decided_at ? formatDateTime(item.decided_at) : "—"}
-                        </span>
-                        {item.review_comment && (
-                          <span className="truncate max-w-[220px] text-[var(--text-secondary)]">
-                            · {item.review_comment}
+                      {/* Top Quiet Metadata Line (Single Dot + Pure Text Classification + Time) */}
+                      <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                          <span
+                            className={cn("h-1.5 w-1.5 shrink-0 rounded-full", model.dotClass)}
+                          />
+                          <span className="font-medium">
+                            {model.metaLabel}
+                            {isViewingArchived ? " · 已归档" : ""}
                           </span>
-                        )}
+                        </div>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                          {formatDateTime(item.created_at)}
+                        </span>
                       </div>
-                    )}
-                  </div>
-                </motion.article>
-              );
-            })}
+
+                      {/* Hero Natural Chinese Decision Headline */}
+                      <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
+                        {model.headline}
+                      </h3>
+
+                      {/* Clean Human-Readable Diagnostic Summary (2-3 Lines, Airy Leading) */}
+                      <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
+                        {model.summaryText}
+                      </p>
+
+                      {/* Quiet Execution Consequence Note */}
+                      <p className="relative z-10 mt-2 mb-0 text-xs text-[var(--text-muted)]">
+                        {model.consequenceNote}
+                      </p>
+
+                      {/* Frameless Apple Spec Key Facts Row (Zero Bordered Gray Boxes) */}
+                      <div
+                        data-approval-facts="true"
+                        className="relative z-10 mt-5 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs"
+                      >
+                        {model.facts.map((fact) => (
+                          <div key={fact.label} className="inline-flex items-baseline gap-1.5">
+                            <span className="text-[var(--text-muted)]">{fact.label}</span>
+                            <span
+                              className={cn(
+                                "font-medium",
+                                fact.tone === "accent"
+                                  ? "text-rose-600/90 dark:text-rose-400"
+                                  : "text-[var(--text-primary)]",
+                              )}
+                            >
+                              {fact.value}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Quiet Decision & Archive Receipt Metadata (Decided Records Only) */}
+                      {!isPending && (
+                        <div
+                          data-approval-decision-meta={item.approval_id}
+                          className="relative z-10 mt-2.5 flex flex-wrap items-baseline gap-x-5 gap-y-1.5 text-xs text-[var(--text-muted)]"
+                        >
+                          <div className="inline-flex items-baseline gap-1.5">
+                            <span>审批人</span>
+                            <strong className="font-mono font-medium text-[var(--text-primary)]">
+                              {item.reviewer ?? "—"}
+                            </strong>
+                          </div>
+                          {item.decided_at && (
+                            <div className="inline-flex items-baseline gap-1.5">
+                              <span>审批时间</span>
+                              <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                                {formatDateTime(item.decided_at)}
+                              </span>
+                            </div>
+                          )}
+                          {isViewingArchived && item.archived_at && (
+                            <div className="inline-flex items-baseline gap-1.5">
+                              <span>归档时间</span>
+                              <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                                {formatDateTime(item.archived_at)}
+                              </span>
+                            </div>
+                          )}
+                          {item.review_comment && (
+                            <div className="inline-flex min-w-0 items-baseline gap-1.5">
+                              <span className="shrink-0">审批意见</span>
+                              <span className="break-words text-[var(--text-secondary)]">
+                                {item.review_comment}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Single Collapsible Technical & Audit Details Drawer */}
+                      <AnimatePresence initial={false}>
+                        {isDetailOpen && (
+                          <motion.div
+                            data-approval-detail-panel={item.approval_id}
+                            initial={prefersReduced ? false : { opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: "auto" }}
+                            exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
+                            transition={{ duration: 0.2, ease: APPLE_EASE }}
+                            className="relative z-10 overflow-hidden"
+                          >
+                            <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4 space-y-3.5">
+                              <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 text-xs sm:grid-cols-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">审批编号</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`复制审批编号 ${item.approval_id}`}
+                                    onClick={() =>
+                                      void copyText(
+                                        approvalCopyKey,
+                                        item.approval_id,
+                                        item.approval_id,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <span className="truncate">{item.approval_id}</span>
+                                    {copiedKey === approvalCopyKey ? (
+                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                    )}
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">目标编号</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`复制目标编号 ${item.target_id}`}
+                                    onClick={() =>
+                                      void copyText(
+                                        targetCopyKey,
+                                        item.target_id,
+                                        item.target_id,
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <span className="truncate">{item.target_id}</span>
+                                    {copiedKey === targetCopyKey ? (
+                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                    ) : (
+                                      <Copy className="h-3 w-3 shrink-0 opacity-55" />
+                                    )}
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">受控工具</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {model.externalToolName ?? item.tool_name}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">关联运行</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {item.run_id ?? "独立提交"}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[var(--text-muted)]">发起角色</span>
+                                  <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                    {item.caller_agent}
+                                  </span>
+                                </div>
+
+                                {model.alertId && (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[var(--text-muted)]">关联告警</span>
+                                    <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                      {model.alertId}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {model.externalServerName && (
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[var(--text-muted)]">外部服务</span>
+                                    <span className="truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
+                                      {model.externalServerName}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+
+                              {model.externalArgsPreview && (
+                                <div className="font-mono text-[11px] leading-relaxed text-[var(--text-muted)]">
+                                  调用参数：{model.externalArgsPreview}
+                                </div>
+                              )}
+
+                              <div className="overflow-hidden rounded-2xl bg-[var(--glass-code-bg)]">
+                                <div className="flex items-center justify-between border-b border-[var(--glass-hairline)] px-4 py-2">
+                                  <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+                                    PAYLOAD JSON
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label="复制结构化载荷 JSON"
+                                    onClick={() =>
+                                      void copyText(
+                                        payloadCopyKey,
+                                        JSON.stringify(safePayload, null, 2),
+                                        "载荷 JSON",
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    {copiedKey === payloadCopyKey ? (
+                                      <>
+                                        <Check className="h-3 w-3 text-emerald-500" />
+                                        <span>已复制</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="h-3 w-3" />
+                                        <span>复制 JSON</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                                <pre className="m-0 max-h-64 overflow-y-auto whitespace-pre-wrap break-words p-4 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                  {payloadDisplayJson}
+                                </pre>
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+
+                      {/* Clean 2-End Hairline Footer Bar: Left Details Toggle | Right Contextual Actions */}
+                      <div className="relative z-10 mt-5 flex flex-col gap-3 border-t border-[var(--glass-hairline)] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                        <button
+                          type="button"
+                          aria-expanded={isDetailOpen}
+                          data-approval-detail-toggle={item.approval_id}
+                          onClick={() =>
+                            setExpandedDetails((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.approval_id)) {
+                                next.delete(item.approval_id);
+                              } else {
+                                next.add(item.approval_id);
+                              }
+                              return next;
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer self-start sm:self-auto"
+                        >
+                          <span>技术与审计详情</span>
+                          <ChevronDown
+                            className={cn(
+                              "h-3.5 w-3.5 transition-transform duration-150",
+                              isDetailOpen && "rotate-180",
+                            )}
+                          />
+                        </button>
+
+                        {!isViewingArchived && isPending ? (
+                          <div className="flex w-full sm:w-auto items-center gap-2">
+                            <RippleButton
+                              variant="ghost"
+                              size="md"
+                              disabled={!canDecide}
+                              title={!canDecide ? "只读巡检视角无审批权限" : undefined}
+                              data-approval-reject-btn={item.approval_id}
+                              className="flex-1 sm:flex-initial h-9 px-4 text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-400"
+                              onClick={() =>
+                                openDecisionDialog(item, "rejected", model.headline)
+                              }
+                            >
+                              拒绝
+                            </RippleButton>
+                            <RippleButton
+                              variant="apple"
+                              size="md"
+                              disabled={!canDecide}
+                              title={!canDecide ? "只读巡检视角无审批权限" : undefined}
+                              data-approval-approve-btn={item.approval_id}
+                              className="flex-1 sm:flex-initial h-9 px-5 font-medium"
+                              onClick={() =>
+                                openDecisionDialog(item, "approved", model.headline)
+                              }
+                            >
+                              批准执行
+                            </RippleButton>
+                          </div>
+                        ) : canManageArchive && !isViewingArchived && !isPending ? (
+                          <div
+                            data-approval-admin-actions={item.approval_id}
+                            className="flex w-full sm:w-auto items-center justify-end gap-2"
+                          >
+                            <RippleButton
+                              variant="ghost"
+                              size="sm"
+                              disabled={isArchiveBusy || archiveSubmitting}
+                              data-approval-archive-btn={item.approval_id}
+                              className="h-8 border border-[var(--glass-border)] px-3 text-xs text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
+                              onClick={() =>
+                                openArchiveDialog(item, "archive", model.headline)
+                              }
+                            >
+                              {isArchiveBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Archive className="h-3.5 w-3.5" />
+                              )}
+                              <span>归档</span>
+                            </RippleButton>
+                          </div>
+                        ) : canManageArchive && isViewingArchived ? (
+                          <div
+                            data-approval-admin-actions={item.approval_id}
+                            className="flex w-full sm:w-auto items-center justify-end gap-2"
+                          >
+                            <RippleButton
+                              variant="glass"
+                              size="sm"
+                              disabled={isArchiveBusy || archiveSubmitting}
+                              data-approval-restore-btn={item.approval_id}
+                              className="flex-1 sm:flex-initial h-8 px-3.5 text-xs"
+                              onClick={() =>
+                                openArchiveDialog(item, "restore", model.headline)
+                              }
+                            >
+                              {isArchiveBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              )}
+                              <span>恢复</span>
+                            </RippleButton>
+                            {item.status !== "pending" && (
+                              <RippleButton
+                                variant="reject"
+                                size="sm"
+                                disabled={isArchiveBusy || archiveSubmitting}
+                                data-approval-delete-btn={item.approval_id}
+                                className="flex-1 sm:flex-initial h-8 px-3.5 text-xs text-rose-600/90 dark:text-rose-400 hover:bg-rose-500/10"
+                                onClick={() =>
+                                  openArchiveDialog(item, "delete", model.headline)
+                                }
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>删除</span>
+                              </RippleButton>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+                    </motion.article>
+                  );
+                })}
               </AnimatePresence>
             </div>
           )}
-        </>
+        </div>
       )}
 
       {/* SECTION 2: Maintenance Workorder Execution Closure Queue */}
       {activeSection === "workorders" && (
-        <div data-workorders-view="true">
-          {loading && allWorkorders.length === 0 ? (
+        <div data-workorders-view="true" className="space-y-5">
+          {/* Secondary Workorders Toolbar: Status Filters + Refresh */}
+          <div
+            data-workorders-toolbar="true"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--glass-hairline)] pb-4"
+          >
+            <div
+              role="tablist"
+              aria-label="维修工单状态筛选"
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-2xl sm:rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            >
+              {(
+                [
+                  { id: "approved", label: "待开工", count: woCounts.approved },
+                  { id: "in_progress", label: "维修中", count: woCounts.in_progress },
+                  { id: "resolved", label: "已完工", count: woCounts.resolved },
+                  { id: "all", label: "全部", count: woCounts.all },
+                ] as const
+              ).map((opt) => {
+                const active = woStatusFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-workorder-filter={opt.id}
+                    onClick={() => setWoStatusFilter(opt.id)}
+                    className={cn(
+                      "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      active
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="workorder-filter-pill"
+                        transition={APPLE_SPRING}
+                        className="liquid-pill-active absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
+                    <span
+                      className={cn(
+                        "relative z-10 font-mono text-[10.5px] tabular-nums",
+                        active ? "text-[var(--text-secondary)]" : "opacity-65",
+                      )}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              aria-label="刷新维修工单"
+              onClick={() => void loadApprovals(true)}
+              disabled={loading}
+              className="ml-auto flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+            </button>
+          </div>
+
+          {!hasLoadedOnce && loading && allWorkorders.length === 0 ? (
             <div className="space-y-4">
               <Skeleton className="h-[248px] rounded-[24px]" />
               <Skeleton className="h-[248px] rounded-[24px]" />
@@ -2351,6 +2759,108 @@ export function ApprovalsView({
                   disabled={submitting}
                   onClick={() => setModalState(null)}
                   className="w-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Admin-Only Apple Confirmation Dialog: Archive / Restore / Delete Approval */}
+      <Dialog
+        open={canManageArchive && archiveDialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !archiveSubmitting && !archiveSubmittingRef.current) {
+            setArchiveDialog(null);
+          }
+        }}
+      >
+        <DialogContent
+          data-approval-archive-dialog="true"
+          closeDisabled={archiveSubmitting}
+          onOpenAutoFocus={(event) => {
+            if (archiveDialog?.action === "delete") {
+              event.preventDefault();
+              archiveCancelBtnRef.current?.focus();
+            }
+          }}
+          className="max-w-[420px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-6 sm:p-7"
+        >
+          {archiveDialog && (
+            <div className="space-y-5">
+              <div className="flex flex-col items-center text-center">
+                <div
+                  className={cn(
+                    "flex h-11 w-11 items-center justify-center rounded-full",
+                    archiveDialog.action === "delete"
+                      ? "bg-rose-500/12 text-rose-500"
+                      : "bg-[var(--glass-pill-bg)] text-[var(--text-primary)]",
+                  )}
+                >
+                  {archiveDialog.action === "delete" ? (
+                    <AlertTriangle className="h-5 w-5" />
+                  ) : archiveDialog.action === "restore" ? (
+                    <RotateCcw className="h-5 w-5" />
+                  ) : (
+                    <Archive className="h-5 w-5" />
+                  )}
+                </div>
+                <DialogTitle className="mt-3.5 text-lg font-semibold">
+                  {archiveDialog.action === "archive"
+                    ? "确认归档审批记录"
+                    : archiveDialog.action === "restore"
+                      ? "确认恢复审批记录"
+                      : "确认永久删除审批记录"}
+                </DialogTitle>
+                <DialogDescription className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {archiveDialog.headline}
+                </DialogDescription>
+              </div>
+
+              <div className="space-y-2 border-y border-[var(--glass-hairline)] py-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                <p className="m-0">
+                  {archiveDialog.action === "archive"
+                    ? "归档后该记录将从当前审批列表收纳至管理员「已归档」视图，不影响只追加审计日志，随时可恢复。"
+                    : archiveDialog.action === "restore"
+                      ? "恢复后该记录将重新显示在当前审批列表中，操作将记入只追加审计日志。"
+                      : "将永久删除该已归档审批记录及其审批队列条目。只追加审计日志仍会永久保留。此操作不可撤销。"}
+                </p>
+                <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                  审批编号：{archiveDialog.item.approval_id}
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <RippleButton
+                  variant={archiveDialog.action === "delete" ? "danger" : "apple"}
+                  size="lg"
+                  data-approval-archive-confirm-btn="true"
+                  className="w-full font-semibold"
+                  onClick={() => void handleConfirmArchiveAction()}
+                  disabled={archiveSubmitting}
+                >
+                  {archiveSubmitting ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>处理中…</span>
+                    </>
+                  ) : archiveDialog.action === "archive" ? (
+                    <span>确认归档</span>
+                  ) : archiveDialog.action === "restore" ? (
+                    <span>确认恢复</span>
+                  ) : (
+                    <span>确认永久删除</span>
+                  )}
+                </RippleButton>
+                <button
+                  ref={archiveCancelBtnRef}
+                  type="button"
+                  data-approval-archive-cancel-btn="true"
+                  disabled={archiveSubmitting}
+                  onClick={() => setArchiveDialog(null)}
+                  className="w-full rounded-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
                   取消
                 </button>
