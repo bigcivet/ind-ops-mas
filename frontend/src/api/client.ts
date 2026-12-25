@@ -573,16 +573,34 @@ export const apiClient = {
     );
   },
 
-  archiveApproval(approvalId: string): Promise<ApprovalItem> {
-    return requestJson<ApprovalItem>(`/api/approvals/${encodeURIComponent(approvalId)}/archive`, { method: "POST" });
+  archiveApproval(
+    approvalId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ApprovalItem> {
+    return requestJson<ApprovalItem>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/archive`,
+      { method: "POST", signal: options?.signal },
+    );
   },
 
-  restoreApproval(approvalId: string): Promise<ApprovalItem> {
-    return requestJson<ApprovalItem>(`/api/approvals/${encodeURIComponent(approvalId)}/restore`, { method: "POST" });
+  restoreApproval(
+    approvalId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ApprovalItem> {
+    return requestJson<ApprovalItem>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/restore`,
+      { method: "POST", signal: options?.signal },
+    );
   },
 
-  deleteApproval(approvalId: string): Promise<{ approval_id: string; status: string }> {
-    return requestJson(`/api/approvals/${encodeURIComponent(approvalId)}`, { method: "DELETE" });
+  deleteApproval(
+    approvalId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ approval_id: string; status: string }> {
+    return requestJson(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+      method: "DELETE",
+      signal: options?.signal,
+    });
   },
 
   // -------------------------------------------------------------------------

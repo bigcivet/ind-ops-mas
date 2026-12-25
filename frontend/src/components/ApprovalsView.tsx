@@ -453,8 +453,8 @@ export function ApprovalsView({
 }: ApprovalsViewProps) {
   const prefersReduced = useReducedMotion();
   const cardSpotlight = useAppleSpotlight<HTMLElement>();
-  const isAdmin = userRole === "admin";
-  const canDecide = isAdmin || userRole === "operator";
+  const canDecide = userRole === "admin" || userRole === "operator";
+  const canManageArchive = userRole === "admin" && currentUser?.role === "admin";
   const boundReviewer = currentUser?.username ?? null;
 
   const [activeSection, setActiveSection] = useState<ApprovalsSection>("approvals");
@@ -480,11 +480,17 @@ export function ApprovalsView({
   const [startingIds, setStartingIds] = useState<Set<string>>(() => new Set());
   const [busyArchiveIds, setBusyArchiveIds] = useState<Set<string>>(() => new Set());
 
+  const mountedRef = useRef<boolean>(true);
+  const canManageArchiveRef = useRef<boolean>(canManageArchive);
+  canManageArchiveRef.current = canManageArchive;
   const copyTimerRef = useRef<number | null>(null);
   const shimmerTimerRef = useRef<number | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const startingIdsRef = useRef<Set<string>>(new Set());
   const busyArchiveIdsRef = useRef<Set<string>>(new Set());
+  const archiveAbortRef = useRef<AbortController | null>(null);
+  const archiveSubmittingRef = useRef<boolean>(false);
+  const archiveCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const startAbortMapRef = useRef<Map<string, AbortController>>(new Map());
   const completeAbortRef = useRef<AbortController | null>(null);
 
@@ -509,13 +515,18 @@ export function ApprovalsView({
   const [completing, setCompleting] = useState<boolean>(false);
 
   useEffect(() => {
+    mountedRef.current = true;
     const startMap = startAbortMapRef.current;
     const startLock = startingIdsRef.current;
     const archiveLock = busyArchiveIdsRef.current;
     return () => {
+      mountedRef.current = false;
       loadAbortRef.current?.abort();
       completeAbortRef.current?.abort();
       completeAbortRef.current = null;
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      archiveSubmittingRef.current = false;
       for (const ctrl of startMap.values()) {
         ctrl.abort();
       }
@@ -528,12 +539,19 @@ export function ApprovalsView({
   }, []);
 
   useEffect(() => {
-    if (!isAdmin) {
+    if (!canManageArchive) {
+      archiveAbortRef.current?.abort();
+      archiveAbortRef.current = null;
+      busyArchiveIdsRef.current.clear();
+      setBusyArchiveIds(new Set());
+      archiveSubmittingRef.current = false;
+      setArchiveSubmitting(false);
       setShowArchived(false);
+      setArchivedStatusFilter("all");
       setArchivedApprovals([]);
       setArchiveDialog(null);
     }
-  }, [isAdmin]);
+  }, [canManageArchive]);
 
   const triggerShimmer = useCallback((id: string) => {
     setShimmerId(id);
@@ -557,7 +575,7 @@ export function ApprovalsView({
           apiClient.listApprovals(undefined, { signal: controller.signal }, false),
           apiClient.listWorkorders({ limit: 200, signal: controller.signal }),
           apiClient.listDevices({ signal: controller.signal }),
-          isAdmin
+          canManageArchive
             ? apiClient.listApprovals(undefined, { signal: controller.signal }, true)
             : Promise.resolve({ approvals: [], total: 0 }),
         ]);
@@ -577,7 +595,7 @@ export function ApprovalsView({
         setDevices(devicesRes.value.devices);
       }
       if (archivedRes.status === "fulfilled") {
-        setArchivedApprovals(isAdmin ? archivedRes.value.approvals : []);
+        setArchivedApprovals(canManageArchive ? archivedRes.value.approvals : []);
       }
 
       if (approvalsRes.status === "rejected" && !isAbortError(approvalsRes.reason)) {
@@ -593,7 +611,7 @@ export function ApprovalsView({
             : "加载维修工单失败";
         setErrorMsg(msg);
       } else if (
-        isAdmin &&
+        canManageArchive &&
         archivedRes.status === "rejected" &&
         !isAbortError(archivedRes.reason)
       ) {
@@ -632,7 +650,10 @@ export function ApprovalsView({
         setHasLoadedOnce(true);
       }
     }
-  }, [isAdmin]);
+  }, [canManageArchive]);
+
+  const loadApprovalsRef = useRef(loadApprovals);
+  loadApprovalsRef.current = loadApprovals;
 
   useEffect(() => {
     void loadApprovals(false);
@@ -691,7 +712,7 @@ export function ApprovalsView({
     };
   }, [executableWorkorders]);
 
-  const isViewingArchived = isAdmin && showArchived;
+  const isViewingArchived = canManageArchive && showArchived;
 
   const approvals = useMemo(() => {
     if (isViewingArchived) {
@@ -936,8 +957,11 @@ export function ApprovalsView({
     action: ArchiveDialogAction,
     headline: string,
   ) => {
-    if (!isAdmin) {
-      toast.warning("仅管理员可执行审批归档与清理操作。");
+    if (!canManageArchive || !canManageArchiveRef.current) {
+      toast.warning("仅已登录管理员可执行审批归档与清理操作。");
+      return;
+    }
+    if (archiveSubmitting || archiveSubmittingRef.current) {
       return;
     }
     if (action === "archive" && item.status === "pending") {
@@ -953,42 +977,77 @@ export function ApprovalsView({
   };
 
   const handleConfirmArchiveAction = async () => {
-    if (!archiveDialog || archiveSubmitting || !isAdmin) return;
+    if (
+      !archiveDialog ||
+      archiveSubmitting ||
+      archiveSubmittingRef.current ||
+      !canManageArchiveRef.current
+    ) {
+      return;
+    }
     const { item, action } = archiveDialog;
     const id = item.approval_id;
     if (busyArchiveIdsRef.current.has(id)) return;
 
+    archiveAbortRef.current?.abort();
+    const controller = new AbortController();
+    archiveAbortRef.current = controller;
+
+    archiveSubmittingRef.current = true;
     busyArchiveIdsRef.current.add(id);
     setBusyArchiveIds(new Set(busyArchiveIdsRef.current));
     setArchiveSubmitting(true);
 
     try {
       if (action === "archive") {
-        await apiClient.archiveApproval(id);
+        await apiClient.archiveApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
         toast.success(`审批单 ${id} 已归档`, {
           description: "记录已移入「已归档」视图，可随时恢复。",
         });
       } else if (action === "restore") {
-        await apiClient.restoreApproval(id);
+        await apiClient.restoreApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
         toast.success(`审批单 ${id} 已恢复`, {
           description: "记录已重新回到当前审批列表。",
         });
       } else {
-        await apiClient.deleteApproval(id);
+        await apiClient.deleteApproval(id, { signal: controller.signal });
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
         toast.success(`已永久删除审批记录 ${id}`, {
           description: "对应只追加审计日志仍永久保留。",
         });
       }
       setArchiveDialog(null);
-      await loadApprovals(false);
+      await loadApprovalsRef.current(false);
+      if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+        return;
+      }
       onApprovalsChanged();
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        isAbortError(err) ||
+        !mountedRef.current ||
+        !canManageArchiveRef.current
+      ) {
+        return;
+      }
       if (err instanceof ApiClientError && err.status === 409) {
         setArchiveDialog(null);
         toast.warning(`操作已拦截（409 Conflict · ${err.errorCode}）`, {
           description: `${err.message}，队列已自动同步。`,
         });
-        await loadApprovals(false);
+        await loadApprovalsRef.current(false);
+        if (controller.signal.aborted || !mountedRef.current || !canManageArchiveRef.current) {
+          return;
+        }
         onApprovalsChanged();
       } else if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
@@ -997,9 +1056,19 @@ export function ApprovalsView({
         toast.error(err instanceof Error ? err.message : `${label}失败`);
       }
     } finally {
+      if (archiveAbortRef.current === controller) {
+        archiveAbortRef.current = null;
+      }
       busyArchiveIdsRef.current.delete(id);
-      setBusyArchiveIds(new Set(busyArchiveIdsRef.current));
-      setArchiveSubmitting(false);
+      if (archiveAbortRef.current === null) {
+        archiveSubmittingRef.current = false;
+      }
+      if (mountedRef.current && !controller.signal.aborted) {
+        setBusyArchiveIds(new Set(busyArchiveIdsRef.current));
+        if (archiveAbortRef.current === null) {
+          setArchiveSubmitting(false);
+        }
+      }
     }
   };
 
@@ -1263,7 +1332,7 @@ export function ApprovalsView({
             )}
 
             <div className="ml-auto flex items-center gap-2">
-              {isAdmin && (
+              {canManageArchive && (
                 <button
                   type="button"
                   data-approval-archive-toggle="true"
@@ -1369,7 +1438,7 @@ export function ApprovalsView({
                 <button
                   type="button"
                   onClick={() => setShowArchived(false)}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span>返回当前审批</span>
@@ -1734,7 +1803,7 @@ export function ApprovalsView({
                               批准执行
                             </RippleButton>
                           </div>
-                        ) : isAdmin && !isViewingArchived && !isPending ? (
+                        ) : canManageArchive && !isViewingArchived && !isPending ? (
                           <div
                             data-approval-admin-actions={item.approval_id}
                             className="flex w-full sm:w-auto items-center justify-end gap-2"
@@ -1742,7 +1811,7 @@ export function ApprovalsView({
                             <RippleButton
                               variant="ghost"
                               size="sm"
-                              disabled={isArchiveBusy}
+                              disabled={isArchiveBusy || archiveSubmitting}
                               data-approval-archive-btn={item.approval_id}
                               className="h-8 border border-[var(--glass-border)] px-3 text-xs text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
                               onClick={() =>
@@ -1757,7 +1826,7 @@ export function ApprovalsView({
                               <span>归档</span>
                             </RippleButton>
                           </div>
-                        ) : isAdmin && isViewingArchived ? (
+                        ) : canManageArchive && isViewingArchived ? (
                           <div
                             data-approval-admin-actions={item.approval_id}
                             className="flex w-full sm:w-auto items-center justify-end gap-2"
@@ -1765,7 +1834,7 @@ export function ApprovalsView({
                             <RippleButton
                               variant="glass"
                               size="sm"
-                              disabled={isArchiveBusy}
+                              disabled={isArchiveBusy || archiveSubmitting}
                               data-approval-restore-btn={item.approval_id}
                               className="flex-1 sm:flex-initial h-8 px-3.5 text-xs"
                               onClick={() =>
@@ -1783,7 +1852,7 @@ export function ApprovalsView({
                               <RippleButton
                                 variant="reject"
                                 size="sm"
-                                disabled={isArchiveBusy}
+                                disabled={isArchiveBusy || archiveSubmitting}
                                 data-approval-delete-btn={item.approval_id}
                                 className="flex-1 sm:flex-initial h-8 px-3.5 text-xs text-rose-600/90 dark:text-rose-400 hover:bg-rose-500/10"
                                 onClick={() =>
@@ -2701,13 +2770,22 @@ export function ApprovalsView({
 
       {/* Admin-Only Apple Confirmation Dialog: Archive / Restore / Delete Approval */}
       <Dialog
-        open={isAdmin && archiveDialog !== null}
+        open={canManageArchive && archiveDialog !== null}
         onOpenChange={(open) => {
-          if (!open && !archiveSubmitting) setArchiveDialog(null);
+          if (!open && !archiveSubmitting && !archiveSubmittingRef.current) {
+            setArchiveDialog(null);
+          }
         }}
       >
         <DialogContent
           data-approval-archive-dialog="true"
+          closeDisabled={archiveSubmitting}
+          onOpenAutoFocus={(event) => {
+            if (archiveDialog?.action === "delete") {
+              event.preventDefault();
+              archiveCancelBtnRef.current?.focus();
+            }
+          }}
           className="max-w-[420px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-6 sm:p-7"
         >
           {archiveDialog && (
@@ -2777,10 +2855,12 @@ export function ApprovalsView({
                   )}
                 </RippleButton>
                 <button
+                  ref={archiveCancelBtnRef}
                   type="button"
+                  data-approval-archive-cancel-btn="true"
                   disabled={archiveSubmitting}
                   onClick={() => setArchiveDialog(null)}
-                  className="w-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                  className="w-full rounded-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                 >
                   取消
                 </button>
