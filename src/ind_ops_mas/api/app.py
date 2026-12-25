@@ -15,7 +15,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ind_ops_mas import __version__
 from ind_ops_mas.api.audit_routes import audit_router
@@ -40,6 +42,59 @@ _LOCAL_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:4173",
     "http://localhost:4173",
 ]
+
+
+def _append_vary_headers(headers: MutableHeaders, tokens: tuple[str, ...]) -> None:
+    existing_raw = headers.getlist("vary")
+    existing_items: list[str] = []
+    seen_lower: set[str] = set()
+    for raw in existing_raw:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned.lower() not in seen_lower:
+                existing_items.append(cleaned)
+                seen_lower.add(cleaned.lower())
+    for token in tokens:
+        if token.lower() not in seen_lower:
+            existing_items.append(token)
+            seen_lower.add(token.lower())
+    if existing_items:
+        headers["Vary"] = ", ".join(existing_items)
+
+
+class _AuthNoStoreMiddleware:
+    """Enforce no-store caching on /api/auth/* responses and no-cache on SPA HTML shell."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        is_auth_route = path == "/api/auth" or path.startswith("/api/auth/")
+        is_html_shell = path in ("/", "/index.html")
+        if not is_auth_route and not is_html_shell:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if is_auth_route:
+                    headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+                    headers["Pragma"] = "no-cache"
+                    headers["Expires"] = "0"
+                    _append_vary_headers(headers, ("Authorization", "Cookie"))
+                elif is_html_shell:
+                    content_type = headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html") and "cache-control" not in headers:
+                        headers["Cache-Control"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 def _sanitize_validation_errors(errors: list[Any]) -> list[dict[str, Any]]:
@@ -220,6 +275,7 @@ def create_app(
     )
     application.state.runtime = runtime
 
+    application.add_middleware(_AuthNoStoreMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_LOCAL_CORS_ORIGINS,

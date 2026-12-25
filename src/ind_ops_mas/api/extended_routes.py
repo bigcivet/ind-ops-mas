@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
+import urllib.parse
 from typing import Annotated, Final, Literal, cast
 from uuid import uuid4
 
@@ -134,17 +135,42 @@ def _device_to_item(dev: Device, *, latest_health_score: float | None = None) ->
     )
 
 
+def _resolve_external_base_url(request: Request, runtime: ApiRuntime) -> str:
+    """Resolve external base URL respecting safe reverse-proxy X-Forwarded-Proto/Host headers."""
+    base_url = str(request.base_url).rstrip("/")
+    forwarded_proto_raw = request.headers.get("x-forwarded-proto", "")
+    forwarded_proto = forwarded_proto_raw.split(",", 1)[0].strip().lower()
+    if forwarded_proto not in ("http", "https"):
+        forwarded_proto = ""
+
+    forwarded_host_raw = request.headers.get("x-forwarded-host", "")
+    forwarded_host = forwarded_host_raw.split(",", 1)[0].strip()
+    if forwarded_host and any(ch in forwarded_host for ch in ("\r", "\n", " ", "/", "\\", "@")):
+        forwarded_host = ""
+
+    if base_url and not base_url.startswith("http://testserver"):
+        parsed = urllib.parse.urlsplit(base_url)
+        scheme = forwarded_proto or parsed.scheme or "http"
+        netloc = forwarded_host or parsed.netloc
+        return f"{scheme}://{netloc}".rstrip("/")
+
+    if forwarded_host:
+        scheme = forwarded_proto or "http"
+        return f"{scheme}://{forwarded_host}".rstrip("/")
+
+    api_host = runtime.settings.api_host
+    if api_host in ("0.0.0.0", "::", ""):
+        api_host = "127.0.0.1"
+    scheme = forwarded_proto or "http"
+    return f"{scheme}://{api_host}:{runtime.settings.api_port}"
+
+
 def _build_device_connection(
     request: Request,
     runtime: ApiRuntime,
     dev: Device,
 ) -> DeviceConnectionResponse:
-    base_url = str(request.base_url).rstrip("/")
-    if not base_url or base_url.startswith("http://testserver"):
-        api_host = runtime.settings.api_host
-        if api_host in ("0.0.0.0", "::", ""):
-            api_host = "127.0.0.1"
-        base_url = f"http://{api_host}:{runtime.settings.api_port}"
+    base_url = _resolve_external_base_url(request, runtime)
 
     http_url = f"{base_url}/api/ingest/http/{dev.device_id}"
     stats = runtime.ingest_stats.snapshot()

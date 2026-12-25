@@ -11,12 +11,14 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Activity,
+  ArrowLeftRight,
   Blocks,
   BookOpen,
   Check,
   ChevronDown,
   Cpu,
   KeyRound,
+  LogIn,
   LogOut,
   Moon,
   ShieldCheck,
@@ -27,6 +29,7 @@ import {
 } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import {
+  AUTH_TOKEN_STORAGE_KEY,
   ApiClientError,
   apiClient,
   clearAuthToken,
@@ -219,6 +222,9 @@ export function App() {
 
   const [llmModalOpen, setLlmModalOpen] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
+  const [manualLoginOpen, setManualLoginOpen] = useState<boolean>(false);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+  const [sessionGeneration, setSessionGeneration] = useState<number>(0);
   const userTriggerRef = useRef<HTMLButtonElement | null>(null);
   const userMenuRef = useRef<HTMLDivElement | null>(null);
   const userMenuFocusRafRef = useRef<number | null>(null);
@@ -347,13 +353,12 @@ export function App() {
 
       if (!unauthorizedNotifiedRef.current) {
         unauthorizedNotifiedRef.current = true;
-        toast.warning(
-          currentAuth.authRequired
-            ? "登录会话已过期或失效，请重新登录。"
-            : "当前登录会话已失效，已切换回本地模式。",
-        );
+        toast.warning("登录会话已过期或失效，请重新登录。");
       }
 
+      setSessionGeneration((g) => g + 1);
+      setLoginNotice("登录会话已过期或失效，请重新登录。");
+      setManualLoginOpen(true);
       setAuth((prev) => ({
         ...prev,
         checking: false,
@@ -367,7 +372,87 @@ export function App() {
     };
   }, [abortGlobalSync]);
 
-  const canEnterWorkspace = !auth.checking && (!auth.authRequired || auth.authenticated);
+  // Synchronize logout / account switch across browser tabs sharing localStorage
+  useEffect(() => {
+    const syncControllerRef = { current: null as AbortController | null };
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== AUTH_TOKEN_STORAGE_KEY) {
+        return;
+      }
+      syncControllerRef.current?.abort();
+      abortGlobalSync();
+      setUserMenuOpen(false);
+      setPlatformMenuOpen(false);
+      setMobileConfigOpen(false);
+      setLlmModalOpen(false);
+
+      const currentAuth = authRef.current;
+      const nextToken = event.newValue && event.newValue.trim() ? event.newValue.trim() : null;
+      if (!nextToken) {
+        if (event.key === null && !currentAuth.authRequired && !currentAuth.authenticated && currentAuth.user === null) {
+          return;
+        }
+        setPendingApprovals(0);
+        setActiveTab("home");
+        setSessionGeneration((g) => g + 1);
+        setLoginNotice("已在其他标签页退出登录，请重新登录。");
+        setManualLoginOpen(true);
+        setAuth((prev) => ({
+          ...prev,
+          checking: false,
+          authenticated: false,
+          user: null,
+          permissions: [],
+        }));
+        return;
+      }
+
+      const controller = new AbortController();
+      syncControllerRef.current = controller;
+      void (async () => {
+        try {
+          const me = await apiClient.getAuthMe({ signal: controller.signal });
+          if (controller.signal.aborted) return;
+          unauthorizedNotifiedRef.current = false;
+          setManualLoginOpen(false);
+          setLoginNotice(null);
+          setActiveTab("home");
+          setSessionGeneration((g) => g + 1);
+          setAuth({
+            checking: false,
+            authRequired: me.auth_required,
+            authenticated: me.authenticated,
+            user: me.user,
+            permissions: me.permissions,
+          });
+        } catch (err) {
+          if (controller.signal.aborted || isAbortError(err)) return;
+          if (err instanceof ApiClientError && err.status === 401) {
+            clearAuthToken();
+            setLoginNotice("登录会话已过期或失效，请重新登录。");
+            setManualLoginOpen(true);
+            setAuth((prev) => ({
+              ...prev,
+              checking: false,
+              authenticated: false,
+              user: null,
+              permissions: [],
+            }));
+          }
+        }
+      })();
+    };
+
+    window.addEventListener("storage", handleStorageChange);
+    return () => {
+      syncControllerRef.current?.abort();
+      window.removeEventListener("storage", handleStorageChange);
+    };
+  }, [abortGlobalSync]);
+
+  const shouldShowLogin =
+    !auth.checking && (manualLoginOpen || (auth.authRequired && !auth.authenticated));
+  const canEnterWorkspace = !auth.checking && !shouldShowLogin;
   const effectiveRole: UserRole = auth.user?.role ?? "admin";
   const isConfigActive = isConfigTabId(activeTab);
 
@@ -483,7 +568,7 @@ export function App() {
         align: "right",
         gap: 8,
         viewportPadding: 12,
-        maxMenuHeight: 320,
+        maxMenuHeight: 340,
         minMenuWidth: 256,
       }),
     );
@@ -661,6 +746,15 @@ export function App() {
 
   const handleLoginSuccess = (res: LoginResponse) => {
     unauthorizedNotifiedRef.current = false;
+    setManualLoginOpen(false);
+    setLoginNotice(null);
+    setPendingApprovals(0);
+    setCollabDraft({ deviceId: "cnc-01", query: "" });
+    setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
+    setKnowledgeTarget({ deviceId: null, seq: 0 });
+    setAssetsMetricsTarget({ deviceId: null, seq: 0 });
+    setActiveTab("home");
+    setSessionGeneration((g) => g + 1);
     setAuth((prev) => ({
       checking: false,
       authRequired: prev.authRequired,
@@ -668,37 +762,89 @@ export function App() {
       user: res.user,
       permissions: res.permissions,
     }));
-    setActiveTab("home");
   };
 
-  const handleLogout = async () => {
+  const handleOpenLoginFromAnonymous = () => {
+    abortGlobalSync();
+    setUserMenuOpen(false);
+    setPlatformMenuOpen(false);
+    setMobileConfigOpen(false);
+    setLlmModalOpen(false);
+    setLoginNotice(
+      "当前后端处于未强制鉴权模式（IND_OPS_AUTH_REQUIRED=false），您可登录指定角色账号以切换权限视角。",
+    );
+    setManualLoginOpen(true);
+  };
+
+  const handleContinueAnonymous = () => {
+    if (auth.authRequired) return;
+    clearAuthToken();
+    setManualLoginOpen(false);
+    setLoginNotice(null);
+    setActiveTab("home");
+    setSessionGeneration((g) => g + 1);
+    void apiClient
+      .getAuthMe()
+      .then((me) => {
+        setAuth({
+          checking: false,
+          authRequired: me.auth_required,
+          authenticated: me.authenticated,
+          user: me.user,
+          permissions: me.permissions,
+        });
+      })
+      .catch(() => {
+        // Keep current anonymous state if probe fails
+      });
+  };
+
+  const handleLogout = async (options?: { switchAccount?: boolean }) => {
     if (loggingOut) return;
+    const switchAccount = Boolean(options?.switchAccount);
+    const tokenToRevoke = getAuthToken();
+
     setLoggingOut(true);
+    // Clear local credentials and abort background polling immediately to avoid races
+    clearAuthToken();
+    abortGlobalSync();
+    setUserMenuOpen(false);
+    setPlatformMenuOpen(false);
+    setMobileConfigOpen(false);
+    setLlmModalOpen(false);
+
     try {
-      await apiClient.logout();
+      if (tokenToRevoke) {
+        await apiClient.logout(tokenToRevoke);
+      }
     } catch {
-      // Clear local session regardless of network hiccup
+      // Clear local session regardless of network hiccup or already-revoked token
     } finally {
-      clearAuthToken();
-      abortGlobalSync();
-      setUserMenuOpen(false);
-      setPlatformMenuOpen(false);
-      setMobileConfigOpen(false);
-      setLlmModalOpen(false);
+      unauthorizedNotifiedRef.current = false;
       setLoggingOut(false);
       setPendingApprovals(0);
+      setHealth(null);
+      setHealthError(false);
       setCollabDraft({ deviceId: "cnc-01", query: "" });
       setMonitorTarget({ lineId: null, deviceId: null, seq: 0 });
       setKnowledgeTarget({ deviceId: null, seq: 0 });
       setAssetsMetricsTarget({ deviceId: null, seq: 0 });
       setActiveTab("home");
+      setSessionGeneration((g) => g + 1);
       setAuth((prev) => ({
         ...prev,
+        checking: false,
         authenticated: false,
         user: null,
         permissions: [],
       }));
-      toast.success("已安全退出登录");
+      setLoginNotice(
+        switchAccount
+          ? "已退出当前账号，请选择或输入新账号登录。"
+          : "已安全退出登录，可重新登录或切换其他角色账号。",
+      );
+      setManualLoginOpen(true);
+      toast.success(switchAccount ? "已退出当前账号，请登录新账号" : "已安全退出登录");
     }
   };
 
@@ -767,12 +913,17 @@ export function App() {
     );
   }
 
-  // Require login when backend auth_required is active and user is unauthenticated
-  if (auth.authRequired && !auth.authenticated) {
+  // Require login when backend auth_required is active or when user explicitly logged out / chose to switch account
+  if (shouldShowLogin) {
     return (
       <>
         {toasterNode}
-        <LoginView onLoginSuccess={handleLoginSuccess} />
+        <LoginView
+          onLoginSuccess={handleLoginSuccess}
+          authRequired={auth.authRequired}
+          notice={loginNotice}
+          onContinueAnonymous={auth.authRequired ? undefined : handleContinueAnonymous}
+        />
       </>
     );
   }
@@ -1088,76 +1239,66 @@ export function App() {
               )}
             </motion.button>
 
-            {/* User Identity Capsule + Portal Menu */}
-            {auth.user ? (
-              <button
-                ref={userTriggerRef}
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={userMenuOpen}
-                aria-controls={userMenuOpen ? userMenuId : undefined}
-                data-user-menu-trigger="true"
-                onClick={() => {
-                  if (userMenuOpen) {
-                    closeUserMenu(false);
-                  } else {
-                    closePlatformMenu(false);
-                    closeMobileConfig(false);
-                    const rect = userTriggerRef.current?.getBoundingClientRect();
-                    if (rect && !isTriggerOutsideViewport(rect)) {
-                      setUserMenuCoords(
-                        computeFloatingCoords({
-                          triggerRect: rect,
-                          menuWidth: 264,
-                          menuHeight: 196,
-                          align: "right",
-                          gap: 8,
-                          viewportPadding: 12,
-                          maxMenuHeight: 320,
-                          minMenuWidth: 256,
-                        }),
-                      );
-                    }
-                    setUserMenuOpen(true);
+            {/* User Identity Capsule + Portal Menu (Interactive in both authenticated and local modes) */}
+            <button
+              ref={userTriggerRef}
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              aria-controls={userMenuOpen ? userMenuId : undefined}
+              data-user-menu-trigger="true"
+              title={
+                auth.user
+                  ? `${auth.user.display_name}（@${auth.user.username}）`
+                  : "后端当前未开启强制鉴权（IND_OPS_AUTH_REQUIRED=false），点击可登录或切换账号"
+              }
+              onClick={() => {
+                if (userMenuOpen) {
+                  closeUserMenu(false);
+                } else {
+                  closePlatformMenu(false);
+                  closeMobileConfig(false);
+                  const rect = userTriggerRef.current?.getBoundingClientRect();
+                  if (rect && !isTriggerOutsideViewport(rect)) {
+                    setUserMenuCoords(
+                      computeFloatingCoords({
+                        triggerRect: rect,
+                        menuWidth: 264,
+                        menuHeight: 228,
+                        align: "right",
+                        gap: 8,
+                        viewportPadding: 12,
+                        maxMenuHeight: 340,
+                        minMenuWidth: 256,
+                      }),
+                    );
                   }
-                }}
+                  setUserMenuOpen(true);
+                }
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] pl-2.5 pr-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                userMenuOpen && "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+              )}
+            >
+              <span className="max-w-[78px] truncate">
+                {auth.user ? auth.user.display_name : "本地模式"}
+              </span>
+              <span
                 className={cn(
-                  "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] pl-2.5 pr-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                  userMenuOpen && "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+                  "hidden sm:inline-flex items-center rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium leading-none",
+                  roleUi.badgeClass,
                 )}
               >
-                <span className="max-w-[78px] truncate">{auth.user.display_name}</span>
-                <span
-                  className={cn(
-                    "hidden sm:inline-flex items-center rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium leading-none",
-                    roleUi.badgeClass,
-                  )}
-                >
-                  {roleUi.badge}
-                </span>
-                <ChevronDown
-                  className={cn(
-                    "h-3 w-3 text-[var(--text-muted)] transition-transform duration-150",
-                    userMenuOpen && "rotate-180",
-                  )}
-                />
-              </button>
-            ) : (
-              <span
-                title="后端当前未开启强制鉴权（IND_OPS_AUTH_REQUIRED=false）"
-                className="hidden sm:inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)]"
-              >
-                <span>本地模式</span>
-                <span
-                  className={cn(
-                    "inline-flex items-center rounded-full border px-1.5 py-[1px] text-[9.5px] font-medium leading-none",
-                    roleUi.badgeClass,
-                  )}
-                >
-                  {roleUi.badge}
-                </span>
+                {roleUi.badge}
               </span>
-            )}
+              <ChevronDown
+                className={cn(
+                  "h-3 w-3 text-[var(--text-muted)] transition-transform duration-150",
+                  userMenuOpen && "rotate-180",
+                )}
+              />
+            </button>
           </div>
         </div>
       </header>
@@ -1166,7 +1307,7 @@ export function App() {
       {typeof document !== "undefined" &&
         createPortal(
           <AnimatePresence>
-            {userMenuOpen && auth.user && userMenuCoords && (
+            {userMenuOpen && userMenuCoords && (
               <motion.div
                 ref={userMenuRef}
                 id={userMenuId}
@@ -1211,27 +1352,51 @@ export function App() {
                 }}
                 className="liquid-popover fixed z-50 rounded-2xl p-3.5"
               >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
-                      {auth.user.display_name}
-                    </span>
-                    <span
-                      className={cn(
-                        "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
-                        roleUi.badgeClass,
-                      )}
-                    >
-                      {roleUi.badge}
-                    </span>
+                {auth.user ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                        {auth.user.display_name}
+                      </span>
+                      <span
+                        className={cn(
+                          "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                          roleUi.badgeClass,
+                        )}
+                      >
+                        {roleUi.badge}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                      @{auth.user.username}
+                    </div>
+                    <p className="m-0 pt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      {roleUi.desc}
+                    </p>
                   </div>
-                  <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                    @{auth.user.username}
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                        本地匿名模式
+                      </span>
+                      <span
+                        className={cn(
+                          "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                          roleUi.badgeClass,
+                        )}
+                      >
+                        {roleUi.badge}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                      IND_OPS_AUTH_REQUIRED=false
+                    </div>
+                    <p className="m-0 pt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      后端当前未开启强制鉴权，您仍可登录指定角色账号以切换用户或验证 RBAC 权限隔离。
+                    </p>
                   </div>
-                  <p className="m-0 pt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                    {roleUi.desc}
-                  </p>
-                </div>
+                )}
 
                 <div className="mt-3 space-y-1 border-t border-[var(--glass-hairline)] pt-2.5">
                   {effectiveRole === "admin" && (
@@ -1254,17 +1419,43 @@ export function App() {
                       </span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={loggingOut}
-                    data-logout-btn="true"
-                    onClick={() => void handleLogout()}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
-                  </button>
+                  {auth.user ? (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={loggingOut}
+                        data-switch-account-btn="true"
+                        onClick={() => void handleLogout({ switchAccount: true })}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-45"
+                      >
+                        <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <span>{loggingOut ? "正在切换…" : "切换账号"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={loggingOut}
+                        data-logout-btn="true"
+                        onClick={() => void handleLogout({ switchAccount: false })}
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-switch-account-btn="true"
+                      onClick={handleOpenLoginFromAnonymous}
+                      className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                    >
+                      <LogIn className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      <span>登录 / 切换账号</span>
+                    </button>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -1561,7 +1752,7 @@ export function App() {
 
         <AnimatePresence mode="wait">
           <motion.div
-            key={activeTab}
+            key={`${sessionGeneration}:${activeTab}`}
             initial={
               prefersReduced
                 ? { opacity: 0 }

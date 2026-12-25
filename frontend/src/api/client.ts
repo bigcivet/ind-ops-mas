@@ -76,25 +76,35 @@ import type {
 } from "../types/api";
 
 export const AUTH_TOKEN_STORAGE_KEY = "ind_ops_auth_token";
+let memoryAuthToken: string | null = null;
 
 export function getAuthToken(): string | null {
   try {
     const raw = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
+    const cleaned = raw && raw.trim() ? raw.trim() : null;
+    memoryAuthToken = cleaned;
+    return cleaned;
   } catch {
-    return null;
+    return memoryAuthToken;
   }
 }
 
 export function setAuthToken(token: string): void {
+  const cleaned = token.trim();
+  memoryAuthToken = cleaned || null;
   try {
-    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    if (cleaned) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, cleaned);
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
   } catch {
-    // Ignore storage quota/privacy mode failures cleanly
+    // Ignore storage quota/privacy mode failures; memoryAuthToken preserves active session
   }
 }
 
 export function clearAuthToken(): void {
+  memoryAuthToken = null;
   try {
     window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
   } catch {
@@ -149,9 +159,11 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
         "Content-Type": "application/json",
       };
 
+  let sentToken: string | null = null;
   if (!skipAuth) {
     const token = getAuthToken();
     if (token) {
+      sentToken = token;
       mergedHeaders.Authorization = `Bearer ${token}`;
     }
   }
@@ -168,6 +180,7 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
 
   const response = await fetch(url, {
     ...init,
+    credentials: init.credentials ?? "same-origin",
     headers: mergedHeaders,
   });
 
@@ -183,8 +196,13 @@ async function requestJson<T>(url: string, options?: RequestOptions): Promise<T>
 
   if (!response.ok) {
     if (response.status === 401 && !skipAuth && !suppressUnauthorizedEvent) {
-      clearAuthToken();
-      unauthorizedHandler?.();
+      // Only clear active token if it still matches the token sent by this request,
+      // preventing stale in-flight 401s from wiping a freshly switched account session.
+      const currentToken = getAuthToken();
+      if (!sentToken || currentToken === sentToken) {
+        clearAuthToken();
+        unauthorizedHandler?.();
+      }
     }
 
     if (
@@ -224,6 +242,7 @@ export const apiClient = {
     return requestJson<AuthMeResponse>("/api/auth/me", {
       signal: options?.signal,
       suppressUnauthorizedEvent: true,
+      cache: "no-store",
     });
   },
 
@@ -233,13 +252,22 @@ export const apiClient = {
       body: JSON.stringify(payload),
       skipAuth: true,
       suppressUnauthorizedEvent: true,
+      cache: "no-store",
     });
   },
 
-  logout(): Promise<LogoutResponse> {
+  logout(tokenOverride?: string | null): Promise<LogoutResponse> {
+    const token = tokenOverride !== undefined ? tokenOverride : getAuthToken();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     return requestJson<LogoutResponse>("/api/auth/logout", {
       method: "POST",
+      skipAuth: true,
       suppressUnauthorizedEvent: true,
+      cache: "no-store",
+      headers,
     });
   },
 
