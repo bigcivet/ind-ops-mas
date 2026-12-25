@@ -15,7 +15,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ind_ops_mas import __version__
 from ind_ops_mas.api.audit_routes import audit_router
@@ -40,6 +42,72 @@ _LOCAL_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:4173",
     "http://localhost:4173",
 ]
+
+
+def _append_vary_headers(headers: MutableHeaders, tokens: tuple[str, ...]) -> None:
+    existing_raw = headers.getlist("vary")
+    existing_items: list[str] = []
+    seen_lower: set[str] = set()
+    for raw in existing_raw:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned.lower() not in seen_lower:
+                existing_items.append(cleaned)
+                seen_lower.add(cleaned.lower())
+    for token in tokens:
+        if token.lower() not in seen_lower:
+            existing_items.append(token)
+            seen_lower.add(token.lower())
+    if existing_items:
+        headers["Vary"] = ", ".join(existing_items)
+
+
+def _is_sensitive_no_store_route(path: str, method: str) -> bool:
+    if path == "/api/auth" or path.startswith("/api/auth/"):
+        return True
+    if path == "/api/devices" and method == "POST":
+        return True
+    return path.startswith("/api/devices/") and path.endswith(("/connection", "/rotate-token"))
+
+
+def _apply_no_store_headers(headers: MutableHeaders) -> None:
+    headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    headers["Pragma"] = "no-cache"
+    headers["Expires"] = "0"
+    _append_vary_headers(headers, ("Authorization", "Cookie"))
+
+
+class _AuthNoStoreMiddleware:
+    """Enforce no-store caching on auth/credential routes and no-cache on SPA HTML shell."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        is_no_store_route = _is_sensitive_no_store_route(path, method)
+        is_html_shell = path in ("/", "/index.html")
+        if not is_no_store_route and not is_html_shell:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if is_no_store_route:
+                    _apply_no_store_headers(headers)
+                elif is_html_shell:
+                    content_type = headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html") and "cache-control" not in headers:
+                        headers["Cache-Control"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 def _sanitize_validation_errors(errors: list[Any]) -> list[dict[str, Any]]:
@@ -220,6 +288,7 @@ def create_app(
     )
     application.state.runtime = runtime
 
+    application.add_middleware(_AuthNoStoreMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=_LOCAL_CORS_ORIGINS,
@@ -289,7 +358,7 @@ def create_app(
         )
 
     @application.exception_handler(Exception)
-    async def handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
         exc_name = type(exc).__name__
         if exc_name == "McpServerDisabledError":
             server_name = getattr(exc, "server_name", None)
@@ -301,23 +370,27 @@ def create_app(
                 if server_name is not None
                 else None
             )
-            return _error_response(
+            resp = _error_response(
                 status_code=503,
                 error_code="MCP_SERVER_DISABLED",
                 message=str(exc) or "Dependent MCP server is currently disabled.",
                 detail=detail,
             )
-        if exc_name == "LlmUnavailableError":
-            return _error_response(
+        elif exc_name == "LlmUnavailableError":
+            resp = _error_response(
                 status_code=503,
                 error_code="LLM_UNAVAILABLE",
                 message=str(exc) or "LLM provider is unavailable and offline fallback is disabled.",
             )
-        return _error_response(
-            status_code=500,
-            error_code="INTERNAL_SERVER_ERROR",
-            message="An unexpected internal server error occurred.",
-        )
+        else:
+            resp = _error_response(
+                status_code=500,
+                error_code="INTERNAL_SERVER_ERROR",
+                message="An unexpected internal server error occurred.",
+            )
+        if _is_sensitive_no_store_route(request.url.path, request.method.upper()):
+            _apply_no_store_headers(MutableHeaders(raw=resp.raw_headers))
+        return resp
 
     application.include_router(router)
     application.include_router(extended_router)

@@ -24,6 +24,9 @@ import { RippleButton } from "./fx/RippleButton";
 
 interface LoginViewProps {
   onLoginSuccess: (res: LoginResponse) => void;
+  authRequired?: boolean;
+  notice?: string | null;
+  onContinueAnonymous?: () => void;
 }
 
 const DEMO_ACCOUNTS: Array<{
@@ -60,7 +63,12 @@ const DEMO_ACCOUNTS: Array<{
   },
 ];
 
-export function LoginView({ onLoginSuccess }: LoginViewProps) {
+export function LoginView({
+  onLoginSuccess,
+  authRequired = true,
+  notice = null,
+  onContinueAnonymous,
+}: LoginViewProps) {
   const { theme, toggleTheme } = useTheme();
   const prefersReduced = useReducedMotion();
   const [username, setUsername] = useState<string>("");
@@ -191,6 +199,16 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
             className="minimal-composer rounded-[26px] p-6 sm:p-7"
           >
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+            {notice && (
+              <div
+                role="status"
+                data-login-notice="true"
+                className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+              >
+                {notice}
+              </div>
+            )}
+
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)]">
                 用户名
@@ -336,6 +354,19 @@ export function LoginView({ onLoginSuccess }: LoginViewProps) {
           </div>
           </AppleSurface>
         </motion.div>
+
+        {!authRequired && onContinueAnonymous && (
+          <div className="text-center">
+            <button
+              type="button"
+              data-continue-anonymous-btn="true"
+              onClick={onContinueAnonymous}
+              className="text-xs font-medium text-[var(--text-muted)] underline-offset-4 transition-colors hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+            >
+              暂不登录，返回匿名本地模式
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
