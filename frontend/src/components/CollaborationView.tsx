@@ -607,7 +607,7 @@ export const CollaborationView = memo(function CollaborationView({
 
         <h2
           className={cn(
-            "mt-3 font-semibold tracking-tight text-[var(--text-primary)] leading-[1.18]",
+            "apple-hero-sheen mt-3 font-semibold tracking-tight leading-[1.18]",
             isHomeIdle ? "text-[24px] sm:text-[30px]" : "text-lg sm:text-xl",
           )}
         >
@@ -628,7 +628,7 @@ export const CollaborationView = memo(function CollaborationView({
               setComposerFocused(false);
             }
           }}
-          className="minimal-composer relative rounded-2xl p-4 sm:p-5"
+          className="minimal-composer liquid-glass-rim relative rounded-[24px] p-4 sm:p-5"
         >
           <div className="relative z-10">
             <textarea
@@ -899,12 +899,14 @@ export const CollaborationView = memo(function CollaborationView({
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      topAlert ? "bg-rose-500" : "bg-emerald-500",
+                      topAlert
+                        ? "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.55)]"
+                        : "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]",
                     )}
                   />
                   <span>优先告警</span>
                 </div>
-                <div className="mt-2 font-mono text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+                <div className="apple-hero-sheen mt-2 font-mono text-xl font-semibold tracking-tight">
                   {topAlert ? topAlert.device_id : "运行平稳"}
                 </div>
                 <p className="mt-1 line-clamp-1 text-xs text-[var(--text-secondary)]">
@@ -940,7 +942,14 @@ export const CollaborationView = memo(function CollaborationView({
                   <ShieldAlert className="h-3 w-3" />
                   <span>待人工审批</span>
                 </div>
-                <div className="mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
+                <div
+                  className={cn(
+                    "mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight",
+                    pendingApprovalCount > 0
+                      ? "text-amber-600 dark:text-amber-300"
+                      : "apple-hero-sheen",
+                  )}
+                >
                   <NumberTicker value={pendingApprovalCount} />
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     项
@@ -981,8 +990,16 @@ export const CollaborationView = memo(function CollaborationView({
                   <Activity className="h-3 w-3" />
                   <span>产线健康指数</span>
                 </div>
-                <div className="mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight text-[var(--text-primary)]">
-                  <NumberTicker value={plantAvgHealth} decimals={1} />
+                <div className="mt-2 flex items-baseline font-mono text-2xl font-medium tabular-nums tracking-tight">
+                  <span
+                    className={cn(
+                      plantAvgHealth >= 85
+                        ? "text-emerald-600 dark:text-emerald-300"
+                        : "apple-hero-sheen",
+                    )}
+                  >
+                    <NumberTicker value={plantAvgHealth} decimals={1} />
+                  </span>
                   <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
                     / 100
                   </span>

@@ -1460,7 +1460,7 @@ export function DashboardView({
                             layoutId="monitor-device-active"
                             transition={APPLE_SPRING}
                             aria-hidden="true"
-                            className="pointer-events-none absolute inset-0 rounded-xl bg-white/90 dark:bg-white/[0.075] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.08)] dark:shadow-none ring-1 ring-inset ring-black/[0.05] dark:ring-white/[0.08]"
+                            className="pointer-events-none absolute inset-0 rounded-xl bg-white/92 dark:bg-white/[0.085] shadow-[0_4px_14px_-6px_rgba(0,0,0,0.12),inset_0_1px_0_rgba(255,255,255,0.9)] dark:shadow-[0_6px_18px_-8px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.12)] ring-1 ring-inset ring-black/[0.05] dark:ring-white/[0.09]"
                           />
                         )}
 
@@ -1536,7 +1536,7 @@ export function DashboardView({
                           layoutId="monitor-device-active"
                           transition={APPLE_SPRING}
                           aria-hidden="true"
-                          className="pointer-events-none absolute inset-0 rounded-2xl bg-white/90 dark:bg-white/[0.075] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.08)] dark:shadow-none ring-1 ring-inset ring-black/[0.05] dark:ring-white/[0.08]"
+                          className="pointer-events-none absolute inset-0 rounded-2xl bg-white/92 dark:bg-white/[0.085] shadow-[0_6px_18px_-8px_rgba(0,0,0,0.12),inset_0_1px_0_rgba(255,255,255,0.92)] dark:shadow-[0_8px_22px_-10px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.12)] ring-1 ring-inset ring-black/[0.05] dark:ring-white/[0.09]"
                         />
                       )}
 
@@ -1659,7 +1659,7 @@ export function DashboardView({
           {selectedDevice ? (
             <AppleSurface
               data-monitor-stage-card="true"
-              className="liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6 space-y-5"
+              className="liquid-glass-elevated liquid-glass-rim relative overflow-hidden rounded-[24px] p-5 sm:p-6 space-y-5"
             >
               {/* Architectural Editorial Device Header */}
               <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">

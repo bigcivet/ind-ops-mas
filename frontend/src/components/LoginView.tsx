@@ -122,6 +122,10 @@ export function LoginView({
       className="relative flex min-h-screen flex-col items-center justify-center px-4 py-10"
     >
       <AmbientMeshBackground />
+      <div
+        aria-hidden="true"
+        className="apple-login-aurora pointer-events-none fixed inset-0 z-0"
+      />
 
       {/* Top-right quiet theme switcher */}
       <div className="fixed right-5 top-4 z-30 flex items-center gap-2">
@@ -163,7 +167,7 @@ export function LoginView({
             transition={{ duration: 0.28, delay: 0.055, ease: APPLE_EASE }}
             className="flex flex-col items-center"
           >
-            <h1 className="mt-3 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <h1 className="apple-hero-sheen mt-3 text-[22px] font-semibold tracking-tight">
               工业运维协同控制台
             </h1>
           </motion.div>
@@ -182,7 +186,7 @@ export function LoginView({
                 setFormFocused(false);
               }
             }}
-            className="minimal-composer rounded-2xl p-6 sm:p-7"
+            className="minimal-composer liquid-glass-rim rounded-[24px] p-6 sm:p-7"
           >
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {notice && (

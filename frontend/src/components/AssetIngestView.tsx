@@ -1589,7 +1589,7 @@ export function AssetIngestView({
       <AppleSurface
         as="section"
         data-ingest-status-bar="true"
-        className="liquid-glass-elevated rounded-2xl px-4 py-3.5 space-y-3"
+        className="liquid-glass-elevated liquid-glass-rim rounded-2xl px-4 py-3.5 space-y-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -1611,16 +1611,16 @@ export function AssetIngestView({
             <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
               {brokerLabel}
             </span>
-            <Badge variant="neutral">
+            <Badge variant={ingestStatus?.mqtt_subscriber_active ? "ok" : "neutral"}>
               {ingestStatus?.mqtt_subscriber_active ? "MQTT 订阅就绪" : "MQTT 待命"}
             </Badge>
-            <Badge variant="neutral">
+            <Badge variant={ingestStatus?.live_stream_running ? "info" : "neutral"}>
               {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
             </Badge>
             {(ingestStatus?.custom_mqtt_devices ?? 0) > 0 && (
               <Badge
                 variant={
-                  (ingestStatus?.external_mqtt_connected ?? 0) > 0 ? "neutral" : "warn"
+                  (ingestStatus?.external_mqtt_connected ?? 0) > 0 ? "ok" : "warn"
                 }
               >
                 外部 Broker {ingestStatus?.external_mqtt_connected ?? 0}/
@@ -1925,7 +1925,9 @@ export function AssetIngestView({
                 </div>
                 <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                   <span>设备 {lineTotals.deviceCount}</span>
-                  <span>在线 {lineTotals.onlineCount}</span>
+                  <span className="text-emerald-600/90 dark:text-emerald-400/90">
+                    在线 {lineTotals.onlineCount}
+                  </span>
                   <span
                     className={cn(
                       lineTotals.alertCount > 0
@@ -2015,7 +2017,9 @@ export function AssetIngestView({
                       </div>
                       <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                         <span>设备 {line.device_count}</span>
-                        <span>在线 {line.online_count}</span>
+                        <span className="text-emerald-600/90 dark:text-emerald-400/90">
+                          在线 {line.online_count}
+                        </span>
                         <span
                           className={cn(
                             hasAlert

@@ -37,7 +37,7 @@ export const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "apple-dialog-content liquid-glass-dialog fixed left-1/2 top-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl p-6 focus:outline-none",
+        "apple-dialog-content liquid-glass-dialog liquid-glass-rim fixed left-1/2 top-1/2 z-50 w-[min(92vw,540px)] -translate-x-1/2 -translate-y-1/2 rounded-[24px] p-6 focus:outline-none",
         className,
       )}
       {...props}
