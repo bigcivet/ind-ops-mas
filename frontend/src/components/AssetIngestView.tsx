@@ -7,6 +7,8 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Cpu,
   Eye,
@@ -20,6 +22,7 @@ import {
   Radio,
   RefreshCw,
   RotateCw,
+  Search,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -28,6 +31,19 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
+import {
+  ASSET_PAGE_SIZE,
+  buildLineSummaries,
+  filterDevices,
+  filterLinesByQuery,
+  getLineTotalStats,
+  paginateItems,
+  reconcileSelectedLineFilter,
+  resolveSelectedLineAfterDeletion,
+  sortLinesAlertFirst,
+  type DeviceStatusFilter,
+  type LineSummaryItem,
+} from "../lib/lineDeviceLayout";
 import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
 import { validateClientMetricKey } from "../lib/thingModel";
 import { cn, formatShortTime } from "../lib/utils";
@@ -41,7 +57,7 @@ import type {
   ProductionLineItem,
   UserRole,
 } from "../types/api";
-import { AppleSurface, useAppleSpotlight } from "./fx/AppleSurface";
+import { AppleSurface } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -54,6 +70,7 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Skeleton } from "./ui/skeleton";
+import { SmartLineSelector } from "./ui/SmartLineSelector";
 import { Switch } from "./ui/switch";
 import { ThingModelModal } from "./ThingModelModal";
 
@@ -110,7 +127,6 @@ export function AssetIngestView({
   onJumpToKnowledge,
 }: AssetIngestViewProps) {
   const prefersReduced = useReducedMotion();
-  const lineSpotlight = useAppleSpotlight<HTMLDivElement>();
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
   const canEditThresholds = userRole === "admin";
@@ -123,7 +139,11 @@ export function AssetIngestView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [selectedLineFilter, setSelectedLineFilter] = useState<string>("all");
+  const [lineSearchQuery, setLineSearchQuery] = useState<string>("");
+  const [deviceSearchQuery, setDeviceSearchQuery] = useState<string>("");
   const [protocolFilter, setProtocolFilter] = useState<"all" | DeviceProtocol>("all");
+  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   // Create Line Dialog State
   const [createLineOpen, setCreateLineOpen] = useState<boolean>(false);
@@ -198,19 +218,63 @@ export function AssetIngestView({
   const extraRowSeqRef = useRef<number>(1);
   const handledMetricsSeqRef = useRef<number>(0);
 
+  const mountedRef = useRef<boolean>(true);
+  const canWriteRef = useRef<boolean>(canWrite);
+  const canDeleteRef = useRef<boolean>(canDelete);
+  const canEditThresholdsRef = useRef<boolean>(canEditThresholds);
   const loadAbortRef = useRef<AbortController | null>(null);
   const connAbortRef = useRef<AbortController | null>(null);
   const connActiveDeviceIdRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    canWriteRef.current = canWrite;
+    canDeleteRef.current = canDelete;
+    canEditThresholdsRef.current = canEditThresholds;
+  }, [canDelete, canEditThresholds, canWrite]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       loadAbortRef.current?.abort();
       connAbortRef.current?.abort();
       connActiveDeviceIdRef.current = null;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
+
+  // Guard open write/delete modals & cached tokens if role downgrades at runtime
+  useEffect(() => {
+    if (!canDelete) {
+      setDeleteLineTarget(null);
+      setDeleteDeviceTarget(null);
+    }
+    if (!canWrite) {
+      setCreateLineOpen(false);
+      setDeviceModalMode(null);
+      setEditingDevice(null);
+      setJustCreatedConn(null);
+      connAbortRef.current?.abort();
+      connAbortRef.current = null;
+      connActiveDeviceIdRef.current = null;
+      setConnModalOpen(false);
+      setConnData(null);
+      setShowToken(false);
+    }
+  }, [canDelete, canWrite]);
+
+  // Reconcile devLineInput if the selected line is deleted while the device modal is open
+  useEffect(() => {
+    if (deviceModalMode === null) return;
+    if (lines.length === 0) {
+      if (devLineInput !== "") setDevLineInput("");
+      return;
+    }
+    if (!lines.some((line) => line.line_id === devLineInput)) {
+      setDevLineInput(lines[0].line_id);
+    }
+  }, [devLineInput, deviceModalMode, lines]);
 
   const loadAll = useCallback(async (manual = false) => {
     loadAbortRef.current?.abort();
@@ -355,17 +419,100 @@ export function AssetIngestView({
     };
   }, []);
 
-  const filteredDevices = useMemo(() => {
-    return devices.filter((dev) => {
-      if (selectedLineFilter !== "all" && dev.line_id !== selectedLineFilter) {
-        return false;
-      }
-      if (protocolFilter !== "all" && dev.protocol !== protocolFilter) {
-        return false;
-      }
-      return true;
-    });
-  }, [devices, protocolFilter, selectedLineFilter]);
+  const lineSummaries = useMemo(
+    () => buildLineSummaries(lines, devices),
+    [devices, lines],
+  );
+
+  const sortedLines = useMemo(
+    () => sortLinesAlertFirst(lineSummaries),
+    [lineSummaries],
+  );
+
+  const filteredSidebarLines = useMemo(
+    () => filterLinesByQuery(sortedLines, lineSearchQuery),
+    [lineSearchQuery, sortedLines],
+  );
+
+  const lineTotals = useMemo(
+    () => getLineTotalStats(lineSummaries, devices),
+    [devices, lineSummaries],
+  );
+
+  const lineNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const line of lineSummaries) {
+      map.set(line.line_id, line.name);
+    }
+    return map;
+  }, [lineSummaries]);
+
+  const selectedLineSummary = useMemo(
+    () => lineSummaries.find((line) => line.line_id === selectedLineFilter) ?? null,
+    [lineSummaries, selectedLineFilter],
+  );
+
+  // Reconcile selectedLineFilter if active line disappears after background refresh
+  useEffect(() => {
+    if (lines.length === 0) return;
+    setSelectedLineFilter((prev) => reconcileSelectedLineFilter(prev, lines));
+  }, [lines]);
+
+  const filteredDevices = useMemo(
+    () =>
+      filterDevices({
+        devices,
+        lineFilter: selectedLineFilter,
+        protocolFilter,
+        statusFilter,
+        query: deviceSearchQuery,
+        lineNameById,
+      }),
+    [
+      deviceSearchQuery,
+      devices,
+      lineNameById,
+      protocolFilter,
+      selectedLineFilter,
+      statusFilter,
+    ],
+  );
+
+  const paginatedDevices = useMemo(
+    () => paginateItems(filteredDevices, currentPage, ASSET_PAGE_SIZE),
+    [currentPage, filteredDevices],
+  );
+
+  // Automatically clamp page index whenever filtered count shrinks
+  useEffect(() => {
+    if (paginatedDevices.page !== currentPage) {
+      setCurrentPage(paginatedDevices.page);
+    }
+  }, [currentPage, paginatedDevices.page]);
+
+  const hasDeviceFilters =
+    protocolFilter !== "all" ||
+    statusFilter !== "all" ||
+    deviceSearchQuery.trim().length > 0;
+
+  const requestDeleteLineFromSummary = useCallback(
+    (summary: LineSummaryItem) => {
+      if (!canDeleteRef.current) return;
+      const target: ProductionLineItem = summary.raw ?? {
+        line_id: summary.line_id,
+        name: summary.name,
+        description: summary.description,
+        location: summary.location,
+        created_at: "",
+        device_count: summary.device_count,
+        online_count: summary.online_count,
+        alert_count: summary.alert_count,
+        fault_count: summary.fault_count,
+      };
+      setDeleteLineTarget(target);
+    },
+    [],
+  );
 
   const copyText = async (key: string, value: string, label: string) => {
     try {
@@ -384,6 +531,7 @@ export function AssetIngestView({
 
   // --- Create Line ---
   const openCreateLineModal = () => {
+    if (!canWriteRef.current) return;
     setNewLineId("");
     setNewLineName("");
     setNewLineLocation("");
@@ -392,7 +540,7 @@ export function AssetIngestView({
   };
 
   const handleCreateLine = async () => {
-    if (savingLine) return;
+    if (!canWriteRef.current || savingLine) return;
     const cleanId = newLineId.trim().toLowerCase();
     const cleanName = newLineName.trim();
     if (!LINE_ID_RE.test(cleanId)) {
@@ -412,34 +560,40 @@ export function AssetIngestView({
         location: newLineLocation.trim(),
         description: newLineDesc.trim(),
       });
+      if (!mountedRef.current) return;
       toast.success(`已创建产线 ${created.line_id}`, {
         description: created.name,
       });
       setCreateLineOpen(false);
       await loadAll(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
       } else {
         toast.error("创建产线失败");
       }
     } finally {
-      setSavingLine(false);
+      if (mountedRef.current) setSavingLine(false);
     }
   };
 
   const handleDeleteLine = async () => {
-    if (!deleteLineTarget || deletingLine) return;
+    if (!canDeleteRef.current || !deleteLineTarget || deletingLine) return;
+    const deletedLineId = deleteLineTarget.line_id;
     setDeletingLine(true);
     try {
-      await apiClient.deleteLine(deleteLineTarget.line_id);
-      toast.success(`已删除产线 ${deleteLineTarget.line_id}`);
-      if (selectedLineFilter === deleteLineTarget.line_id) {
-        setSelectedLineFilter("all");
-      }
+      await apiClient.deleteLine(deletedLineId);
+      if (!mountedRef.current) return;
+      toast.success(`已删除产线 ${deletedLineId}`);
+      setSelectedLineFilter((prev) =>
+        resolveSelectedLineAfterDeletion(prev, deletedLineId),
+      );
+      setCurrentPage(1);
       setDeleteLineTarget(null);
       await loadAll(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiClientError && err.status === 409) {
         toast.warning("无法删除非空产线", {
           description: err.message,
@@ -450,20 +604,23 @@ export function AssetIngestView({
         toast.error("删除产线失败");
       }
     } finally {
-      setDeletingLine(false);
+      if (mountedRef.current) setDeletingLine(false);
     }
   };
 
   // --- Create / Edit Device ---
-  const openCreateDeviceModal = () => {
+  const openCreateDeviceModal = (preferredLineId?: string) => {
+    if (!canWriteRef.current) return;
     setEditingDevice(null);
     setDevIdInput("");
     setDevNameInput("");
     setDevTypeInput("vibration_sensor");
     const defaultLine =
-      selectedLineFilter !== "all"
-        ? selectedLineFilter
-        : lines[lines.length - 1]?.line_id ?? lines[0]?.line_id ?? "line-a";
+      preferredLineId && preferredLineId !== "all"
+        ? preferredLineId
+        : selectedLineFilter !== "all"
+          ? selectedLineFilter
+          : lines[0]?.line_id ?? "line-a";
     setDevLineInput(defaultLine);
     setDevProtocolInput("http");
     setDevSimInput(false);
@@ -478,6 +635,7 @@ export function AssetIngestView({
   };
 
   const openEditDeviceModal = (dev: DeviceItem) => {
+    if (!canWriteRef.current) return;
     setEditingDevice(dev);
     setDevIdInput(dev.device_id);
     setDevNameInput(dev.name);
@@ -504,7 +662,7 @@ export function AssetIngestView({
   };
 
   const handleSaveDevice = async () => {
-    if (savingDevice || !deviceModalMode) return;
+    if (!canWriteRef.current || savingDevice || !deviceModalMode) return;
     const cleanId = devIdInput.trim().toLowerCase();
     const cleanName = devNameInput.trim();
     const cleanType = devTypeInput.trim();
@@ -546,7 +704,8 @@ export function AssetIngestView({
     let rpmMinVal: number | null = null;
     let rpmMaxVal: number | null = null;
 
-    if (canEditThresholds) {
+    const allowThresholds = canEditThresholds && canEditThresholdsRef.current;
+    if (allowThresholds) {
       tempVal = parseOptionalNumber(devTempInput);
       vibVal = parseOptionalNumber(devVibInput);
       currVal = parseOptionalNumber(devCurrInput);
@@ -578,7 +737,7 @@ export function AssetIngestView({
           protocol: devProtocolInput,
           simulator_enabled: devSimInput,
           mqtt_topic: cleanTopic || null,
-          ...(canEditThresholds
+          ...(allowThresholds
             ? {
                 temp_threshold: tempVal,
                 vibration_threshold: vibVal,
@@ -588,6 +747,7 @@ export function AssetIngestView({
               }
             : {}),
         });
+        if (!mountedRef.current) return;
         setDeviceModalMode(null);
         setJustCreatedConn({ device: res.device, connection: res.connection });
         toast.success(`设备 ${res.device.device_id} 已注册接入`, {
@@ -604,7 +764,7 @@ export function AssetIngestView({
           protocol: devProtocolInput,
           simulator_enabled: devSimInput,
           ...(topicChanged && cleanTopic ? { mqtt_topic: cleanTopic } : {}),
-          ...(canEditThresholds
+          ...(allowThresholds
             ? {
                 temp_threshold: tempVal ?? undefined,
                 vibration_threshold: vibVal ?? undefined,
@@ -614,40 +774,45 @@ export function AssetIngestView({
               }
             : {}),
         });
+        if (!mountedRef.current) return;
         setDeviceModalMode(null);
         toast.success(`已更新设备 ${updated.device_id} 配置`);
         await loadAll(false);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
       } else {
         toast.error(deviceModalMode === "create" ? "添加设备失败" : "更新设备失败");
       }
     } finally {
-      setSavingDevice(false);
+      if (mountedRef.current) setSavingDevice(false);
     }
   };
 
   const handleDeleteDevice = async () => {
-    if (!deleteDeviceTarget || deletingDevice) return;
+    if (!canDeleteRef.current || !deleteDeviceTarget || deletingDevice) return;
+    const deletedId = deleteDeviceTarget.device_id;
     setDeletingDevice(true);
     try {
-      await apiClient.deleteDevice(deleteDeviceTarget.device_id);
-      toast.success(`已删除设备 ${deleteDeviceTarget.device_id}`);
-      if (justCreatedConn?.device.device_id === deleteDeviceTarget.device_id) {
-        setJustCreatedConn(null);
-      }
+      await apiClient.deleteDevice(deletedId);
+      if (!mountedRef.current) return;
+      toast.success(`已删除设备 ${deletedId}`);
+      setJustCreatedConn((prev) =>
+        prev?.device.device_id === deletedId ? null : prev,
+      );
       setDeleteDeviceTarget(null);
       await loadAll(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof ApiClientError) {
         toast.error(`[${err.errorCode}] ${err.message}`);
       } else {
         toast.error("删除设备失败");
       }
     } finally {
-      setDeletingDevice(false);
+      if (mountedRef.current) setDeletingDevice(false);
     }
   };
 
@@ -666,6 +831,7 @@ export function AssetIngestView({
     device: DeviceItem,
     preloaded?: DeviceConnectionResponse,
   ) => {
+    if (!canWriteRef.current) return;
     connAbortRef.current?.abort();
     connAbortRef.current = null;
     connActiveDeviceIdRef.current = device.device_id;
@@ -893,14 +1059,14 @@ export function AssetIngestView({
       : activeSnippet;
 
   return (
-    <div data-assets-ingest-view="true" className="mx-auto max-w-5xl space-y-6">
-      {/* Minimal Editorial Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
+    <div data-assets-ingest-view="true" className="w-full space-y-4">
+      {/* Compact Editorial Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
           <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
             UNIFIED PROTOCOL INGESTION &amp; ASSETS
           </div>
-          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h2 className="mt-0.5 text-xl sm:text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
             设备接入与产线管理
           </h2>
         </div>
@@ -921,7 +1087,7 @@ export function AssetIngestView({
                 variant="apple"
                 size="sm"
                 data-create-device-btn="true"
-                onClick={openCreateDeviceModal}
+                onClick={() => openCreateDeviceModal()}
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>添加设备</span>
@@ -940,14 +1106,14 @@ export function AssetIngestView({
         </div>
       </div>
 
-      {/* Section 1: Unified Protocol Data-Plane Live Status Bar */}
+      {/* Section 1: Streamlined Unified Protocol Data-Plane Live Status Bar */}
       <AppleSurface
         as="section"
         data-ingest-status-bar="true"
-        className="liquid-glass-elevated rounded-2xl p-5 space-y-4"
+        className="liquid-glass-elevated rounded-2xl px-4 py-3.5 space-y-3"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="relative flex h-2 w-2">
               {ingestStatus?.mqtt_connected && (
                 <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
@@ -973,76 +1139,76 @@ export function AssetIngestView({
               {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
             </Badge>
           </div>
-          <span className="text-[11px] text-[var(--text-muted)]">
+          <span className="hidden md:inline text-[11px] text-[var(--text-muted)]">
             内置协议模拟与外部真实硬件共享同一 MQTT / HTTP 入库管道
           </span>
         </div>
 
         {loading && !ingestStatus ? (
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             {[0, 1, 2, 3].map((i) => (
-              <Skeleton key={i} className="h-16 rounded-xl" />
+              <Skeleton key={i} className="h-12 rounded-xl" />
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-y-4 sm:grid-cols-4 border-t border-[var(--glass-hairline)] pt-4 sm:divide-x sm:divide-[var(--glass-hairline)]">
+          <div className="grid grid-cols-2 gap-y-3 sm:grid-cols-4 border-t border-[var(--glass-hairline)] pt-2.5 sm:divide-x sm:divide-[var(--glass-hairline)]">
             <div className="pr-3 sm:pr-4">
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <Radio className="h-3 w-3 text-sky-500" />
                 <span>MQTT 累计入库帧</span>
               </div>
-              <div className="mt-1 flex items-baseline gap-2">
+              <div className="mt-0.5 flex items-baseline gap-2">
                 <span
                   data-ingest-mqtt-count="true"
-                  className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]"
+                  className="font-mono text-lg font-medium tabular-nums text-[var(--text-primary)]"
                 >
                   <NumberTicker value={ingestStatus?.mqtt_messages_ingested ?? 0} />
                 </span>
-                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                   {ingestStatus?.mqtt_devices ?? 0} 台设备
                 </span>
               </div>
             </div>
 
             <div className="pl-3 sm:px-4">
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <Wifi className="h-3 w-3 text-violet-500" />
                 <span>HTTP 累计入库帧</span>
               </div>
-              <div className="mt-1 flex items-baseline gap-2">
+              <div className="mt-0.5 flex items-baseline gap-2">
                 <span
                   data-ingest-http-count="true"
-                  className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]"
+                  className="font-mono text-lg font-medium tabular-nums text-[var(--text-primary)]"
                 >
                   <NumberTicker value={ingestStatus?.http_messages_ingested ?? 0} />
                 </span>
-                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                   {ingestStatus?.http_devices ?? 0} 台设备
                 </span>
               </div>
             </div>
 
             <div className="pr-3 sm:px-4">
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <Cpu className="h-3 w-3 text-emerald-500" />
                 <span>内置协议模拟</span>
               </div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="font-mono text-xl font-medium tabular-nums text-[var(--text-primary)]">
+              <div className="mt-0.5 flex items-baseline gap-2">
+                <span className="font-mono text-lg font-medium tabular-nums text-[var(--text-primary)]">
                   <NumberTicker value={ingestStatus?.active_simulated_devices ?? 0} />
                 </span>
-                <span className="text-[11px] text-[var(--text-muted)]">
+                <span className="text-[10.5px] text-[var(--text-muted)]">
                   / {devices.length} 台总设备
                 </span>
               </div>
             </div>
 
             <div className="pl-3 sm:pl-4">
-              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                 <Activity className="h-3 w-3 text-[var(--text-secondary)]" />
                 <span>最近协议入库</span>
               </div>
-              <div className="mt-1.5 space-y-0.5 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+              <div className="mt-1 space-y-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]">
                 <div>
                   MQTT{" "}
                   {ingestStatus?.last_mqtt_ingest_at
@@ -1073,7 +1239,7 @@ export function AssetIngestView({
         </div>
       )}
 
-      {justCreatedConn && (
+      {canWrite && justCreatedConn && (
         <div
           data-just-created-banner="true"
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-4 py-3 text-xs"
@@ -1113,362 +1279,723 @@ export function AssetIngestView({
         </div>
       )}
 
-      {/* Section 2: Production Lines */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between px-1">
-          <div className="flex items-center gap-2">
-            <Factory className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-            <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
-              产线列表
-            </h3>
-            <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
-              {lines.length}
+      {/* Section 2: Master-Detail Workspace (Desktop: 300px Left Line Sidebar + Right Device Ledger | <lg: Top Searchable Line Bar + Device Ledger) */}
+      <div
+        data-assets-master-detail="true"
+        className="grid grid-cols-1 gap-4 lg:grid-cols-[300px_minmax(0,1fr)] items-start"
+      >
+        {/* Narrow / Mobile (< lg) Searchable Production Line Bar */}
+        <div
+          data-assets-mobile-line-selector="true"
+          className="lg:hidden space-y-2"
+        >
+          <div className="flex items-center justify-between px-1 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+              <Factory className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <span>产线筛选</span>
+              <span className="font-mono text-[11px] font-normal tabular-nums text-[var(--text-muted)]">
+                {lines.length}
+              </span>
             </span>
+            {canDelete && selectedLineSummary && (
+              <button
+                type="button"
+                aria-label={`删除当前产线 ${selectedLineSummary.line_id}`}
+                data-mobile-delete-selected-line="true"
+                onClick={() => requestDeleteLineFromSummary(selectedLineSummary)}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>删除产线</span>
+              </button>
+            )}
           </div>
-          {selectedLineFilter !== "all" && (
-            <button
-              type="button"
-              onClick={() => setSelectedLineFilter("all")}
-              className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              显示全部产线
-            </button>
-          )}
+          <SmartLineSelector
+            lines={lineSummaries}
+            value={selectedLineFilter}
+            onChange={(nextLine) => {
+              setSelectedLineFilter(nextLine);
+              setCurrentPage(1);
+            }}
+            totalDevices={lineTotals.deviceCount}
+            totalOnline={lineTotals.onlineCount}
+            totalAlerts={lineTotals.alertCount}
+            mode="combobox"
+            canDelete={canDelete}
+            onRequestDeleteLine={requestDeleteLineFromSummary}
+            testScope="assets-mobile"
+          />
         </div>
 
-        {loading && lines.length === 0 ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {[0, 1].map((i) => (
-              <Skeleton key={i} className="h-24 rounded-2xl" />
-            ))}
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {lines.map((line, idx) => {
-              const isSelected = selectedLineFilter === line.line_id;
-              return (
-                <motion.div
-                  key={line.line_id}
-                  initial={prefersReduced ? false : { opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{
-                    duration: 0.24,
-                    delay: appleStaggerDelay(idx, 0.032),
-                    ease: APPLE_EASE,
-                  }}
-                  onPointerMove={lineSpotlight.onPointerMove}
-                  onPointerLeave={lineSpotlight.onPointerLeave}
-                  data-apple-surface="true"
-                  data-line-card={line.line_id}
-                  onClick={() =>
-                    setSelectedLineFilter((prev) =>
-                      prev === line.line_id ? "all" : line.line_id,
-                    )
-                  }
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedLineFilter((prev) =>
-                        prev === line.line_id ? "all" : line.line_id,
-                      );
-                    }
-                  }}
-                  className={cn(
-                    "apple-surface liquid-glass group relative flex flex-col justify-between rounded-2xl p-4 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                    isSelected
-                      ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
-                      : "hover:border-[var(--glass-border-strong)]",
-                  )}
+        {/* Desktop (>= lg) Master Left Sidebar: Production Lines Navigation */}
+        <aside
+          aria-label="产线导航"
+          data-assets-line-sidebar="true"
+          className="hidden lg:block"
+        >
+        <AppleSurface
+          className="liquid-glass-elevated flex flex-col overflow-hidden rounded-2xl"
+        >
+          <div className="space-y-2.5 border-b border-[var(--glass-hairline)] p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Factory className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
+                  产线导航
+                </h3>
+                <span
+                  data-assets-line-count="true"
+                  className="rounded-full bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
-                          {line.line_id}
+                  {lines.length}
+                </span>
+              </div>
+              {canWrite && (
+                <button
+                  type="button"
+                  aria-label="快速新建产线"
+                  title="新建产线"
+                  onClick={openCreateLineModal}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Instant Line Search Box */}
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={lineSearchQuery}
+                onChange={(e) => setLineSearchQuery(e.target.value)}
+                placeholder="搜索产线名称或 ID…"
+                aria-label="搜索产线"
+                data-assets-line-search="true"
+                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              />
+              {lineSearchQuery && (
+                <button
+                  type="button"
+                  aria-label="清空产线搜索"
+                  data-assets-line-search-clear="true"
+                  onClick={() => setLineSearchQuery("")}
+                  className="absolute right-2 top-2 flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Pinned First Item: All Production Lines */}
+          <div className="border-b border-[var(--glass-hairline)] p-2">
+            <button
+              type="button"
+              data-line-nav-item="all"
+              data-selected={selectedLineFilter === "all" ? "true" : undefined}
+              onClick={() => {
+                setSelectedLineFilter("all");
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                selectedLineFilter === "all"
+                  ? "bg-black/[0.06] dark:bg-white/[0.09] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
+                  : "hover:bg-[var(--surface-subtle)]",
+              )}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                  <span>全部产线</span>
+                  <span className="font-mono text-[10.5px] font-normal tabular-nums text-[var(--text-muted)]">
+                    {lines.length} 条
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                  <span>设备 {lineTotals.deviceCount}</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    在线 {lineTotals.onlineCount}
+                  </span>
+                  <span
+                    className={cn(
+                      lineTotals.alertCount > 0
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-[var(--text-muted)]",
+                    )}
+                  >
+                    告警 {lineTotals.alertCount}
+                  </span>
+                </div>
+              </div>
+              {selectedLineFilter === "all" && (
+                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+              )}
+            </button>
+          </div>
+
+          {/* Independently Scrollable Compact Line List */}
+          <div
+            data-assets-line-list="true"
+            className="max-h-[480px] overflow-y-auto p-2 space-y-1"
+          >
+            {loading && lines.length === 0 ? (
+              <div className="space-y-1.5 p-1">
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-14 rounded-xl" />
+                ))}
+              </div>
+            ) : filteredSidebarLines.length === 0 ? (
+              <div className="space-y-2 py-8 text-center text-xs text-[var(--text-muted)]">
+                <div>未找到匹配的产线</div>
+                {lineSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setLineSearchQuery("")}
+                    className="text-[11px] font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
+                  >
+                    清空搜索词
+                  </button>
+                )}
+              </div>
+            ) : (
+              filteredSidebarLines.map((line) => {
+                const isSelected = selectedLineFilter === line.line_id;
+                const hasAlert = line.alert_count > 0 || line.fault_count > 0;
+                return (
+                  <div
+                    key={line.line_id}
+                    data-line-card={line.line_id}
+                    data-selected={isSelected ? "true" : undefined}
+                    className={cn(
+                      "group relative flex items-start gap-1 rounded-xl p-1 transition-colors",
+                      isSelected
+                        ? "bg-black/[0.06] dark:bg-white/[0.09] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
+                        : "hover:bg-[var(--surface-subtle)]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      data-line-nav-item={line.line_id}
+                      data-selected={isSelected ? "true" : undefined}
+                      onClick={() => {
+                        setSelectedLineFilter(line.line_id);
+                        setCurrentPage(1);
+                      }}
+                      className="min-w-0 flex-1 rounded-lg px-1.5 py-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        {hasAlert && (
+                          <span
+                            aria-hidden="true"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-400"
+                          />
+                        )}
+                        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                          {line.name}
                         </span>
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                        <span className="truncate">{line.line_id}</span>
                         {line.location && (
-                          <span className="truncate text-[11px] text-[var(--text-muted)]">
+                          <span className="truncate font-sans opacity-80">
                             · {line.location}
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 truncate text-[13px] font-medium text-[var(--text-primary)]">
-                        {line.name}
+                      <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                        <span>设备 {line.device_count}</span>
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          在线 {line.online_count}
+                        </span>
+                        <span
+                          className={cn(
+                            hasAlert
+                              ? "font-medium text-amber-600 dark:text-amber-400"
+                              : "text-[var(--text-muted)]",
+                          )}
+                        >
+                          告警 {line.alert_count}
+                        </span>
                       </div>
-                    </div>
+                    </button>
 
                     {canDelete && (
                       <button
                         type="button"
                         aria-label={`删除产线 ${line.line_id}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteLineTarget(line);
-                        }}
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-70 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 cursor-pointer"
+                        data-line-delete-btn={line.line_id}
+                        onClick={() => requestDeleteLineFromSummary(line)}
+                        className="mt-1 mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 focus-visible:opacity-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3 w-3" />
                       </button>
                     )}
                   </div>
-
-                  <div className="mt-3 flex items-center gap-3 border-t border-[var(--glass-hairline)] pt-2.5 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
-                    <span>设备 {line.device_count}</span>
-                    <span className="text-emerald-600 dark:text-emerald-400">
-                      在线 {line.online_count}
-                    </span>
-                    <span
-                      className={cn(
-                        line.alert_count > 0
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "text-[var(--text-muted)]",
-                      )}
-                    >
-                      告警 {line.alert_count}
-                    </span>
-                  </div>
-                </motion.div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
-        )}
-      </section>
+        </AppleSurface>
+        </aside>
 
-      {/* Section 3: Device Ingestion Registry */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-1">
-          <div className="flex items-center gap-2">
-            <h3 className="m-0 text-sm font-semibold text-[var(--text-primary)]">
-              设备接入清单
-            </h3>
-            <span className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
-              {filteredDevices.length}
-            </span>
-            {selectedLineFilter !== "all" && (
-              <Badge variant="mono">{selectedLineFilter}</Badge>
+        {/* Right Detail Panel: Device Ingestion Ledger */}
+        <section
+          data-assets-device-panel="true"
+          className="min-w-0 space-y-3"
+        >
+          {/* Context Header */}
+          <div
+            data-assets-ledger-context="true"
+            className="flex flex-wrap items-center justify-between gap-2 px-0.5"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h3 className="m-0 truncate text-sm font-semibold text-[var(--text-primary)]">
+                {selectedLineSummary ? selectedLineSummary.name : "全部产线 · 设备台账"}
+              </h3>
+              {selectedLineSummary && (
+                <Badge variant="mono">{selectedLineSummary.line_id}</Badge>
+              )}
+              <span
+                data-assets-device-count="true"
+                className="font-mono text-xs tabular-nums text-[var(--text-muted)]"
+              >
+                {filteredDevices.length === devices.length
+                  ? `${devices.length} 台`
+                  : `${filteredDevices.length} / ${devices.length} 台`}
+              </span>
+              {selectedLineSummary && (
+                <button
+                  type="button"
+                  data-assets-reset-line-btn="true"
+                  onClick={() => {
+                    setSelectedLineFilter("all");
+                    setCurrentPage(1);
+                  }}
+                  className="text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md px-1"
+                >
+                  查看全部产线
+                </button>
+              )}
+            </div>
+
+            {canWrite && selectedLineSummary && (
+              <RippleButton
+                variant="glass"
+                size="xs"
+                data-add-device-in-line-btn="true"
+                onClick={() => openCreateDeviceModal(selectedLineSummary.line_id)}
+              >
+                <Plus className="h-3 w-3" />
+                <span>向 {selectedLineSummary.line_id} 添加设备</span>
+              </RippleButton>
             )}
           </div>
 
-          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
-            {(
-              [
-                { id: "all", label: "全部协议" },
-                { id: "mqtt", label: "MQTT" },
-                { id: "http", label: "HTTP" },
-              ] as const
-            ).map((opt) => {
-              const active = protocolFilter === opt.id;
-              return (
+          {/* Device Search + Protocol & Status Filters */}
+          <div
+            data-assets-filter-toolbar="true"
+            className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+          >
+            <div className="relative min-w-0 flex-1 sm:min-w-[200px] sm:max-w-[300px]">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={deviceSearchQuery}
+                onChange={(e) => {
+                  setDeviceSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="搜索设备名 / device_id / 类型…"
+                aria-label="搜索台账设备"
+                data-assets-device-search="true"
+                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              />
+              {deviceSearchQuery && (
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => setProtocolFilter(opt.id)}
-                  className={cn(
-                    "relative rounded-full px-3 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                    opt.id !== "all" && "font-mono",
-                    active
-                      ? "text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                  )}
+                  aria-label="清空设备搜索"
+                  data-assets-device-search-clear="true"
+                  onClick={() => {
+                    setDeviceSearchQuery("");
+                    setCurrentPage(1);
+                  }}
+                  className="absolute right-2 top-2 flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
-                  {active && (
-                    <motion.span
-                      layoutId="assets-protocol-pill"
-                      transition={APPLE_SPRING}
-                      aria-hidden="true"
-                      className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                    />
-                  )}
-                  <span className="relative z-10">{opt.label}</span>
+                  <X className="h-3 w-3" />
                 </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
-          {loading && devices.length === 0 ? (
-            <div className="space-y-2 p-4">
-              {[0, 1, 2, 3].map((i) => (
-                <Skeleton key={i} className="h-14 rounded-xl" />
-              ))}
-            </div>
-          ) : filteredDevices.length === 0 ? (
-            <div className="py-14 text-center text-xs text-[var(--text-muted)]">
-              当前筛选条件下暂无设备。
-              {canWrite && (
-                <div className="mt-3">
-                  <RippleButton
-                    variant="glass"
-                    size="xs"
-                    onClick={openCreateDeviceModal}
-                  >
-                    <Plus className="h-3 w-3" />
-                    <span>立即添加设备</span>
-                  </RippleButton>
-                </div>
               )}
             </div>
-          ) : (
-            <div className="divide-y divide-[var(--glass-hairline)]">
-              {filteredDevices.map((dev, idx) => {
-                const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
-                const isHttp = dev.protocol === "http";
-                return (
-                  <motion.div
-                    key={dev.device_id}
-                    initial={prefersReduced ? false : { opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{
-                      duration: 0.22,
-                      delay: appleStaggerDelay(idx, 0.028),
-                      ease: APPLE_EASE,
-                    }}
-                    data-asset-device-row={dev.device_id}
-                    className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]"
-                  >
-                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
-                      <span
-                        title={st.label}
-                        className={cn(
-                          "mt-1.5 sm:mt-0 h-2 w-2 shrink-0 rounded-full",
-                          st.dot,
-                        )}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
-                            {dev.name}
-                          </span>
-                          <span
-                            className={cn(
-                              "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium uppercase leading-none",
-                              isHttp
-                                ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                                : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-                            )}
-                          >
-                            {dev.protocol}
-                          </span>
-                          <span
-                            className={cn(
-                              "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
-                              dev.simulator_enabled
-                                ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
-                                : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-                            )}
-                          >
-                            {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[var(--text-muted)]">
-                          <span>{dev.device_id}</span>
-                          <span>·</span>
-                          <span>{dev.line_id}</span>
-                          <span>·</span>
-                          <span>{dev.device_type}</span>
-                          {dev.mqtt_topic && dev.protocol === "mqtt" && (
-                            <>
-                              <span className="hidden sm:inline">·</span>
-                              <span className="hidden sm:inline truncate max-w-[260px]">
-                                {dev.mqtt_topic}
-                              </span>
-                            </>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Protocol Filter */}
+              <div
+                role="tablist"
+                aria-label="协议筛选"
+                data-assets-protocol-filter="true"
+                className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                {(
+                  [
+                    { id: "all", label: "全部协议" },
+                    { id: "mqtt", label: "MQTT" },
+                    { id: "http", label: "HTTP" },
+                  ] as const
+                ).map((opt) => {
+                  const active = protocolFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-assets-protocol-tab={opt.id}
+                      onClick={() => {
+                        setProtocolFilter(opt.id);
+                        setCurrentPage(1);
+                      }}
+                      className={cn(
+                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        opt.id !== "all" && "font-mono",
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="assets-protocol-pill"
+                          transition={APPLE_SPRING}
+                          aria-hidden="true"
+                          className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                        />
+                      )}
+                      <span className="relative z-10">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Status Filter */}
+              <div
+                role="tablist"
+                aria-label="设备状态筛选"
+                data-assets-status-filter="true"
+                className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                {(
+                  [
+                    { id: "all", label: "全部" },
+                    { id: "alert", label: "告警" },
+                    { id: "online", label: "在线" },
+                    { id: "offline", label: "离线" },
+                  ] as const
+                ).map((opt) => {
+                  const active = statusFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-assets-status-tab={opt.id}
+                      onClick={() => {
+                        setStatusFilter(opt.id);
+                        setCurrentPage(1);
+                      }}
+                      className={cn(
+                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        active
+                          ? "text-[var(--text-primary)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="assets-status-pill"
+                          transition={APPLE_SPRING}
+                          aria-hidden="true"
+                          className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                        />
+                      )}
+                      <span className="relative z-10">{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Device List Container */}
+          <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
+            {loading && devices.length === 0 ? (
+              <div className="space-y-2 p-4">
+                {[0, 1, 2, 3].map((i) => (
+                  <Skeleton key={i} className="h-14 rounded-xl" />
+                ))}
+              </div>
+            ) : filteredDevices.length === 0 ? (
+              <div
+                data-assets-empty-devices="true"
+                className="py-12 text-center text-xs text-[var(--text-muted)]"
+              >
+                <div>
+                  {hasDeviceFilters
+                    ? "当前筛选条件下暂无匹配设备。"
+                    : selectedLineFilter !== "all"
+                      ? "当前产线下暂未接入设备。"
+                      : "当前暂无已接入设备。"}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  {hasDeviceFilters && (
+                    <RippleButton
+                      variant="glass"
+                      size="xs"
+                      data-assets-clear-filters-btn="true"
+                      onClick={() => {
+                        setDeviceSearchQuery("");
+                        setProtocolFilter("all");
+                        setStatusFilter("all");
+                        setCurrentPage(1);
+                      }}
+                    >
+                      <X className="h-3 w-3" />
+                      <span>清空设备筛选</span>
+                    </RippleButton>
+                  )}
+                  {selectedLineFilter !== "all" && (
+                    <RippleButton
+                      variant="glass"
+                      size="xs"
+                      data-assets-empty-reset-line-btn="true"
+                      onClick={() => {
+                        setSelectedLineFilter("all");
+                        setCurrentPage(1);
+                      }}
+                    >
+                      <Factory className="h-3 w-3" />
+                      <span>查看全部产线</span>
+                    </RippleButton>
+                  )}
+                  {canWrite && (
+                    <RippleButton
+                      variant="apple"
+                      size="xs"
+                      onClick={() => openCreateDeviceModal()}
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>立即添加设备</span>
+                    </RippleButton>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div
+                data-assets-device-list="true"
+                className="divide-y divide-[var(--glass-hairline)]"
+              >
+                {paginatedDevices.items.map((dev, idx) => {
+                  const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
+                  const isHttp = dev.protocol === "http";
+                  return (
+                    <motion.div
+                      key={dev.device_id}
+                      initial={prefersReduced ? false : { opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{
+                        duration: 0.2,
+                        delay: appleStaggerDelay(idx, 0.022),
+                        ease: APPLE_EASE,
+                      }}
+                      data-asset-device-row={dev.device_id}
+                      className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5 transition-colors hover:bg-[var(--surface-subtle)]"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+                        <span
+                          title={st.label}
+                          className={cn(
+                            "mt-1.5 sm:mt-0 h-2 w-2 shrink-0 rounded-full",
+                            st.dot,
                           )}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">
+                              {dev.name}
+                            </span>
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium uppercase leading-none",
+                                isHttp
+                                  ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                  : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                              )}
+                            >
+                              {dev.protocol}
+                            </span>
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                                dev.simulator_enabled
+                                  ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
+                                  : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                              )}
+                            >
+                              {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                            <span>{dev.device_id}</span>
+                            <span>·</span>
+                            <span>{dev.line_id}</span>
+                            <span>·</span>
+                            <span>{dev.device_type}</span>
+                            {dev.mqtt_topic && dev.protocol === "mqtt" && (
+                              <>
+                                <span className="hidden xl:inline">·</span>
+                                <span className="hidden xl:inline truncate max-w-[220px]">
+                                  {dev.mqtt_topic}
+                                </span>
+                              </>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end">
-                      <div className="text-right font-mono text-xs tabular-nums">
-                        <div className="text-[var(--text-primary)]">
-                          {dev.latest_health_score !== null &&
-                          Number.isFinite(dev.latest_health_score)
-                            ? `${dev.latest_health_score.toFixed(1)} 分`
-                            : "待首帧"}
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 sm:justify-end">
+                        <div className="text-right font-mono text-xs tabular-nums">
+                          <div className="text-[var(--text-primary)]">
+                            {dev.latest_health_score !== null &&
+                            Number.isFinite(dev.latest_health_score)
+                              ? `${dev.latest_health_score.toFixed(1)} 分`
+                              : "待首帧"}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {st.label}
+                          </div>
                         </div>
-                        <div className="text-[10.5px] text-[var(--text-muted)]">
-                          {st.label}
-                        </div>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <RippleButton
-                          variant="glass"
-                          size="xs"
-                          data-device-metrics-btn={dev.device_id}
-                          title={`查看或配置 ${dev.device_id} 物模型指标`}
-                          onClick={() =>
-                            setMetricsModalDevice({
-                              device_id: dev.device_id,
-                              name: dev.name,
-                              line_id: dev.line_id,
-                            })
-                          }
-                        >
-                          <SlidersHorizontal className="h-3 w-3" />
-                          <span>物模型指标</span>
-                        </RippleButton>
-                        {onJumpToKnowledge && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <RippleButton
                             variant="glass"
                             size="xs"
-                            data-device-kb-btn={dev.device_id}
-                            title={`查看或管理 ${dev.device_id} 专属维修手册`}
-                            onClick={() => onJumpToKnowledge(dev.device_id)}
+                            data-device-metrics-btn={dev.device_id}
+                            title={`查看或配置 ${dev.device_id} 物模型指标`}
+                            onClick={() =>
+                              setMetricsModalDevice({
+                                device_id: dev.device_id,
+                                name: dev.name,
+                                line_id: dev.line_id,
+                              })
+                            }
                           >
-                            <BookOpen className="h-3 w-3" />
-                            <span>手册</span>
+                            <SlidersHorizontal className="h-3 w-3" />
+                            <span>物模型指标</span>
                           </RippleButton>
-                        )}
-                        {canWrite && (
-                          <>
+                          {onJumpToKnowledge && (
                             <RippleButton
                               variant="glass"
                               size="xs"
-                              data-device-conn-btn={dev.device_id}
-                              onClick={() => void openConnectionModal(dev)}
+                              data-device-kb-btn={dev.device_id}
+                              title={`查看或管理 ${dev.device_id} 专属维修手册`}
+                              onClick={() => onJumpToKnowledge(dev.device_id)}
                             >
-                              <KeyRound className="h-3 w-3" />
-                              <span>接入凭证</span>
+                              <BookOpen className="h-3 w-3" />
+                              <span>手册</span>
                             </RippleButton>
+                          )}
+                          {canWrite && (
+                            <>
+                              <RippleButton
+                                variant="glass"
+                                size="xs"
+                                data-device-conn-btn={dev.device_id}
+                                onClick={() => void openConnectionModal(dev)}
+                              >
+                                <KeyRound className="h-3 w-3" />
+                                <span>接入凭证</span>
+                              </RippleButton>
+                              <button
+                                type="button"
+                                aria-label={`编辑设备 ${dev.device_id}`}
+                                onClick={() => openEditDeviceModal(dev)}
+                                className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                            </>
+                          )}
+                          {canDelete && (
                             <button
                               type="button"
-                              aria-label={`编辑设备 ${dev.device_id}`}
-                              onClick={() => openEditDeviceModal(dev)}
-                              className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                              aria-label={`删除设备 ${dev.device_id}`}
+                              onClick={() => setDeleteDeviceTarget(dev)}
+                              className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                             >
-                              <Pencil className="h-3 w-3" />
+                              <Trash2 className="h-3 w-3" />
                             </button>
-                          </>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            aria-label={`删除设备 ${dev.device_id}`}
-                            onClick={() => setDeleteDeviceTarget(dev)}
-                            className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        )}
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  </motion.div>
-                );
-              })}
-            </div>
-          )}
-        </AppleSurface>
+                    </motion.div>
+                  );
+                })}
+              </div>
+            )}
 
-        {!canWrite && (
-          <p className="px-1 text-xs text-[var(--text-muted)]">
-            只读巡检视角：当前账号可查看统一协议数据面与设备台账，新建/编辑设备及查看接入凭证需运维员或管理员权限。
-          </p>
-        )}
-      </section>
+            {/* Pagination Footer */}
+            {paginatedDevices.hasPagination && (
+              <div
+                data-assets-pagination="true"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2.5 text-xs text-[var(--text-muted)]"
+              >
+                <span className="font-mono text-[11px] tabular-nums">
+                  显示 {paginatedDevices.startIndex + 1}–{paginatedDevices.endIndex} / 共{" "}
+                  {paginatedDevices.totalItems} 台 · 第 {paginatedDevices.page}/
+                  {paginatedDevices.totalPages} 页
+                </span>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="上一页设备"
+                    data-assets-page-prev="true"
+                    disabled={paginatedDevices.page <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    <span>上一页</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="下一页设备"
+                    data-assets-page-next="true"
+                    disabled={paginatedDevices.page >= paginatedDevices.totalPages}
+                    onClick={() =>
+                      setCurrentPage((p) =>
+                        Math.min(paginatedDevices.totalPages, p + 1),
+                      )
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  >
+                    <span>下一页</span>
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </AppleSurface>
+
+          {!canWrite && (
+            <p className="px-1 text-xs text-[var(--text-muted)]">
+              只读巡检视角：当前账号可查看统一协议数据面与设备台账，新建/编辑设备及查看接入凭证需运维员或管理员权限。
+            </p>
+          )}
+        </section>
+      </div>
 
       {/* Dialog 1: Create Production Line */}
       <Dialog
