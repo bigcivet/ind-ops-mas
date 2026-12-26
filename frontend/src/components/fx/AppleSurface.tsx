@@ -10,14 +10,25 @@ export function useAppleSpotlight<T extends HTMLElement>() {
   const prefersReduced = useReducedMotion();
   const rafRef = React.useRef<number | null>(null);
   const pendingRef = React.useRef<{ el: T; x: number; y: number } | null>(null);
+  const rectCacheRef = React.useRef<{ el: T; left: number; top: number; ts: number } | null>(
+    null,
+  );
 
   React.useEffect(() => {
+    const invalidateCache = () => {
+      rectCacheRef.current = null;
+    };
+    window.addEventListener("scroll", invalidateCache, { passive: true, capture: true });
+    window.addEventListener("resize", invalidateCache, { passive: true });
     return () => {
+      window.removeEventListener("scroll", invalidateCache, true);
+      window.removeEventListener("resize", invalidateCache);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       pendingRef.current = null;
+      rectCacheRef.current = null;
     };
   }, []);
 
@@ -25,11 +36,18 @@ export function useAppleSpotlight<T extends HTMLElement>() {
     (e: React.PointerEvent<T>) => {
       if (prefersReduced || e.pointerType === "touch") return;
       const el = e.currentTarget;
-      const rect = el.getBoundingClientRect();
+      const now = e.timeStamp;
+      let cache = rectCacheRef.current;
+      // Refresh bounding rect only on target change, scroll/resize invalidation, or >250ms staleness
+      if (!cache || cache.el !== el || now - cache.ts > 250) {
+        const rect = el.getBoundingClientRect();
+        cache = { el, left: rect.left, top: rect.top, ts: now };
+        rectCacheRef.current = cache;
+      }
       pendingRef.current = {
         el,
-        x: e.clientX - rect.left,
-        y: e.clientY - rect.top,
+        x: e.clientX - cache.left,
+        y: e.clientY - cache.top,
       };
       if (rafRef.current === null) {
         rafRef.current = window.requestAnimationFrame(() => {
@@ -46,6 +64,9 @@ export function useAppleSpotlight<T extends HTMLElement>() {
   );
 
   const handlePointerLeave = React.useCallback((e: React.PointerEvent<T>) => {
+    if (rectCacheRef.current?.el === e.currentTarget) {
+      rectCacheRef.current = null;
+    }
     if (pendingRef.current?.el === e.currentTarget) {
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);

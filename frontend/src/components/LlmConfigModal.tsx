@@ -495,7 +495,7 @@ export function LlmConfigModal({
                               disabled={isBusy}
                               onClick={() => handleSelectPreset(preset)}
                               className={cn(
-                                "group flex flex-col items-start rounded-xl border p-2.5 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50",
+                                "group flex flex-col items-start rounded-xl border p-2.5 text-left transition-[background-color,border-color,color] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50",
                                 selected
                                   ? "border-[var(--text-primary)]/40 bg-[var(--surface-hover)] shadow-sm"
                                   : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",

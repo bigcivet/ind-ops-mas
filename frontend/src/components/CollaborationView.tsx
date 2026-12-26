@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -144,7 +145,7 @@ function formatMs(ms: number | null | undefined, decimals = 1): string {
   return `${ms.toFixed(decimals)} ms`;
 }
 
-export function CollaborationView({
+export const CollaborationView = memo(function CollaborationView({
   userRole,
   initialDeviceId,
   initialQuery,
@@ -235,8 +236,20 @@ export function CollaborationView({
           apiClient.listAlerts({ signal: controller.signal }),
         ]);
         if (disposed || controller.signal.aborted) return;
-        if (devRes.status === "fulfilled") setDevices(devRes.value.devices);
-        if (alertRes.status === "fulfilled") setAlerts(alertRes.value.alerts);
+        if (devRes.status === "fulfilled") {
+          setDevices((prev) =>
+            JSON.stringify(prev) === JSON.stringify(devRes.value.devices)
+              ? prev
+              : devRes.value.devices,
+          );
+        }
+        if (alertRes.status === "fulfilled") {
+          setAlerts((prev) =>
+            JSON.stringify(prev) === JSON.stringify(alertRes.value.alerts)
+              ? prev
+              : alertRes.value.alerts,
+          );
+        }
       } catch (err) {
         if (!isAbortError(err)) {
           // Keep last known summary silently without interrupting user input
@@ -583,7 +596,7 @@ export function CollaborationView({
          ================================================================ */}
       <div
         className={cn(
-          "flex flex-col items-center text-center transition-all duration-300",
+          "flex flex-col items-center text-center transition-[padding] duration-200",
           isHomeIdle ? "pt-6 sm:pt-10" : "pt-1",
         )}
       >
@@ -1316,4 +1329,4 @@ export function CollaborationView({
       )}
     </div>
   );
-}
+});

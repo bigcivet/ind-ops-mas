@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -49,7 +50,6 @@ import {
   APPLE_EASE,
   APPLE_POPOVER_TRANSITION,
   APPLE_SPRING,
-  appleStaggerDelay,
 } from "../lib/motion";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
@@ -151,7 +151,7 @@ interface MiniSparklineProps {
   theme: "dark" | "light";
 }
 
-function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps) {
+const MiniSparkline = memo(function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps) {
   const width = 46;
   const height = 16;
   const padX = 2;
@@ -239,7 +239,7 @@ function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps)
       />
     </svg>
   );
-}
+});
 
 export function DashboardView({
   userRole,
@@ -521,22 +521,55 @@ export function DashboardView({
         ]);
         if (signal.aborted) return;
 
-        if (linesRes) setProductionLines(linesRes.lines);
-        setDevices(devRes.devices);
-        setAlerts(alertRes.alerts);
+        if (linesRes) {
+          setProductionLines((prev) =>
+            JSON.stringify(prev) === JSON.stringify(linesRes.lines) ? prev : linesRes.lines,
+          );
+        }
+        setDevices((prev) =>
+          JSON.stringify(prev) === JSON.stringify(devRes.devices) ? prev : devRes.devices,
+        );
+        setAlerts((prev) =>
+          JSON.stringify(prev) === JSON.stringify(alertRes.alerts) ? prev : alertRes.alerts,
+        );
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
-          setTelemetry(telRes.records);
+          setTelemetry((prev) => {
+            const next = telRes.records;
+            if (
+              prev.length === next.length &&
+              prev.length > 0 &&
+              prev[0]?.ts === next[0]?.ts &&
+              prev[0]?.id === next[0]?.id &&
+              prev[prev.length - 1]?.ts === next[next.length - 1]?.ts &&
+              prev[prev.length - 1]?.id === next[next.length - 1]?.id
+            ) {
+              return prev;
+            }
+            return next;
+          });
           setSparklinesByDevice((prev) => {
+            const sliced = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            const cur = getOwn(prev, targetDeviceId);
+            if (
+              cur &&
+              cur.length === sliced.length &&
+              cur.length > 0 &&
+              cur[cur.length - 1]?.ts === sliced[sliced.length - 1]?.ts
+            ) {
+              return prev;
+            }
             const next = Object.assign(
               Object.create(null) as Record<string, TelemetryPoint[]>,
               prev,
             );
-            next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            next[targetDeviceId] = sliced;
             return next;
           });
         }
         if (metricsRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
-          setDeviceMetrics(metricsRes.items);
+          setDeviceMetrics((prev) =>
+            JSON.stringify(prev) === JSON.stringify(metricsRes.items) ? prev : metricsRes.items,
+          );
           setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
@@ -712,22 +745,55 @@ export function DashboardView({
 
         if (disposed || controller.signal.aborted) return;
 
-        if (linesRes) setProductionLines(linesRes.lines);
-        setDevices(devRes.devices);
-        setAlerts(alertRes.alerts);
+        if (linesRes) {
+          setProductionLines((prev) =>
+            JSON.stringify(prev) === JSON.stringify(linesRes.lines) ? prev : linesRes.lines,
+          );
+        }
+        setDevices((prev) =>
+          JSON.stringify(prev) === JSON.stringify(devRes.devices) ? prev : devRes.devices,
+        );
+        setAlerts((prev) =>
+          JSON.stringify(prev) === JSON.stringify(alertRes.alerts) ? prev : alertRes.alerts,
+        );
         if (telRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
-          setTelemetry(telRes.records);
+          setTelemetry((prev) => {
+            const next = telRes.records;
+            if (
+              prev.length === next.length &&
+              prev.length > 0 &&
+              prev[0]?.ts === next[0]?.ts &&
+              prev[0]?.id === next[0]?.id &&
+              prev[prev.length - 1]?.ts === next[next.length - 1]?.ts &&
+              prev[prev.length - 1]?.id === next[next.length - 1]?.id
+            ) {
+              return prev;
+            }
+            return next;
+          });
           setSparklinesByDevice((prev) => {
+            const sliced = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            const cur = getOwn(prev, targetDeviceId);
+            if (
+              cur &&
+              cur.length === sliced.length &&
+              cur.length > 0 &&
+              cur[cur.length - 1]?.ts === sliced[sliced.length - 1]?.ts
+            ) {
+              return prev;
+            }
             const next = Object.assign(
               Object.create(null) as Record<string, TelemetryPoint[]>,
               prev,
             );
-            next[targetDeviceId] = sortTelemetryAsc(telRes.records).slice(-SPARKLINE_LIMIT);
+            next[targetDeviceId] = sliced;
             return next;
           });
         }
         if (metricsRes && targetDeviceId && targetDeviceId === selectedDeviceIdRef.current) {
-          setDeviceMetrics(metricsRes.items);
+          setDeviceMetrics((prev) =>
+            JSON.stringify(prev) === JSON.stringify(metricsRes.items) ? prev : metricsRes.items,
+          );
           setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
@@ -1328,7 +1394,7 @@ export function DashboardView({
                 data-density={density}
                 className={cn(density === "compact" ? "space-y-0.5" : "space-y-1")}
               >
-                {paginatedDevices.items.map((dev, idx) => {
+                {paginatedDevices.items.map((dev) => {
                   const isSelected = dev.device_id === selectedDeviceId;
                   const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                   const score = dev.latest_health_score;
@@ -1345,17 +1411,10 @@ export function DashboardView({
 
                   if (density === "compact") {
                     return (
-                      <motion.div
+                      <div
                         key={dev.device_id}
                         role="button"
                         tabIndex={0}
-                        initial={prefersReduced ? false : { opacity: 0, y: 4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{
-                          duration: 0.16,
-                          delay: appleStaggerDelay(idx, 0.015),
-                          ease: APPLE_EASE,
-                        }}
                         data-monitor-device-item={dev.device_id}
                         data-monitor-row-density="compact"
                         data-selected={isSelected ? "true" : undefined}
@@ -1423,22 +1482,15 @@ export function DashboardView({
                               : "—"}
                           </span>
                         </div>
-                      </motion.div>
+                      </div>
                     );
                   }
 
                   return (
-                    <motion.div
+                    <div
                       key={dev.device_id}
                       role="button"
                       tabIndex={0}
-                      initial={prefersReduced ? false : { opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{
-                        duration: 0.22,
-                        delay: appleStaggerDelay(idx, 0.025),
-                        ease: APPLE_EASE,
-                      }}
                       data-monitor-device-item={dev.device_id}
                       data-monitor-row-density="standard"
                       data-selected={isSelected ? "true" : undefined}
@@ -1530,7 +1582,7 @@ export function DashboardView({
                           )}
                         </div>
                       </div>
-                    </motion.div>
+                    </div>
                   );
                 })}
               </div>
@@ -1781,7 +1833,7 @@ export function DashboardView({
                                 `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
                               );
                             }}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] transition-all hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] sm:opacity-65 sm:group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer disabled:pointer-events-none disabled:opacity-35"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--text-muted)] transition-[background-color,color,opacity] duration-150 hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] sm:opacity-65 sm:group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer disabled:pointer-events-none disabled:opacity-35"
                           >
                             <span>排查</span>
                             <ArrowRight className="h-3 w-3" />

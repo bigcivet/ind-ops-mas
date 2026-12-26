@@ -53,7 +53,6 @@ import {
   APPLE_POPOVER_TRANSITION,
   APPLE_PRESS_TAP,
   APPLE_SPRING,
-  APPLE_VIEW_TRANSITION,
 } from "./lib/motion";
 import { cn } from "./lib/utils";
 import {
@@ -252,6 +251,7 @@ export function App() {
   const globalSyncInFlightRef = useRef<boolean>(false);
   const globalAbortRef = useRef<AbortController | null>(null);
   const unauthorizedNotifiedRef = useRef<boolean>(false);
+  const lastHealthSigRef = useRef<string>("");
 
   useEffect(() => {
     authRef.current = auth;
@@ -291,6 +291,7 @@ export function App() {
     setLlmModalMounted(false);
     setStatusOpen(false);
     setPendingApprovals(0);
+    lastHealthSigRef.current = "";
     setHealth(null);
     setHealthError(false);
     setCollabDraft({ deviceId: "cnc-01", query: "" });
@@ -534,14 +535,20 @@ export function App() {
         if (controller.signal.aborted || globalAbortRef.current !== controller) return;
 
         if (healthRes.status === "fulfilled") {
-          setHealth(healthRes.value);
+          const nextSig = JSON.stringify(healthRes.value);
+          if (nextSig !== lastHealthSigRef.current) {
+            lastHealthSigRef.current = nextSig;
+            setHealth(healthRes.value);
+          }
           setHealthError(false);
         } else if (!isAbortError(healthRes.reason)) {
+          lastHealthSigRef.current = "";
           setHealthError(true);
         }
 
         if (approvalsRes.status === "fulfilled") {
-          setPendingApprovals(approvalsRes.value.total);
+          const nextTotal = approvalsRes.value.total;
+          setPendingApprovals((prev) => (prev === nextTotal ? prev : nextTotal));
         }
       } finally {
         if (globalAbortRef.current === controller) {
@@ -903,12 +910,12 @@ export function App() {
     setLlmModalOpen(true);
   }, []);
 
-  const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {
+  const handleJumpToDiagnose = useCallback((deviceId: string, presetQuery: string) => {
     setCollabDraft({ deviceId, query: presetQuery });
     setActiveTab("home");
-  };
+  }, []);
 
-  const handleJumpToMonitor = (lineId?: string, deviceId?: string) => {
+  const handleJumpToMonitor = useCallback((lineId?: string, deviceId?: string) => {
     preloadTabView("monitor");
     if (lineId || deviceId) {
       setMonitorTarget((prev) => ({
@@ -918,9 +925,9 @@ export function App() {
       }));
     }
     setActiveTab("monitor");
-  };
+  }, []);
 
-  const handleJumpToKnowledge = (deviceId?: string) => {
+  const handleJumpToKnowledge = useCallback((deviceId?: string) => {
     preloadTabView("knowledge");
     if (deviceId) {
       setKnowledgeTarget((prev) => ({
@@ -929,16 +936,43 @@ export function App() {
       }));
     }
     setActiveTab("knowledge");
-  };
+  }, []);
 
-  const handleJumpToDeviceMetrics = (deviceId: string) => {
+  const handleJumpToDeviceMetrics = useCallback((deviceId: string) => {
     preloadTabView("assets");
     setAssetsMetricsTarget((prev) => ({
       deviceId,
       seq: prev.seq + 1,
     }));
     setActiveTab("assets");
-  };
+  }, []);
+
+  const handleRefreshGlobalStatus = useCallback(() => {
+    void refreshGlobalStatus({ force: true });
+  }, [refreshGlobalStatus]);
+
+  const handleJumpToApprovals = useCallback(() => {
+    preloadTabView("approvals");
+    setActiveTab("approvals");
+  }, []);
+
+  const handleJumpToMcp = useCallback(() => {
+    preloadTabView("mcp");
+    setActiveTab("mcp");
+  }, []);
+
+  const handleJumpToAssets = useCallback(() => {
+    preloadTabView("assets");
+    setActiveTab("assets");
+  }, []);
+
+  const handleClearInitialMetricsDevice = useCallback(() => {
+    setAssetsMetricsTarget((prev) => ({ ...prev, deviceId: null }));
+  }, []);
+
+  const handleClearInitialKnowledgeDevice = useCallback(() => {
+    setKnowledgeTarget((prev) => ({ ...prev, deviceId: null }));
+  }, []);
 
   const toasterNode = (
     <Toaster
@@ -951,7 +985,7 @@ export function App() {
       toastOptions={{
         classNames: {
           toast:
-            "rounded-2xl font-sans text-xs backdrop-blur-xl border border-[var(--glass-border)] shadow-xl",
+            "rounded-2xl font-sans text-xs backdrop-blur-md border border-[var(--glass-border)] shadow-xl",
         },
       }}
     />
@@ -1054,7 +1088,7 @@ export function App() {
       {toasterNode}
 
       {/* Frameless Editorial Single-Line Top Bar — Strict 3-Column Grid (0.00px Shift Across Tabs) */}
-      <header className="sticky top-0 z-40 w-full bg-[var(--surface-canvas)]/75 backdrop-blur-xl">
+      <header className="sticky top-0 z-40 w-full bg-[var(--surface-canvas)]/82 backdrop-blur-md">
         <div className="mx-auto grid h-14 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
           {/* Left Column: Brand pinned to exact start */}
           <button
@@ -1836,142 +1870,95 @@ export function App() {
           </div>
         )}
 
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={`${sessionGeneration}:${activeTab}`}
-            initial={
-              prefersReduced
-                ? { opacity: 0 }
-                : { opacity: 0, y: 10, scale: 0.994, filter: "blur(4px)" }
-            }
-            animate={
-              prefersReduced
-                ? { opacity: 1, transition: { duration: 0.1 } }
-                : {
-                    opacity: 1,
-                    y: 0,
-                    scale: 1,
-                    filter: "blur(0px)",
-                    transition: APPLE_VIEW_TRANSITION.enter,
-                    transitionEnd: { filter: "none" },
-                  }
-            }
-            exit={
-              prefersReduced
-                ? { opacity: 0, transition: { duration: 0.08 } }
-                : {
-                    opacity: 0,
-                    y: -4,
-                    filter: "blur(2px)",
-                    transition: APPLE_VIEW_TRANSITION.exit,
-                  }
-            }
-          >
-            <Suspense fallback={<ViewLoadingSkeleton />}>
-              {activeTab === "home" && (
-                <CollaborationView
-                  userRole={effectiveRole}
-                  initialDeviceId={collabDraft.deviceId}
-                  initialQuery={collabDraft.query}
-                  pendingApprovalCount={pendingApprovals}
-                  onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
-                  onJumpToApprovals={() => {
-                    preloadTabView("approvals");
-                    setActiveTab("approvals");
-                  }}
-                  onJumpToMonitor={() => handleJumpToMonitor()}
-                  onJumpToMcp={() => {
-                    preloadTabView("mcp");
-                    setActiveTab("mcp");
-                  }}
-                />
-              )}
-              {activeTab === "monitor" && (
-                <LazyDashboardView
-                  userRole={effectiveRole}
-                  initialLineFilter={monitorTarget.lineId}
-                  initialDeviceId={monitorTarget.deviceId}
-                  initialSelectSeq={monitorTarget.seq}
-                  onJumpToCollaborate={handleJumpToDiagnose}
-                  onJumpToMcp={() => {
-                    preloadTabView("mcp");
-                    setActiveTab("mcp");
-                  }}
-                  onJumpToAssets={() => {
-                    preloadTabView("assets");
-                    setActiveTab("assets");
-                  }}
-                  onJumpToKnowledge={handleJumpToKnowledge}
-                  onJumpToDeviceMetrics={handleJumpToDeviceMetrics}
-                />
-              )}
-              {activeTab === "approvals" && (
-                <LazyApprovalsView
-                  currentUser={auth.user}
-                  userRole={effectiveRole}
-                  onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
-                  onOpenKnowledge={handleJumpToKnowledge}
-                />
-              )}
-              {activeTab === "assets" && (
-                <LazyAssetIngestView
-                  userRole={effectiveRole}
-                  initialMetricsDeviceId={assetsMetricsTarget.deviceId}
-                  initialMetricsSeq={assetsMetricsTarget.seq}
-                  onClearInitialMetricsDevice={() =>
-                    setAssetsMetricsTarget((prev) => ({ ...prev, deviceId: null }))
-                  }
-                  onJumpToMonitor={handleJumpToMonitor}
-                  onJumpToKnowledge={handleJumpToKnowledge}
-                />
-              )}
-              {activeTab === "knowledge" && (
-                <LazyKnowledgeView
-                  userRole={effectiveRole}
-                  knowledgeMcpEnabled={
-                    health
-                      ? Object.prototype.hasOwnProperty.call(
-                          health.mcp_servers_enabled,
-                          "knowledge-mcp",
-                        )
-                        ? Boolean(health.mcp_servers_enabled["knowledge-mcp"])
-                        : true
+        <div
+          key={`${sessionGeneration}:${activeTab}`}
+          className={prefersReduced ? undefined : "apple-view-enter"}
+        >
+          <Suspense fallback={<ViewLoadingSkeleton />}>
+            {activeTab === "home" && (
+              <CollaborationView
+                userRole={effectiveRole}
+                initialDeviceId={collabDraft.deviceId}
+                initialQuery={collabDraft.query}
+                pendingApprovalCount={pendingApprovals}
+                onApprovalsChanged={handleRefreshGlobalStatus}
+                onJumpToApprovals={handleJumpToApprovals}
+                onJumpToMonitor={handleJumpToMonitor}
+                onJumpToMcp={handleJumpToMcp}
+              />
+            )}
+            {activeTab === "monitor" && (
+              <LazyDashboardView
+                userRole={effectiveRole}
+                initialLineFilter={monitorTarget.lineId}
+                initialDeviceId={monitorTarget.deviceId}
+                initialSelectSeq={monitorTarget.seq}
+                onJumpToCollaborate={handleJumpToDiagnose}
+                onJumpToMcp={handleJumpToMcp}
+                onJumpToAssets={handleJumpToAssets}
+                onJumpToKnowledge={handleJumpToKnowledge}
+                onJumpToDeviceMetrics={handleJumpToDeviceMetrics}
+              />
+            )}
+            {activeTab === "approvals" && (
+              <LazyApprovalsView
+                currentUser={auth.user}
+                userRole={effectiveRole}
+                onApprovalsChanged={handleRefreshGlobalStatus}
+                onOpenKnowledge={handleJumpToKnowledge}
+              />
+            )}
+            {activeTab === "assets" && (
+              <LazyAssetIngestView
+                userRole={effectiveRole}
+                initialMetricsDeviceId={assetsMetricsTarget.deviceId}
+                initialMetricsSeq={assetsMetricsTarget.seq}
+                onClearInitialMetricsDevice={handleClearInitialMetricsDevice}
+                onJumpToMonitor={handleJumpToMonitor}
+                onJumpToKnowledge={handleJumpToKnowledge}
+              />
+            )}
+            {activeTab === "knowledge" && (
+              <LazyKnowledgeView
+                userRole={effectiveRole}
+                knowledgeMcpEnabled={
+                  health
+                    ? Object.prototype.hasOwnProperty.call(
+                        health.mcp_servers_enabled,
+                        "knowledge-mcp",
+                      )
+                      ? Boolean(health.mcp_servers_enabled["knowledge-mcp"])
                       : true
-                  }
-                  initialDeviceId={knowledgeTarget.deviceId}
-                  initialFilterSeq={knowledgeTarget.seq}
-                  onClearInitialDevice={() =>
-                    setKnowledgeTarget((prev) => ({ ...prev, deviceId: null }))
-                  }
-                  onJumpToMcp={() => {
-                    preloadTabView("mcp");
-                    setActiveTab("mcp");
-                  }}
-                />
-              )}
-              {activeTab === "mcp" && (
-                <LazyMcpServersView
-                  userRole={effectiveRole}
-                  onStatusChanged={() => void refreshGlobalStatus({ force: true })}
-                  onOpenLlmConfig={effectiveRole === "admin" ? handleOpenLlmModal : undefined}
-                />
-              )}
-              {activeTab === "users" && effectiveRole === "admin" && (
-                <LazyUsersView
-                  currentUser={auth.user}
-                  onCurrentUserUpdated={(updated) =>
-                    setAuth((prev) =>
-                      prev.user && prev.user.user_id === updated.user_id
-                        ? { ...prev, user: updated }
-                        : prev,
-                    )
-                  }
-                />
-              )}
-              {activeTab === "audit-logs" && <LazyAuditLogsView userRole={effectiveRole} />}
-            </Suspense>
-          </motion.div>
-        </AnimatePresence>
+                    : true
+                }
+                initialDeviceId={knowledgeTarget.deviceId}
+                initialFilterSeq={knowledgeTarget.seq}
+                onClearInitialDevice={handleClearInitialKnowledgeDevice}
+                onJumpToMcp={handleJumpToMcp}
+              />
+            )}
+            {activeTab === "mcp" && (
+              <LazyMcpServersView
+                userRole={effectiveRole}
+                onStatusChanged={handleRefreshGlobalStatus}
+                onOpenLlmConfig={effectiveRole === "admin" ? handleOpenLlmModal : undefined}
+              />
+            )}
+            {activeTab === "users" && effectiveRole === "admin" && (
+              <LazyUsersView
+                currentUser={auth.user}
+                onCurrentUserUpdated={(updated) =>
+                  setAuth((prev) =>
+                    prev.user && prev.user.user_id === updated.user_id
+                      ? { ...prev, user: updated }
+                      : prev,
+                  )
+                }
+              />
+            )}
+            {activeTab === "audit-logs" && <LazyAuditLogsView userRole={effectiveRole} />}
+          </Suspense>
+        </div>
       </main>
 
       {effectiveRole === "admin" && (llmModalOpen || llmModalMounted) && (
@@ -2091,7 +2078,7 @@ export function App() {
         data-mobile-dock="true"
         className="md:hidden fixed bottom-3 inset-x-3 z-40"
       >
-        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--glass-border)] bg-white/92 dark:bg-[#121215]/92 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-2xl">
+        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--glass-border)] bg-white/94 dark:bg-[#121215]/94 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-md">
           {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id && !mobileConfigOpen;

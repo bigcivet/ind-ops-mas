@@ -181,8 +181,8 @@
   .liquid-glass {
     position: relative;
     background: var(--glass-bg);
-    backdrop-filter: blur(22px) saturate(150%);
-    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    backdrop-filter: blur(12px) saturate(135%);
+    -webkit-backdrop-filter: blur(12px) saturate(135%);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
   }
@@ -190,10 +190,25 @@
   .liquid-glass-elevated {
     position: relative;
     background: var(--glass-bg-elevated);
-    backdrop-filter: blur(26px) saturate(160%);
-    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    backdrop-filter: blur(14px) saturate(140%);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
+  }
+
+  .liquid-glass-dialog {
+    position: relative;
+    background: linear-gradient(180deg, rgba(28, 28, 33, 0.97) 0%, rgba(19, 19, 23, 0.985) 100%);
+    border: 1px solid var(--glass-border-strong);
+    box-shadow: var(--glass-inner-shadow), 0 28px 64px -20px rgba(0, 0, 0, 0.88),
+      0 4px 16px -4px rgba(0, 0, 0, 0.5);
+  }
+
+  [data-theme="light"] .liquid-glass-dialog {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.985) 0%, rgba(250, 250, 252, 0.99) 100%);
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    box-shadow: var(--glass-inner-shadow), 0 24px 56px -18px rgba(0, 0, 0, 0.18),
+      0 2px 10px -2px rgba(0, 0, 0, 0.07);
   }
 
   .liquid-popover {
@@ -214,8 +229,8 @@
   .liquid-glass-island {
     position: relative;
     background: var(--glass-bg-island);
-    backdrop-filter: blur(28px) saturate(175%);
-    -webkit-backdrop-filter: blur(28px) saturate(175%);
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-island-shadow);
   }
@@ -246,30 +261,25 @@
   .liquid-metal-text {
     background-image: linear-gradient(
       112deg,
-      #71717a 0%,
-      #f4f4f5 24%,
-      #93c5fd 38%,
-      #f5d0fe 48%,
-      #ffffff 58%,
-      #a1a1aa 76%,
-      #f4f4f5 100%
+      #a1a1aa 0%,
+      #f4f4f5 28%,
+      #93c5fd 52%,
+      #e9d5ff 68%,
+      #ffffff 86%,
+      #d4d4d8 100%
     );
-    background-size: 240% 100%;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-    animation: liquid-metal-sheen 9s ease-in-out infinite;
   }
 
   [data-theme="light"] .liquid-metal-text {
     background-image: linear-gradient(
       112deg,
       #18181b 0%,
-      #52525b 24%,
-      #2563eb 40%,
-      #9333ea 52%,
-      #18181b 66%,
-      #71717a 84%,
+      #3f3f46 28%,
+      #2563eb 54%,
+      #7c3aed 72%,
       #18181b 100%
     );
   }
@@ -282,7 +292,7 @@
     box-shadow: 0 24px 54px -26px rgba(0, 0, 0, 0.78),
       0 2px 10px -2px rgba(0, 0, 0, 0.35),
       inset 0 1px 0 rgba(255, 255, 255, 0.08);
-    transition: border-color 180ms ease, box-shadow 220ms ease;
+    transition: border-color 160ms ease;
   }
 
   .minimal-composer:focus-within {
@@ -321,14 +331,11 @@
   }
 
   .telemetry-tip-halo {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: telemetry-tip-breathe 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    opacity: 0.34;
   }
 
   .gateway-rail-shimmer {
-    will-change: transform;
-    animation: gateway-rail-flow 3.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    opacity: 0.45;
   }
 
   /* ========================================================================
@@ -387,9 +394,7 @@
     box-shadow:
       inset 0 1px 0 rgba(255, 255, 255, 0.16),
       0 1px 2px rgba(0, 0, 0, 0.14);
-    transition:
-      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .apple-cta-surface:hover:not(:disabled) {
@@ -410,33 +415,43 @@
       0 8px 22px -8px rgba(255, 255, 255, 0.24);
   }
 
+  /* GPU Compositor-only view entrance (runs off main thread during tab mount) */
+  .apple-view-enter {
+    animation: apple-view-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
   /* macOS Sheet / Apple Spring Dialog Overlay & Content Motion */
   .apple-dialog-overlay[data-state="open"] {
-    animation: apple-overlay-in 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    will-change: opacity;
+    animation: apple-overlay-in 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
   .apple-dialog-overlay[data-state="closed"] {
-    animation: apple-overlay-out 140ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+    will-change: opacity;
+    animation: apple-overlay-out 120ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
   }
 
   .apple-dialog-content[data-state="open"] {
-    animation: apple-dialog-in 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    will-change: transform, opacity;
+    animation: apple-dialog-in 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
 
   .apple-dialog-content[data-state="closed"] {
-    animation: apple-dialog-out 140ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+    will-change: transform, opacity;
+    animation: apple-dialog-out 120ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
   }
 
-  /* Restrained Apple Dual-Layer Status Breathing Rings */
+  /* Restrained Apple Static Status Halo (zero idle compositor/style invalidation inside sticky glass header) */
   .apple-status-ring-outer {
-    animation: apple-status-breathe 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    transform: scale(1.85);
+    opacity: 0.24;
   }
 
   .apple-status-ring-inner {
-    animation: apple-status-breathe 2.8s cubic-bezier(0.22, 1, 0.36, 1) 0.7s infinite;
+    opacity: 0;
   }
 
-  /* Apple Keynote Restrained Monochrome Ambient Glow for Login Hero */
+  /* Apple Keynote Restrained Monochrome Ambient Glow for Login Hero (Static zero-cost light field) */
   .apple-login-aurora {
     background: radial-gradient(
       ellipse 62% 54% at 50% 42%,
@@ -444,8 +459,6 @@
       rgba(212, 212, 216, 0.022) 45%,
       transparent 72%
     );
-    animation: apple-aurora-breathe 11s ease-in-out infinite;
-    will-change: transform, opacity;
   }
 
   [data-theme="light"] .apple-login-aurora {
@@ -462,19 +475,7 @@
    Reference Video Craft: Keyframes
    ========================================================================== */
 
-@keyframes liquid-metal-sheen {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-
-/* Brief chromatic refraction shimmer wave on approval decision (00:00-00:02) */
+/* Brief chromatic refraction shimmer wave on approval decision */
 @keyframes distortion-wave-sweep {
   0% {
     transform: translateY(115%) scaleY(1.2);
@@ -493,59 +494,23 @@
   animation: distortion-wave-sweep 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-@keyframes pulse-ring {
-  0% {
-    transform: scale(0.9);
-    opacity: 0.7;
-  }
-  75% {
-    transform: scale(1.9);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.9);
-    opacity: 0;
-  }
-}
-
 .animate-pulse-ring {
-  animation: pulse-ring 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
-@keyframes beam-dash-flow {
-  from {
-    stroke-dashoffset: 64;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
+  transform: scale(1.75);
+  opacity: 0.24;
 }
 
 .animate-beam-flow {
-  animation: beam-dash-flow 1.8s linear infinite;
+  stroke-dasharray: 6 6;
 }
 
-@keyframes telemetry-tip-breathe {
+@keyframes apple-view-in {
   0% {
-    transform: scale(0.85);
-    opacity: 0.52;
-  }
-  70% {
-    transform: scale(2.05);
     opacity: 0;
+    transform: translate3d(0, 4px, 0);
   }
   100% {
-    transform: scale(2.05);
-    opacity: 0;
-  }
-}
-
-@keyframes gateway-rail-flow {
-  0% {
-    transform: translate3d(-100%, 0, 0);
-  }
-  100% {
-    transform: translate3d(260%, 0, 0);
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -589,33 +554,6 @@
   }
 }
 
-@keyframes apple-status-breathe {
-  0% {
-    transform: scale(0.92);
-    opacity: 0.62;
-  }
-  70% {
-    transform: scale(2.35);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(2.35);
-    opacity: 0;
-  }
-}
-
-@keyframes apple-aurora-breathe {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-    opacity: 0.72;
-  }
-  50% {
-    transform: translate3d(0, -10px, 0) scale(1.06);
-    opacity: 1;
-  }
-}
-
 @media (hover: none) {
   .apple-surface::before,
   .apple-surface::after {
@@ -633,6 +571,7 @@
   .apple-status-ring-outer,
   .apple-status-ring-inner,
   .apple-login-aurora,
+  .apple-view-enter,
   .apple-dialog-overlay[data-state="open"],
   .apple-dialog-overlay[data-state="closed"],
   .apple-dialog-content[data-state="open"],
