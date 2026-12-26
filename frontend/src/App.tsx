@@ -1100,7 +1100,7 @@ export function App() {
       {toasterNode}
 
       {/* Frameless Editorial Single-Line Top Bar — Strict 3-Column Grid (0.00px Shift Across Tabs) */}
-      <header className="sticky top-0 z-40 w-full border-b border-[var(--glass-hairline)] bg-[var(--surface-canvas)]/92 backdrop-blur-md">
+      <header className="sticky top-0 z-40 w-full border-b border-[var(--glass-hairline)]/60 bg-[var(--surface-canvas)]/82 backdrop-blur-md">
         <div className="mx-auto grid h-13 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
           {/* Left Column: Brand pinned to exact start */}
           <button
@@ -1110,7 +1110,7 @@ export function App() {
             aria-label="返回工业运维协同工作台首页"
             className="justify-self-start shrink-0 flex items-center gap-2 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md"
           >
-            <span className="font-mono text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <span className="liquid-metal-text font-mono text-[13px] font-semibold tracking-tight">
               MAS
             </span>
             <span className="h-3 w-[1px] bg-[var(--glass-border-strong)]" />
@@ -1159,7 +1159,7 @@ export function App() {
                   <span className="relative z-10 inline-flex items-center gap-1.5">
                     <span>{item.label}</span>
                     {item.id === "approvals" && pendingApprovals > 0 && (
-                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                      <span className="font-mono text-[11px] font-medium tabular-nums text-amber-600 dark:text-amber-400">
                         {pendingApprovals}
                       </span>
                     )}

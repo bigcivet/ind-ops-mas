@@ -571,7 +571,7 @@ export const TelemetryChart = memo(function TelemetryChart({
     [visibleMetrics],
   );
 
-  // 95% monochrome architectural curve + 5% warm coral/amber accent ONLY when breaching threshold
+  // Restrained Apple luminous telemetry curve: sky-blue glass glow when healthy, amber/rose on breach
   const isCriticalRule = activeMetric?.severity === "critical";
   const strokeColor = stats?.anyExceeded
     ? isCriticalRule
@@ -582,16 +582,16 @@ export const TelemetryChart = memo(function TelemetryChart({
         ? "#fbbf24"
         : "#d97706"
     : theme === "dark"
-      ? "#e4e4e7"
-      : "#1d1d1f";
+      ? "#38bdf8"
+      : "#0284c7";
 
   const areaTopOpacity = stats?.anyExceeded
     ? theme === "dark"
-      ? 0.13
-      : 0.085
+      ? 0.16
+      : 0.1
     : theme === "dark"
-      ? 0.11
-      : 0.065;
+      ? 0.15
+      : 0.09;
 
   const gridStroke = theme === "dark" ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.045)";
   const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
@@ -749,15 +749,17 @@ export const TelemetryChart = memo(function TelemetryChart({
                 data-hero-reading="true"
                 className="flex h-[46px] sm:h-[48px] shrink-0 items-baseline whitespace-nowrap font-sans text-[40px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
               >
-                {stats.latestVal !== null && Number.isFinite(stats.latestVal) ? (
-                  <NumberTicker
-                    value={stats.latestVal}
-                    decimals={activeDecimals}
-                    resetKey={tickerResetKey}
-                  />
-                ) : (
-                  "—"
-                )}
+                <span className="apple-hero-sheen">
+                  {stats.latestVal !== null && Number.isFinite(stats.latestVal) ? (
+                    <NumberTicker
+                      value={stats.latestVal}
+                      decimals={activeDecimals}
+                      resetKey={tickerResetKey}
+                    />
+                  ) : (
+                    "—"
+                  )}
+                </span>
                 {activeMetric.unit && (
                   <span className="ml-1.5 text-base font-normal leading-none tracking-normal text-[var(--text-muted)]">
                     {activeMetric.unit}
@@ -870,7 +872,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       type="button"
                       data-inline-config-metric-btn="true"
                       onClick={onOpenThingModel}
-                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--text-primary)] underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-600 dark:text-sky-400 underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
                     >
                       <span>配置物模型指标</span>
                     </button>
@@ -951,7 +953,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       <span
                         data-metric-discovered-dot={m.metric_key}
                         aria-label="自动发现指标"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/85 dark:bg-sky-400/90"
                       />
                     )}
                     <span>{m.display_name}</span>

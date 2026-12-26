@@ -1513,16 +1513,16 @@ export function ApprovalsView({
                       onPointerLeave={cardSpotlight.onPointerLeave}
                       data-apple-surface="true"
                       data-approval-card={item.approval_id}
-                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6"
+                      className="apple-surface liquid-glass-elevated liquid-glass-rim relative overflow-hidden rounded-[24px] p-5 sm:p-6"
                     >
-                      {/* Subtle Monochrome Shimmer on Approval Decision */}
+                      {/* Brief Iridescent Shimmer Wave on Approval Decision */}
                       {showWave && (
                         <div
                           aria-hidden="true"
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(161,161,170,0.09) 50%, transparent 100%)",
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.1) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
                           }}
                         />
                       )}
@@ -2052,7 +2052,7 @@ export function ApprovalsView({
                       data-apple-surface="true"
                       data-workorder-card={wo.workorder_id}
                       data-workorder-status={wo.status}
-                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6"
+                      className="apple-surface liquid-glass-elevated liquid-glass-rim relative overflow-hidden rounded-[24px] p-5 sm:p-6"
                     >
                       {showWave && (
                         <div
@@ -2060,7 +2060,7 @@ export function ApprovalsView({
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(161,161,170,0.09) 50%, transparent 100%)",
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.1) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
                           }}
                         />
                       )}
