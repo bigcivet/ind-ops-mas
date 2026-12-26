@@ -997,6 +997,7 @@ def update_device(
         if payload.protocol is not None:
             device.protocol = payload.protocol
         was_simulator_enabled = bool(device.simulator_enabled)
+        woke_offline_for_simulator = False
         if payload.simulator_enabled is not None:
             device.simulator_enabled = payload.simulator_enabled
             if (
@@ -1006,6 +1007,7 @@ def update_device(
                 and device.status == DeviceStatus.OFFLINE.value
             ):
                 device.status = DeviceStatus.RUNNING.value
+                woke_offline_for_simulator = True
         if "mqtt_topic" in fields_set and payload.mqtt_topic is not None:
             device.mqtt_topic = payload.mqtt_topic
         if payload.temp_threshold is not None:
@@ -1036,6 +1038,12 @@ def update_device(
         device.rpm_max_threshold = next_rpm_max
         now = utc_now()
         device.updated_at = now
+        if woke_offline_for_simulator:
+            MqttTelemetryIngestor.resolve_active_comm_loss_alerts(
+                session,
+                device_id=device.device_id,
+                resolved_at=now,
+            )
 
         if threshold_changes:
             existing_builtin_metrics = list(

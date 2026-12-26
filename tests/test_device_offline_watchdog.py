@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 
 from ind_ops_mas.api import create_app
 from ind_ops_mas.config import Settings
@@ -514,11 +514,278 @@ def test_lifespan_starts_and_cancels_offline_watchdog_cleanly(
     assert app.state.runtime.offline_watchdog_task is None
 
 
+def test_naive_iso_timestamps_mqtt_and_http_multi_frame_and_offline_recovery(
+    tmp_path: Path,
+) -> None:
+    """P1 regression: naive ISO timestamps (without Z/+00:00) must not crash on frame 2 or recovery."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "naive_ts_watchdog.db"),
+        settings=_make_settings(device_offline_timeout_sec=30),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+
+        # 1. External MQTT device receiving consecutive naive ISO timestamps + offline recovery
+        r_mqtt = client.post(
+            "/api/devices",
+            json={
+                "device_id": "ext-naive-mqtt",
+                "name": "Naive 时间戳 MQTT 节点",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "mqtt",
+                "simulator_enabled": False,
+            },
+        )
+        assert r_mqtt.status_code == 201, r_mqtt.text
+
+        topic = "factory/line-a/ext-naive-mqtt/telemetry"
+        res1 = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 55.0,
+                "vibration": 2.1,
+                "current": 20.0,
+                "rpm": 3100.0,
+                "timestamp": "2026-12-26T10:00:00",
+            },
+        )
+        assert res1.device_status_updated is True
+        assert _get_device_status(client, "ext-naive-mqtt") == DeviceStatus.RUNNING
+
+        # Second frame with naive ISO timestamp (previously triggered naive vs aware TypeError)
+        res2 = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.2,
+                "vibration": 2.2,
+                "current": 20.5,
+                "rpm": 3110.0,
+                "timestamp": "2026-12-26T10:00:05",
+            },
+        )
+        assert res2.telemetry_record_id is not None
+        assert _get_device_status(client, "ext-naive-mqtt") == DeviceStatus.RUNNING
+
+        # Watchdog marks offline past timeout
+        sweep = sweep_stale_devices_to_db(
+            sf,
+            timeout_seconds=30,
+            now=datetime(2026, 12, 26, 10, 1, 0, tzinfo=timezone.utc),
+        )
+        assert "ext-naive-mqtt" in sweep.marked_offline
+        assert _get_device_status(client, "ext-naive-mqtt") == DeviceStatus.OFFLINE
+
+        # Offline recovery using naive ISO timestamp
+        res_rec = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 54.8,
+                "vibration": 2.0,
+                "current": 19.8,
+                "rpm": 3090.0,
+                "timestamp": "2026-12-26T10:02:00",
+            },
+        )
+        assert res_rec.device_status_updated is True
+        assert _get_device_status(client, "ext-naive-mqtt") == DeviceStatus.RUNNING
+        with sf() as session:
+            mqtt_dev = session.scalar(select(Device).where(Device.device_id == "ext-naive-mqtt"))
+            assert mqtt_dev is not None
+            assert mqtt_dev.last_seen_at == datetime(2026, 12, 26, 10, 2, 0, tzinfo=timezone.utc)
+
+        # 2. External HTTP device pushing consecutive naive ISO timestamps + offline recovery
+        r_http = client.post(
+            "/api/devices",
+            json={
+                "device_id": "ext-naive-http",
+                "name": "Naive 时间戳 HTTP 节点",
+                "line_id": "line-b",
+                "device_type": "hydraulic_pump",
+                "protocol": "http",
+                "simulator_enabled": False,
+            },
+        )
+        assert r_http.status_code == 201, r_http.text
+        token = DeviceCreatedResponse.model_validate(r_http.json()).ingest_token
+
+        h1 = client.post(
+            "/api/ingest/http/ext-naive-http",
+            json={
+                "temperature": 50.0,
+                "vibration": 2.0,
+                "current": 15.0,
+                "rpm": 1750.0,
+                "timestamp": "2026-12-26T10:00:00",
+            },
+            headers={"X-Device-Token": token},
+        )
+        assert h1.status_code == 200, h1.text
+        assert HttpTelemetryIngestResponse.model_validate(h1.json()).device_status == DeviceStatus.RUNNING
+
+        # Second HTTP frame with naive ISO timestamp must return 200 (never 500)
+        h2 = client.post(
+            "/api/ingest/http/ext-naive-http",
+            json={
+                "temperature": 51.0,
+                "vibration": 2.1,
+                "current": 15.2,
+                "rpm": 1755.0,
+                "timestamp": "2026-12-26T10:00:05",
+            },
+            headers={"X-Device-Token": token},
+        )
+        assert h2.status_code == 200, h2.text
+        assert HttpTelemetryIngestResponse.model_validate(h2.json()).device_status == DeviceStatus.RUNNING
+
+        # Sweep offline, then recover with naive ISO timestamp via HTTP Push
+        sweep_http = sweep_stale_devices_to_db(
+            sf,
+            timeout_seconds=30,
+            now=datetime(2026, 12, 26, 10, 1, 0, tzinfo=timezone.utc),
+        )
+        assert "ext-naive-http" in sweep_http.marked_offline
+        assert _get_device_status(client, "ext-naive-http") == DeviceStatus.OFFLINE
+
+        h3 = client.post(
+            "/api/ingest/http/ext-naive-http",
+            json={
+                "temperature": 52.0,
+                "vibration": 2.2,
+                "current": 15.5,
+                "rpm": 1760.0,
+                "timestamp": "2026-12-26T10:02:00",
+            },
+            headers={"X-Device-Token": token},
+        )
+        assert h3.status_code == 200, h3.text
+        assert HttpTelemetryIngestResponse.model_validate(h3.json()).device_status == DeviceStatus.RUNNING
+
+        open_comm = client.get(
+            "/api/alerts",
+            params={"device_id": "ext-naive-http", "status": "open"},
+        ).json()["alerts"]
+        assert all(a["category"] != "comm_loss" for a in open_comm)
+
+
+def test_patch_enable_simulator_on_offline_device_resolves_comm_loss(tmp_path: Path) -> None:
+    """P2-1: flipping offline external device back to simulator_enabled=True resolves comm_loss."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "sim_toggle_comm_loss.db"),
+        settings=_make_settings(device_offline_timeout_sec=30),
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        sf = app.state.runtime.session_factory
+        r = client.post(
+            "/api/devices",
+            json={
+                "device_id": "ext-sim-wake-01",
+                "name": "切换模拟恢复节点",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "mqtt",
+                "simulator_enabled": False,
+                "status": "running",
+            },
+        )
+        assert r.status_code == 201
+
+        sweep_res = sweep_stale_devices_to_db(
+            sf,
+            timeout_seconds=30,
+            now=datetime.now(timezone.utc) + timedelta(seconds=60),
+        )
+        assert "ext-sim-wake-01" in sweep_res.marked_offline
+        assert _get_device_status(client, "ext-sim-wake-01") == DeviceStatus.OFFLINE
+
+        open_before = AlertListResponse.model_validate(
+            client.get(
+                "/api/alerts",
+                params={"device_id": "ext-sim-wake-01", "status": "open"},
+            ).json()
+        ).alerts
+        assert any(a.category == "comm_loss" for a in open_before)
+
+        patch_resp = client.patch(
+            "/api/devices/ext-sim-wake-01",
+            json={"simulator_enabled": True},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+        assert patch_resp.json()["status"] == DeviceStatus.RUNNING.value
+
+        alerts_after = AlertListResponse.model_validate(
+            client.get("/api/alerts", params={"device_id": "ext-sim-wake-01"}).json()
+        ).alerts
+        comm_alerts = [a for a in alerts_after if a.category == "comm_loss"]
+        assert len(comm_alerts) == 1
+        assert comm_alerts[0].status == AlertStatus.RESOLVED
+        assert comm_alerts[0].resolved_at is not None
+
+
 def test_sqlite_migration_adds_last_seen_at_column_idempotently(tmp_path: Path) -> None:
-    db_url = _sqlite_url(tmp_path / "last_seen_migration.db")
-    engine = init_db(db_url)
+    """Legacy SQLite DB without devices.last_seen_at migrates cleanly across repeated init_db calls."""
+    import sqlite3
+
+    db_file = tmp_path / "legacy_no_last_seen.db"
+    db_url = _sqlite_url(db_file)
+
+    # Construct a legacy devices table explicitly missing last_seen_at
+    conn = sqlite3.connect(db_file)
     try:
-        cols = {c["name"] for c in inspect(engine).get_columns("devices")}
-        assert "last_seen_at" in cols
+        conn.execute(
+            """
+            CREATE TABLE devices (
+                device_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                name VARCHAR(128) NOT NULL,
+                line_id VARCHAR(64) NOT NULL,
+                device_type VARCHAR(64) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                protocol VARCHAR(16) NOT NULL DEFAULT 'mqtt',
+                ingest_token VARCHAR(128) NOT NULL DEFAULT 'legacy-token-12345678',
+                mqtt_topic VARCHAR(256) NOT NULL DEFAULT 'factory/line-a/legacy-01/telemetry',
+                simulator_enabled BOOLEAN NOT NULL DEFAULT 0,
+                temp_threshold FLOAT NOT NULL DEFAULT 75.0,
+                vibration_threshold FLOAT NOT NULL DEFAULT 6.0,
+                current_threshold FLOAT NOT NULL DEFAULT 38.0,
+                rpm_min_threshold FLOAT,
+                rpm_max_threshold FLOAT,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO devices (
+                device_id, name, line_id, device_type, status, protocol,
+                ingest_token, mqtt_topic, simulator_enabled,
+                temp_threshold, vibration_threshold, current_threshold,
+                created_at, updated_at
+            ) VALUES (
+                'legacy-01', '历史外部设备', 'line-a', 'cnc_machine', 'running', 'mqtt',
+                'legacy-token-12345678', 'factory/line-a/legacy-01/telemetry', 0,
+                75.0, 6.0, 38.0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'
+            )
+            """
+        )
+        conn.commit()
     finally:
-        engine.dispose()
+        conn.close()
+
+    # Call init_db twice to verify idempotent column migration and data preservation
+    for _ in range(2):
+        engine = init_db(db_url)
+        try:
+            cols = {c["name"]: c for c in inspect(engine).get_columns("devices")}
+            assert "last_seen_at" in cols
+            assert cols["last_seen_at"]["nullable"] is True
+            with engine.connect() as sa_conn:
+                row = sa_conn.execute(
+                    text("SELECT device_id, last_seen_at FROM devices WHERE device_id = 'legacy-01'")
+                ).one()
+                assert tuple(row) == ("legacy-01", None)
+        finally:
+            engine.dispose()

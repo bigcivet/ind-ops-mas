@@ -8,7 +8,7 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Final
 
 from sqlalchemy import desc, func, select, update
@@ -67,6 +67,13 @@ DEFAULT_THRESHOLDS_BY_TYPE: Final[dict[str, tuple[float, float, float]]] = {
 _FALLBACK_THRESHOLDS: Final[tuple[float, float, float]] = (80.0, 7.5, 45.0)
 _LINE_ID_RE = re.compile(LINE_ID_PATTERN)
 _DEVICE_ID_RE = re.compile(DEVICE_ID_PATTERN)
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    """Normalize naive datetimes as UTC and convert aware datetimes to UTC."""
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
 
 
 def default_thresholds_for_device_type(device_type: str) -> tuple[float, float, float]:
@@ -734,11 +741,15 @@ class MqttTelemetryIngestor:
     @staticmethod
     def _touch_device_last_seen(device: Device, ts: datetime) -> None:
         """Advance ``device.last_seen_at`` monotonically on incoming device activity."""
-        if device.last_seen_at is None or ts >= device.last_seen_at:
-            device.last_seen_at = ts
+        normalized_ts = _ensure_utc(ts)
+        current_last_seen = (
+            _ensure_utc(device.last_seen_at) if device.last_seen_at is not None else None
+        )
+        if current_last_seen is None or normalized_ts >= current_last_seen:
+            device.last_seen_at = normalized_ts
 
     @staticmethod
-    def _resolve_active_comm_loss_alerts(
+    def resolve_active_comm_loss_alerts(
         session: Session,
         *,
         device_id: str,
@@ -754,7 +765,7 @@ class MqttTelemetryIngestor:
             )
             .values(
                 status=AlertStatus.RESOLVED.value,
-                resolved_at=resolved_at,
+                resolved_at=_ensure_utc(resolved_at),
             )
         )
         return int(res.rowcount or 0)
@@ -999,7 +1010,7 @@ class MqttTelemetryIngestor:
                     device.updated_at = payload.ts
                     result.device_status_updated = True
                 if was_offline:
-                    self._resolve_active_comm_loss_alerts(
+                    self.resolve_active_comm_loss_alerts(
                         session,
                         device_id=device.device_id,
                         resolved_at=payload.ts,
@@ -1009,7 +1020,7 @@ class MqttTelemetryIngestor:
             device.status = DeviceStatus.RUNNING.value
             device.updated_at = payload.ts
             result.device_status_updated = True
-            self._resolve_active_comm_loss_alerts(
+            self.resolve_active_comm_loss_alerts(
                 session,
                 device_id=device.device_id,
                 resolved_at=payload.ts,
@@ -1057,7 +1068,7 @@ class MqttTelemetryIngestor:
         if payload.status != DeviceStatus.OFFLINE:
             self._touch_device_last_seen(device, payload.ts)
             if was_offline:
-                self._resolve_active_comm_loss_alerts(
+                self.resolve_active_comm_loss_alerts(
                     session,
                     device_id=device.device_id,
                     resolved_at=payload.ts,
