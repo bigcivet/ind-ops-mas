@@ -34,6 +34,7 @@ import type {
   DeviceTokenRotateResponse,
   DeviceUpdateRequest,
   HealthResponse,
+  HttpPullNowResponse,
   HttpTelemetryIngestRequest,
   HttpTelemetryIngestResponse,
   IngestStatusResponse,
@@ -62,6 +63,8 @@ import type {
   ProductionLineDeleteResponse,
   ProductionLineItem,
   ProductionLineListResponse,
+  PublicIngestEndpointsResponse,
+  PublicIngestEndpointsUpdateRequest,
   UserCreateRequest,
   UserDeleteResponse,
   UserItem,
@@ -422,6 +425,41 @@ export const apiClient = {
     return requestJson<IngestStatusResponse>("/api/ingest/status", {
       signal: options?.signal,
     });
+  },
+
+  getPublicIngestEndpoints(options?: {
+    signal?: AbortSignal;
+  }): Promise<PublicIngestEndpointsResponse> {
+    return requestJson<PublicIngestEndpointsResponse>("/api/ingest/public-endpoints", {
+      signal: options?.signal,
+      cache: "no-store",
+    });
+  },
+
+  updatePublicIngestEndpoints(
+    payload: PublicIngestEndpointsUpdateRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<PublicIngestEndpointsResponse> {
+    return requestJson<PublicIngestEndpointsResponse>("/api/ingest/public-endpoints", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+      cache: "no-store",
+    });
+  },
+
+  pullDeviceNow(
+    deviceId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<HttpPullNowResponse> {
+    return requestJson<HttpPullNowResponse>(
+      `/api/devices/${encodeURIComponent(deviceId)}/pull-now`,
+      {
+        method: "POST",
+        signal: options?.signal,
+        cache: "no-store",
+      },
+    );
   },
 
   getDeviceTelemetry(

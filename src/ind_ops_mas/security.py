@@ -14,6 +14,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any, Final
@@ -73,6 +74,27 @@ _FORBIDDEN_HEADER_NAMES: Final[frozenset[str]] = frozenset(
         "proxy-authorization",
     }
 )
+_SENSITIVE_HEADER_TOKENS: Final[tuple[str, ...]] = (
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api-key",
+    "apikey",
+    "api_key",
+    "credential",
+    "private-key",
+    "private_key",
+    "x-auth",
+    "signature",
+)
+_HOSTNAME_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
+)
+_MAX_CUSTOM_PULL_HEADERS: Final[int] = 16
+_MAX_CUSTOM_PULL_HEADER_VALUE_LEN: Final[int] = 2048
 _BLOCKED_METADATA_HOSTS: Final[frozenset[str]] = frozenset(
     {
         "metadata",
@@ -92,12 +114,15 @@ _BLOCKED_IPV4_NETWORKS: Final[tuple[ipaddress.IPv4Network, ...]] = (
     ipaddress.IPv4Network("224.0.0.0/4"),
     ipaddress.IPv4Network("240.0.0.0/4"),
 )
+_CGNAT_IPV4_NETWORK: Final[ipaddress.IPv4Network] = ipaddress.IPv4Network("100.64.0.0/10")
 _BLOCKED_IPV6_NETWORKS: Final[tuple[ipaddress.IPv6Network, ...]] = (
     ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("100::/64"),
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("ff00::/8"),
     ipaddress.IPv6Network("fd00:ec2::254/128"),
 )
+_PRIVATE_IPV6_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fc00::/7")
 _IPV4_OBFUSCATED_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)){0,3}$",
     flags=re.IGNORECASE,
@@ -434,7 +459,13 @@ def redact_secret(text: str, *secrets_to_mask: str | None) -> str:
 
 def validate_http_header_name(header_name: str) -> str:
     """Validate a custom HTTP authentication header name against CRLF and hop-by-hop abuse."""
-    cleaned = (header_name or "").strip()
+    if not isinstance(header_name, str):
+        raise ValueError(  # noqa: TRY004 - Pydantic validators expect ValueError
+            "HTTP header name must be a string."
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in header_name):
+        raise ValueError("HTTP header name must not contain CR/LF or control characters.")
+    cleaned = header_name.strip()
     if not cleaned or not _HEADER_NAME_RE.fullmatch(cleaned):
         raise ValueError(
             "Invalid auth_header_name; must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$."
@@ -442,6 +473,183 @@ def validate_http_header_name(header_name: str) -> str:
     if cleaned.lower() in _FORBIDDEN_HEADER_NAMES:
         raise ValueError(f"Header name '{cleaned}' is reserved and cannot be used for auth.")
     return cleaned
+
+
+def is_sensitive_header_name(header_name: str) -> bool:
+    """Return True when an HTTP header name may carry secrets, credentials, or session cookies."""
+    lowered = (header_name or "").strip().lower()
+    if not lowered:
+        return False
+    return any(token in lowered for token in _SENSITIVE_HEADER_TOKENS)
+
+
+def mask_header_value(raw_value: str | None) -> str:
+    """Return a deterministic masked representation for sensitive HTTP header values."""
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 4:
+        return "••••"
+    return f"••••{cleaned[-4:]}"
+
+
+def validate_custom_http_headers(
+    headers: Mapping[str, Any] | None,
+    *,
+    max_headers: int = _MAX_CUSTOM_PULL_HEADERS,
+    max_value_len: int = _MAX_CUSTOM_PULL_HEADER_VALUE_LEN,
+) -> dict[str, str]:
+    """Strictly validate custom outbound HTTP headers, rejecting CR/LF/control chars before strip."""
+    if headers is None:
+        return {}
+    if not isinstance(headers, Mapping):
+        raise ValueError(  # noqa: TRY004 - Pydantic validators expect ValueError
+            "http_pull_headers must be a key-value object."
+        )
+    if len(headers) > max_headers:
+        raise ValueError(f"http_pull_headers cannot exceed {max_headers} entries.")
+
+    validated: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for raw_name, raw_val in headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_val, str):
+            raise ValueError(  # noqa: TRY004 - Pydantic validators expect ValueError
+                "HTTP header names and values must be strings."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+            raise ValueError("HTTP header name must not contain CR/LF or control characters.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_val):
+            raise ValueError(
+                f"HTTP header '{raw_name.strip() or 'unknown'}' value must not contain "
+                "CR/LF or control characters."
+            )
+        clean_name = validate_http_header_name(raw_name)
+        lower_name = clean_name.lower()
+        if lower_name in seen_lower:
+            raise ValueError(f"Duplicate HTTP header name (case-insensitive): '{clean_name}'.")
+        seen_lower.add(lower_name)
+
+        clean_val = raw_val.strip()
+        if not clean_val:
+            raise ValueError(f"HTTP header '{clean_name}' value must not be empty.")
+        if len(clean_val) > max_value_len:
+            raise ValueError(
+                f"HTTP header '{clean_name}' value exceeds {max_value_len} characters."
+            )
+        validated[clean_name] = clean_val
+    return validated
+
+
+def mask_headers_for_display(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a copy of ``headers`` with sensitive header values masked for API responses."""
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    for name, val in headers.items():
+        out[name] = mask_header_value(val) if is_sensitive_header_name(name) else val
+    return out
+
+
+def sanitize_headers_for_log(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a copy of ``headers`` with sensitive values replaced by ``[REDACTED]`` for logs."""
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    for name, val in headers.items():
+        out[name] = "[REDACTED]" if is_sensitive_header_name(name) else val
+    return out
+
+
+def merge_masked_headers(
+    incoming: Mapping[str, str],
+    existing: Mapping[str, str],
+) -> dict[str, str]:
+    """Merge PATCHed HTTP headers, preserving existing secret values when masks are unchanged."""
+    existing_by_lower: dict[str, tuple[str, str]] = {
+        k.lower(): (k, v) for k, v in existing.items()
+    }
+    merged: dict[str, str] = {}
+    for name, val in incoming.items():
+        if is_sensitive_header_name(name):
+            prev = existing_by_lower.get(name.lower())
+            if prev is not None and val == mask_header_value(prev[1]):
+                merged[name] = prev[1]
+                continue
+        merged[name] = val
+    return merged
+
+
+def encrypt_headers_dict(
+    headers: Mapping[str, str] | None,
+    *,
+    master_key: bytes,
+) -> dict[str, str]:
+    """Uniformly encrypt all HTTP header values before JSON persistence.
+
+    Encrypting every value (rather than only sensitive keys) eliminates plaintext/ciphertext
+    mixing and guarantees literal values starting with ``enc:v1:`` never collide with the
+    storage format prefix.
+    """
+    if not headers:
+        return {}
+    out: dict[str, str] = {}
+    for name, val in headers.items():
+        out[name] = encrypt_secret(val, master_key=master_key) if val else ""
+    return out
+
+
+def decrypt_headers_dict(
+    stored: Mapping[str, Any] | None,
+    *,
+    master_key: bytes,
+) -> dict[str, str]:
+    """Decrypt header values previously persisted by ``encrypt_headers_dict``."""
+    if not stored:
+        return {}
+    out: dict[str, str] = {}
+    for raw_name, raw_val in stored.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_val, str):
+            continue
+        if raw_val.startswith(_ENC_PREFIX):
+            out[raw_name] = decrypt_secret(raw_val, master_key=master_key)
+        else:
+            out[raw_name] = raw_val
+    return out
+
+
+def validate_strict_network_hostname(host: str) -> str:
+    """Validate a bare hostname or IP literal (no scheme, path, port, whitespace, or control chars)."""
+    if not isinstance(host, str):
+        raise ValueError(  # noqa: TRY004 - Pydantic validators expect ValueError
+            "主机名必须为字符串。"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in host):
+        raise ValueError("主机名不允许包含空白字符或控制字符。")
+    cleaned = host.strip()
+    if not cleaned:
+        raise ValueError("主机名不能为空。")
+    if len(cleaned) > 253:
+        raise ValueError("主机名长度超过 253 字符上限。")
+    if any(bad in cleaned for bad in ("/", "\\", "?", "#", "@", ",", ";")):
+        raise ValueError("主机名不允许包含路径、查询参数或非法分隔符。")
+
+    bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        ipaddress.ip_address(bare)
+        return bare
+    except ValueError:
+        pass
+
+    if ":" in cleaned or "[" in cleaned or "]" in cleaned:
+        raise ValueError("主机名不允许携带端口号或非法字符，请将端口填写在独立端口字段。")
+
+    norm = cleaned.rstrip(".")
+    if not norm:
+        raise ValueError("主机名格式无效。")
+    labels = norm.split(".")
+    if any(not _HOSTNAME_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError(f"主机名 '{cleaned}' 格式无效。")
+    return norm
 
 
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -465,12 +673,30 @@ def _validate_ip_address(
     *,
     allow_private_and_loopback: bool,
 ) -> None:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        _validate_ip_address(
-            ip_obj.ipv4_mapped,
-            allow_private_and_loopback=allow_private_and_loopback,
-        )
-        return
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            _validate_ip_address(
+                ip_obj.ipv4_mapped,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
+        if ip_obj.sixtofour is not None:
+            _validate_ip_address(
+                ip_obj.sixtofour,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            _validate_ip_address(
+                server_ip,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            _validate_ip_address(
+                client_ip,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
 
     if isinstance(ip_obj, ipaddress.IPv4Address):
         for net in _BLOCKED_IPV4_NETWORKS:
@@ -478,13 +704,22 @@ def _validate_ip_address(
                 raise SsrfValidationError(
                     f"目标 IP 地址 {ip_obj} 属于受禁网段（云元数据/链路本地/未指定地址），已被 SSRF 防护拦截。"
                 )
-        if not allow_private_and_loopback and (ip_obj.is_loopback or ip_obj.is_private):
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or ip_obj.is_reserved:
             raise SsrfValidationError(
-                f"目标 IP 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+                f"目标 IP 地址 {ip_obj} 属于受禁保留地址，已被 SSRF 防护拦截。"
+            )
+        if not allow_private_and_loopback and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj in _CGNAT_IPV4_NETWORK
+            or not ip_obj.is_global
+        ):
+            raise SsrfValidationError(
+                f"目标 IP 地址 {ip_obj} 属于内网、CGNAT 或非公网地址，当前策略禁止访问。"
             )
         return
 
-    # IPv6
+    # IPv6: block cloud metadata, unspecified, link-local, and multicast unconditionally
     for net in _BLOCKED_IPV6_NETWORKS:
         if ip_obj in net:
             raise SsrfValidationError(
@@ -494,9 +729,20 @@ def _validate_ip_address(
         raise SsrfValidationError(
             f"目标 IPv6 地址 {ip_obj} 属于受禁地址，已被 SSRF 防护拦截。"
         )
-    if not allow_private_and_loopback and (ip_obj.is_loopback or ip_obj.is_private):
+    # Check loopback/ULA private BEFORE is_reserved (Python 3.12 marks ::1 as both loopback and reserved)
+    if ip_obj.is_loopback or ip_obj in _PRIVATE_IPV6_NETWORK:
+        if not allow_private_and_loopback:
+            raise SsrfValidationError(
+                f"目标 IPv6 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+            )
+        return
+    if ip_obj.is_reserved or ip_obj.is_private:
         raise SsrfValidationError(
-            f"目标 IPv6 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+            f"目标 IPv6 地址 {ip_obj} 属于受禁保留地址，已被 SSRF 防护拦截。"
+        )
+    if not allow_private_and_loopback and not ip_obj.is_global:
+        raise SsrfValidationError(
+            f"目标 IPv6 地址 {ip_obj} 属于非公网地址，当前策略禁止访问。"
         )
 
 
@@ -583,6 +829,106 @@ def validate_safe_http_url(
             )
 
     return cleaned
+
+
+def validate_safe_network_target(
+    host: str,
+    port: int,
+    *,
+    allow_private_and_loopback: bool = False,
+    resolve_dns: bool = True,
+    require_dns_resolution: bool = False,
+) -> list[str]:
+    """Validate an outbound TCP host/port against SSRF rules and return validated resolved IPs."""
+    try:
+        cleaned_host = validate_strict_network_hostname(host)
+    except ValueError as exc:
+        raise SsrfValidationError(str(exc)) from exc
+
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise SsrfValidationError(f"目标端口号非法：{port}（有效范围 1..65535）。")
+
+    host_norm = cleaned_host.rstrip(".").lower()
+    if host_norm in _BLOCKED_METADATA_HOSTS:
+        raise SsrfValidationError(
+            f"目标主机 '{cleaned_host}' 属于受禁云元数据地址，已被 SSRF 防护拦截。"
+        )
+
+    ip_literal = _parse_ip_literal(host_norm)
+    if ip_literal is not None:
+        _validate_ip_address(
+            ip_literal,
+            allow_private_and_loopback=allow_private_and_loopback,
+        )
+        return [str(ip_literal)]
+
+    if not resolve_dns:
+        return []
+
+    try:
+        addr_infos = socket.getaddrinfo(
+            cleaned_host,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror as exc:
+        if require_dns_resolution:
+            raise SsrfValidationError(f"目标域名 '{cleaned_host}' 无法解析：{exc}") from exc
+        return []
+    except OSError as exc:
+        if require_dns_resolution:
+            raise SsrfValidationError(f"目标主机 '{cleaned_host}' 地址校验失败：{exc}") from exc
+        return []
+
+    resolved_ips: list[str] = []
+    seen_ips: set[str] = set()
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        _validate_ip_address(
+            resolved_ip,
+            allow_private_and_loopback=allow_private_and_loopback,
+        )
+        ip_text = str(resolved_ip)
+        if ip_text not in seen_ips:
+            seen_ips.add(ip_text)
+            resolved_ips.append(ip_text)
+
+    if require_dns_resolution and not resolved_ips:
+        raise SsrfValidationError(f"目标域名 '{cleaned_host}' 未返回任何有效 IP 地址。")
+    return resolved_ips
+
+
+def resolve_and_validate_http_url_ips(
+    url: str,
+    *,
+    allow_private_and_loopback: bool = False,
+    require_dns_resolution: bool = True,
+) -> tuple[urllib.parse.SplitResult, int, list[str]]:
+    """Validate an HTTP/HTTPS URL and return ``(parsed, port, validated_ips)`` for pinned connect."""
+    validated_url = validate_safe_http_url(
+        url,
+        allow_private_and_loopback=allow_private_and_loopback,
+        resolve_dns=False,
+    )
+    parsed = urllib.parse.urlsplit(validated_url)
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    resolved_ips = validate_safe_network_target(
+        hostname,
+        port,
+        allow_private_and_loopback=allow_private_and_loopback,
+        resolve_dns=True,
+        require_dns_resolution=require_dns_resolution,
+    )
+    return parsed, port, resolved_ips
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -681,20 +1027,31 @@ __all__ = [
     "SsrfValidationError",
     "UserRole",
     "constant_time_equals",
+    "decrypt_headers_dict",
     "decrypt_secret",
+    "encrypt_headers_dict",
     "encrypt_secret",
     "generate_ingest_token",
     "generate_session_token",
     "hash_password",
     "hash_session_token",
+    "is_sensitive_header_name",
     "mask_api_key",
     "mask_auth_token",
+    "mask_header_value",
+    "mask_headers_for_display",
+    "merge_masked_headers",
     "permissions_for_role",
     "read_bounded_bytes",
     "redact_secret",
+    "resolve_and_validate_http_url_ips",
     "resolve_master_key",
     "safe_http_request",
+    "sanitize_headers_for_log",
+    "validate_custom_http_headers",
     "validate_http_header_name",
     "validate_safe_http_url",
+    "validate_safe_network_target",
+    "validate_strict_network_hostname",
     "verify_password",
 ]

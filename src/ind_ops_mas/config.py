@@ -167,6 +167,14 @@ class Settings(BaseSettings):
             "allowed to supply X-Forwarded-Proto and X-Forwarded-Host."
         ),
     )
+    allow_private_pull_targets: bool = Field(
+        default=False,
+        description=(
+            "Allow outbound HTTP Pull and custom external MQTT broker targets to resolve "
+            "to private or loopback IP addresses. Keep False by default; enable only in "
+            "controlled intranet testing."
+        ),
+    )
 
     @property
     def trusted_proxy_host_entries(self) -> tuple[str, ...]:

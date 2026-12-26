@@ -65,6 +65,8 @@ from ind_ops_mas.db.models import (
 from ind_ops_mas.db.seed import seed_default_users, seed_sample_devices
 from ind_ops_mas.db.session import get_session_factory, init_db
 from ind_ops_mas.llm.runtime_config import LlmRuntimeConfigService
+from ind_ops_mas.mqtt.external_mqtt import ExternalMqttManager
+from ind_ops_mas.mqtt.http_pull import HttpPullPoller
 from ind_ops_mas.mqtt.live_stream import IngestStats
 
 logger = logging.getLogger(__name__)
@@ -1312,6 +1314,8 @@ class ApiRuntime:
         embedded_broker: Any | None = None,
         mqtt_subscriber: Any | None = None,
         offline_watchdog_task: Any | None = None,
+        external_mqtt_manager: ExternalMqttManager | None = None,
+        http_pull_poller: HttpPullPoller | None = None,
     ) -> None:
         self.engine = engine
         self.session_factory = session_factory
@@ -1332,6 +1336,18 @@ class ApiRuntime:
         self.embedded_broker = embedded_broker
         self.mqtt_subscriber = mqtt_subscriber
         self.offline_watchdog_task = offline_watchdog_task
+        self.external_mqtt_manager = external_mqtt_manager or ExternalMqttManager(
+            session_factory,
+            settings=settings,
+            ingest_stats=self.ingest_stats,
+            max_records_per_device=settings.live_telemetry_max_records_per_device,
+        )
+        self.http_pull_poller = http_pull_poller or HttpPullPoller(
+            session_factory,
+            settings=settings,
+            ingest_stats=self.ingest_stats,
+            max_records_per_device=settings.live_telemetry_max_records_per_device,
+        )
 
     def check_db_ok(self) -> bool:
         try:

@@ -33,7 +33,11 @@ from ind_ops_mas.contracts.mcp_tools import (
     SopDocChunk,
     TelemetryPoint,
 )
-from ind_ops_mas.security import UserRole
+from ind_ops_mas.security import (
+    UserRole,
+    validate_custom_http_headers,
+    validate_strict_network_hostname,
+)
 from ind_ops_mas.thing_model import (
     METRIC_KEY_PATTERN,
     extract_extra_metrics,
@@ -45,7 +49,10 @@ MQTT_TOPIC_PATTERN: Final[str] = r"^[a-zA-Z0-9/_.-]{1,256}$"
 MCP_SERVER_NAME_PATTERN: Final[str] = r"^[a-z0-9][a-z0-9_-]{1,63}$"
 MAX_HTTP_TELEMETRY_BODY_BYTES: Final[int] = 65_536
 MAX_HTTP_TELEMETRY_EXTRA_KEYS: Final[int] = 128
-DeviceProtocol = Literal["mqtt", "http"]
+DeviceProtocol = Literal["mqtt", "http", "http_pull"]
+MqttBrokerMode = Literal["platform", "custom"]
+ExternalMqttConnectionState = Literal["idle", "connecting", "connected", "error"]
+PublicEndpointSource = Literal["custom", "env", "default"]
 McpTransportType = Literal["streamable_http", "http_jsonrpc", "sse"]
 McpPermissionMode = Literal["read_only", "hitl_write"]
 McpHealthStatus = Literal["unknown", "online", "error"]
@@ -109,7 +116,7 @@ class HealthResponse(BaseModel):
 
 
 class DeviceItem(BaseModel):
-    """Device record returned by ``GET /api/devices`` (never leaks ``ingest_token``)."""
+    """Device record returned by ``GET /api/devices`` (never leaks secrets or passwords)."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -120,6 +127,22 @@ class DeviceItem(BaseModel):
     status: DeviceStatus
     protocol: DeviceProtocol = "mqtt"
     mqtt_topic: str | None = None
+    mqtt_broker_mode: MqttBrokerMode = "platform"
+    mqtt_broker_host: str | None = None
+    mqtt_broker_port: int | None = None
+    mqtt_use_tls: bool = False
+    mqtt_username: str | None = None
+    has_mqtt_password: bool = False
+    external_mqtt_status: ExternalMqttConnectionState | None = None
+    external_mqtt_error: str | None = None
+    http_pull_url: str | None = None
+    http_pull_interval_sec: int = 5
+    http_pull_headers: dict[str, str] = Field(default_factory=dict)
+    http_pull_last_at: datetime | None = None
+    http_pull_last_status_code: int | None = None
+    http_pull_last_latency_ms: float | None = None
+    http_pull_last_ok: bool | None = None
+    http_pull_last_error: str | None = None
     simulator_enabled: bool = True
     temp_threshold: float
     vibration_threshold: float
@@ -556,11 +579,50 @@ class DeviceCreateRequest(BaseModel):
     protocol: DeviceProtocol = "mqtt"
     simulator_enabled: bool = True
     mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
+    mqtt_broker_mode: MqttBrokerMode = "platform"
+    mqtt_broker_host: str | None = Field(default=None, max_length=255)
+    mqtt_broker_port: int | None = Field(default=None, ge=1, le=65535)
+    mqtt_use_tls: bool = False
+    mqtt_username: str | None = Field(default=None, max_length=128)
+    mqtt_password: str | None = Field(default=None, max_length=512)
+    http_pull_url: str | None = Field(default=None, max_length=2048)
+    http_pull_interval_sec: int = Field(default=5, ge=2, le=3600)
+    http_pull_headers: dict[str, str] | None = None
     temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
     vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
     rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
     rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+
+    @field_validator("mqtt_broker_port", "http_pull_interval_sec", mode="before")
+    @classmethod
+    def _reject_bool_int_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Integer configuration field must not be a boolean."
+            )
+        return value
+
+    @field_validator("mqtt_broker_host", "http_pull_url", mode="before")
+    @classmethod
+    def _reject_ctrl_before_strip(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "URL/host configuration must be a string."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("URL/host configuration must not contain control characters.")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("http_pull_headers", mode="before")
+    @classmethod
+    def _validate_pull_headers_before_strip(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return validate_custom_http_headers(value)
 
     @model_validator(mode="after")
     def _validate_rpm_range_and_topic(self) -> DeviceCreateRequest:
@@ -572,6 +634,17 @@ class DeviceCreateRequest(BaseModel):
             raise ValueError("rpm_min_threshold must be strictly less than rpm_max_threshold.")
         if self.mqtt_topic is not None and ("+" in self.mqtt_topic or "#" in self.mqtt_topic):
             raise ValueError("mqtt_topic must not contain MQTT wildcards '+' or '#'.")
+        if self.mqtt_broker_host is not None:
+            self.mqtt_broker_host = validate_strict_network_hostname(self.mqtt_broker_host)
+        if self.protocol == "mqtt" and self.mqtt_broker_mode == "custom":
+            if not self.mqtt_broker_host:
+                raise ValueError("Custom external MQTT broker mode requires mqtt_broker_host.")
+            if self.mqtt_broker_port is None:
+                self.mqtt_broker_port = 8883 if self.mqtt_use_tls else 1883
+        if self.protocol == "http_pull":
+            if not self.http_pull_url:
+                raise ValueError("HTTP Pull protocol requires http_pull_url.")
+            self.simulator_enabled = False
         return self
 
 
@@ -587,11 +660,51 @@ class DeviceUpdateRequest(BaseModel):
     protocol: DeviceProtocol | None = None
     simulator_enabled: bool | None = None
     mqtt_topic: str | None = Field(default=None, pattern=MQTT_TOPIC_PATTERN)
+    mqtt_broker_mode: MqttBrokerMode | None = None
+    mqtt_broker_host: str | None = Field(default=None, max_length=255)
+    mqtt_broker_port: int | None = Field(default=None, ge=1, le=65535)
+    mqtt_use_tls: bool | None = None
+    mqtt_username: str | None = Field(default=None, max_length=128)
+    mqtt_password: str | None = Field(default=None, max_length=512)
+    clear_mqtt_password: bool = False
+    http_pull_url: str | None = Field(default=None, max_length=2048)
+    http_pull_interval_sec: int | None = Field(default=None, ge=2, le=3600)
+    http_pull_headers: dict[str, str] | None = None
     temp_threshold: float | None = Field(default=None, gt=0.0, le=250.0)
     vibration_threshold: float | None = Field(default=None, gt=0.0, le=100.0)
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
     rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
     rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+
+    @field_validator("mqtt_broker_port", "http_pull_interval_sec", mode="before")
+    @classmethod
+    def _reject_bool_int_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Integer configuration field must not be a boolean."
+            )
+        return value
+
+    @field_validator("mqtt_broker_host", "http_pull_url", mode="before")
+    @classmethod
+    def _reject_ctrl_before_strip(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "URL/host configuration must be a string."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("URL/host configuration must not contain control characters.")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("http_pull_headers", mode="before")
+    @classmethod
+    def _validate_pull_headers_before_strip(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return validate_custom_http_headers(value)
 
     @model_validator(mode="after")
     def _validate_topic_and_range(self) -> DeviceUpdateRequest:
@@ -603,11 +716,13 @@ class DeviceUpdateRequest(BaseModel):
             raise ValueError("rpm_min_threshold must be strictly less than rpm_max_threshold.")
         if self.mqtt_topic is not None and ("+" in self.mqtt_topic or "#" in self.mqtt_topic):
             raise ValueError("mqtt_topic must not contain MQTT wildcards '+' or '#'.")
+        if self.mqtt_broker_host is not None:
+            self.mqtt_broker_host = validate_strict_network_hostname(self.mqtt_broker_host)
         return self
 
 
 class DeviceConnectionResponse(BaseModel):
-    """Protocol connection credentials & ready-to-run push examples for a device."""
+    """Protocol connection credentials & ready-to-run push/pull details for a device."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -619,6 +734,21 @@ class DeviceConnectionResponse(BaseModel):
     mqtt_host: str
     mqtt_port: int
     mqtt_topic: str
+    mqtt_broker_mode: MqttBrokerMode = "platform"
+    mqtt_use_tls: bool = False
+    mqtt_username: str | None = None
+    has_mqtt_password: bool = False
+    external_mqtt_status: ExternalMqttConnectionState | None = None
+    external_mqtt_error: str | None = None
+    http_pull_url: str | None = None
+    http_pull_interval_sec: int = 5
+    http_pull_headers: dict[str, str] = Field(default_factory=dict)
+    http_pull_last_at: datetime | None = None
+    http_pull_last_status_code: int | None = None
+    http_pull_last_latency_ms: float | None = None
+    http_pull_last_ok: bool | None = None
+    http_pull_last_error: str | None = None
+    public_endpoints_source: PublicEndpointSource = "default"
     curl_example: str
     python_http_example: str
     mqtt_example: str
@@ -782,8 +912,85 @@ class IngestStatusResponse(BaseModel):
     active_simulated_devices: int = Field(ge=0)
     mqtt_devices: int = Field(ge=0)
     http_devices: int = Field(ge=0)
+    http_pull_devices: int = Field(default=0, ge=0)
+    custom_mqtt_devices: int = Field(default=0, ge=0)
+    external_mqtt_connected: int = Field(default=0, ge=0)
     last_mqtt_ingest_at: datetime | None = None
     last_http_ingest_at: datetime | None = None
+
+
+class PublicIngestEndpointsResponse(BaseModel):
+    """Response body for ``GET/PUT /api/ingest/public-endpoints``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    public_http_base_url: str | None = None
+    public_mqtt_host: str | None = None
+    public_mqtt_port: int | None = None
+    public_mqtt_use_tls: bool = False
+    effective_http_base_url: str
+    effective_mqtt_host: str
+    effective_mqtt_port: int
+    effective_mqtt_use_tls: bool = False
+    source: PublicEndpointSource = "default"
+    updated_by: str | None = None
+    updated_at: datetime | None = None
+
+
+class PublicIngestEndpointsUpdateRequest(BaseModel):
+    """Request body for ``PUT /api/ingest/public-endpoints`` (admin only)."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    public_http_base_url: str | None = Field(default=None, max_length=2048)
+    public_mqtt_host: str | None = Field(default=None, max_length=255)
+    public_mqtt_port: int | None = Field(default=None, ge=1, le=65535)
+    public_mqtt_use_tls: bool = False
+
+    @field_validator("public_mqtt_port", mode="before")
+    @classmethod
+    def _reject_bool_port(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "public_mqtt_port must be an integer between 1 and 65535."
+            )
+        if value == "":
+            return None
+        return value
+
+    @field_validator("public_http_base_url", "public_mqtt_host", mode="before")
+    @classmethod
+    def _reject_ctrl_before_strip(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Endpoint field must be a string."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("Endpoint field must not contain CR/LF or control characters.")
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class HttpPullNowResponse(BaseModel):
+    """Response body for ``POST /api/devices/{device_id}/pull-now``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    ok: bool
+    device_id: str = Field(pattern=DEVICE_ID_PATTERN)
+    status_code: int | None = None
+    latency_ms: float = Field(ge=0.0)
+    pulled_at: datetime
+    telemetry_record_id: int | None = None
+    health_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    is_anomaly: bool | None = None
+    alerts_created: list[str] = Field(default_factory=list)
+    alerts_updated: list[str] = Field(default_factory=list)
+    device_status: DeviceStatus
+    error: str | None = None
+    truncated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1350,7 +1557,9 @@ __all__ = [
     "DeviceTelemetryResponse",
     "DeviceTokenRotateResponse",
     "DeviceUpdateRequest",
+    "ExternalMqttConnectionState",
     "HealthResponse",
+    "HttpPullNowResponse",
     "HttpTelemetryIngestRequest",
     "HttpTelemetryIngestResponse",
     "IngestStatusResponse",
@@ -1384,10 +1593,14 @@ __all__ = [
     "McpServerToggleResponse",
     "McpTransportType",
     "MetricSource",
+    "MqttBrokerMode",
     "ProductionLineCreateRequest",
     "ProductionLineDeleteResponse",
     "ProductionLineItem",
     "ProductionLineListResponse",
+    "PublicEndpointSource",
+    "PublicIngestEndpointsResponse",
+    "PublicIngestEndpointsUpdateRequest",
     "UserCreateRequest",
     "UserDeleteResponse",
     "UserItem",

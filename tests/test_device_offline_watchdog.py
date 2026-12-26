@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -782,6 +783,8 @@ def test_sqlite_migration_adds_last_seen_at_column_idempotently(tmp_path: Path) 
             cols = {c["name"]: c for c in inspect(engine).get_columns("devices")}
             assert "last_seen_at" in cols
             assert cols["last_seen_at"]["nullable"] is True
+            assert "http_pull_url" in cols
+            assert "mqtt_broker_mode" in cols
             with engine.connect() as sa_conn:
                 row = sa_conn.execute(
                     text("SELECT device_id, last_seen_at FROM devices WHERE device_id = 'legacy-01'")
@@ -789,3 +792,111 @@ def test_sqlite_migration_adds_last_seen_at_column_idempotently(tmp_path: Path) 
                 assert tuple(row) == ("legacy-01", None)
         finally:
             engine.dispose()
+
+
+def test_http_pull_device_timeout_marks_offline_and_recovers_on_pull(tmp_path: Path) -> None:
+    """PR #31 + PR #32 integration: http_pull device goes offline on timeout and recovers on pull."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    current_ts = {"value": "2026-12-26T12:00:00"}  # naive ISO timestamp
+
+    class _PullHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            body = json.dumps(
+                {
+                    "temperature": 55.0,
+                    "vibration": 2.2,
+                    "current": 16.0,
+                    "rpm": 2900.0,
+                    "timestamp": current_ts["value"],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PullHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        app = create_app(
+            db_url=_sqlite_url(tmp_path / "http_pull_watchdog.db"),
+            settings=_make_settings(
+                device_offline_timeout_sec=30,
+                allow_private_pull_targets=True,
+                local_key_path=str(tmp_path / ".local_key"),
+            ),
+            mount_frontend=False,
+        )
+        with TestClient(app) as client:
+            sf = app.state.runtime.session_factory
+            base_online_a = _get_line_online_count(client, "line-a")
+
+            # Register http_pull device -> starts offline awaiting first pull
+            r_create = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "ext-pull-wd-01",
+                    "name": "HTTP Pull 看门狗验证节点",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    "protocol": "http_pull",
+                    "simulator_enabled": False,
+                    "http_pull_url": f"http://127.0.0.1:{port}/telemetry",
+                    "http_pull_interval_sec": 3600,
+                },
+            )
+            assert r_create.status_code == 201, r_create.text
+            assert DeviceCreatedResponse.model_validate(r_create.json()).device.status == DeviceStatus.OFFLINE
+
+            # First pull brings device online (even with naive ISO timestamp)
+            r_pull1 = client.post("/api/devices/ext-pull-wd-01/pull-now")
+            assert r_pull1.status_code == 200, r_pull1.text
+            assert r_pull1.json()["ok"] is True
+            assert _get_device_status(client, "ext-pull-wd-01") == DeviceStatus.RUNNING
+            assert _get_line_online_count(client, "line-a") == base_online_a + 1
+
+            # Past timeout -> watchdog transitions http_pull device to offline + comm_loss alert
+            sweep = sweep_stale_devices_to_db(
+                sf,
+                timeout_seconds=30,
+                now=datetime(2026, 12, 26, 12, 1, 0, tzinfo=timezone.utc),
+            )
+            assert "ext-pull-wd-01" in sweep.marked_offline
+            assert _get_device_status(client, "ext-pull-wd-01") == DeviceStatus.OFFLINE
+            assert _get_line_online_count(client, "line-a") == base_online_a
+
+            open_comm = client.get(
+                "/api/alerts",
+                params={"device_id": "ext-pull-wd-01", "status": "open"},
+            ).json()["alerts"]
+            assert len([a for a in open_comm if a["category"] == "comm_loss"]) == 1
+
+            # Successful pull recovers offline -> running & auto-resolves comm_loss
+            current_ts["value"] = "2026-12-26T12:02:00"
+            r_pull2 = client.post("/api/devices/ext-pull-wd-01/pull-now")
+            assert r_pull2.status_code == 200, r_pull2.text
+            assert r_pull2.json()["ok"] is True
+            assert r_pull2.json()["device_status"] == DeviceStatus.RUNNING.value
+            assert _get_device_status(client, "ext-pull-wd-01") == DeviceStatus.RUNNING
+            assert _get_line_online_count(client, "line-a") == base_online_a + 1
+
+            all_alerts = AlertListResponse.model_validate(
+                client.get("/api/alerts", params={"device_id": "ext-pull-wd-01"}).json()
+            ).alerts
+            comm_after = [a for a in all_alerts if a.category == "comm_loss"]
+            assert len(comm_after) == 1
+            assert comm_after[0].status == AlertStatus.RESOLVED
+            assert comm_after[0].resolved_at is not None
+    finally:
+        server.shutdown()
+        server.server_close()

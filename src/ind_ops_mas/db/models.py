@@ -91,8 +91,20 @@ class Device(Base):
             name="ck_devices_status",
         ),
         CheckConstraint(
-            "protocol IN ('mqtt', 'http')",
+            "protocol IN ('mqtt', 'http', 'http_pull')",
             name="ck_devices_protocol",
+        ),
+        CheckConstraint(
+            "mqtt_broker_mode IN ('platform', 'custom')",
+            name="ck_devices_mqtt_broker_mode",
+        ),
+        CheckConstraint(
+            "mqtt_broker_port IS NULL OR (mqtt_broker_port >= 1 AND mqtt_broker_port <= 65535)",
+            name="ck_devices_mqtt_broker_port",
+        ),
+        CheckConstraint(
+            "http_pull_interval_sec >= 2 AND http_pull_interval_sec <= 3600",
+            name="ck_devices_http_pull_interval",
         ),
     )
 
@@ -122,6 +134,55 @@ class Device(Base):
         nullable=False,
         default="",
         server_default="",
+    )
+    mqtt_broker_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="platform",
+        server_default="platform",
+    )
+    mqtt_broker_host: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+    )
+    mqtt_broker_port: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+    mqtt_use_tls: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
+    mqtt_username: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        default=None,
+    )
+    mqtt_password: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        default=None,
+    )
+    http_pull_url: Mapped[str | None] = mapped_column(
+        String(2048),
+        nullable=True,
+        default=None,
+    )
+    http_pull_interval_sec: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+        server_default="5",
+    )
+    http_pull_headers_json: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="{}",
+        server_default="{}",
     )
     simulator_enabled: Mapped[bool] = mapped_column(
         Boolean,
@@ -849,6 +910,53 @@ class LlmRuntimeConfig(Base):
     )
 
 
+class PlatformIngestConfig(Base):
+    """Platform-level public ingestion endpoints override (falls back to .env/defaults when empty)."""
+
+    __tablename__ = "platform_ingest_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "public_mqtt_port IS NULL OR (public_mqtt_port >= 1 AND public_mqtt_port <= 65535)",
+            name="ck_platform_ingest_configs_mqtt_port",
+        ),
+    )
+
+    config_id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    public_http_base_url: Mapped[str | None] = mapped_column(
+        String(2048),
+        nullable=True,
+        default=None,
+    )
+    public_mqtt_host: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        default=None,
+    )
+    public_mqtt_port: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+    public_mqtt_use_tls: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
+    updated_by: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="system",
+        server_default="system",
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
 __all__ = [
     "AgentRun",
     "Alert",
@@ -859,6 +967,7 @@ __all__ = [
     "Device",
     "DeviceMetric",
     "LlmRuntimeConfig",
+    "PlatformIngestConfig",
     "ProductionLine",
     "SopChunk",
     "SopDocument",

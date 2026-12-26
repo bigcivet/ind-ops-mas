@@ -15,9 +15,21 @@ from ind_ops_mas.db.models import Base
 from ind_ops_mas.security import generate_ingest_token
 
 _SQLITE_DEVICE_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
-    ("protocol", "VARCHAR(16) NOT NULL DEFAULT 'mqtt' CHECK (protocol IN ('mqtt', 'http'))"),
+    (
+        "protocol",
+        "VARCHAR(16) NOT NULL DEFAULT 'mqtt' CHECK (protocol IN ('mqtt', 'http', 'http_pull'))",
+    ),
     ("ingest_token", "VARCHAR(128) NOT NULL DEFAULT ''"),
     ("mqtt_topic", "VARCHAR(256) NOT NULL DEFAULT ''"),
+    ("mqtt_broker_mode", "VARCHAR(16) NOT NULL DEFAULT 'platform'"),
+    ("mqtt_broker_host", "VARCHAR(255)"),
+    ("mqtt_broker_port", "INTEGER"),
+    ("mqtt_use_tls", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("mqtt_username", "VARCHAR(128)"),
+    ("mqtt_password", "TEXT"),
+    ("http_pull_url", "VARCHAR(2048)"),
+    ("http_pull_interval_sec", "INTEGER NOT NULL DEFAULT 5"),
+    ("http_pull_headers_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("simulator_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ("rpm_min_threshold", "FLOAT"),
     ("rpm_max_threshold", "FLOAT"),
@@ -59,8 +71,129 @@ _SQLITE_AUDIT_APPEND_ONLY_TRIGGERS: Final[tuple[str, ...]] = (
 )
 
 
+def _rebuild_sqlite_devices_table(engine: Engine) -> None:
+    """Losslessly rebuild legacy SQLite ``devices`` table to upgrade CHECK constraints.
+
+    Disables ``PRAGMA foreign_keys`` outside a transaction (per SQLite 12-step alter table
+    procedure) so child rows in ``telemetry_records``, ``alerts``, ``workorders``, and
+    ``device_metrics`` are 100% preserved without CASCADE deletion, then verifies
+    ``PRAGMA foreign_key_check`` before committing.
+    """
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        try:
+            conn.execute(text("BEGIN IMMEDIATE"))
+            try:
+                conn.execute(text("DROP TABLE IF EXISTS devices_migrated"))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE devices_migrated (
+                            device_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                            name VARCHAR(128) NOT NULL,
+                            line_id VARCHAR(64) NOT NULL,
+                            device_type VARCHAR(64) NOT NULL,
+                            status VARCHAR(32) NOT NULL,
+                            protocol VARCHAR(16) NOT NULL DEFAULT 'mqtt',
+                            ingest_token VARCHAR(128) NOT NULL DEFAULT '',
+                            mqtt_topic VARCHAR(256) NOT NULL DEFAULT '',
+                            mqtt_broker_mode VARCHAR(16) NOT NULL DEFAULT 'platform',
+                            mqtt_broker_host VARCHAR(255),
+                            mqtt_broker_port INTEGER,
+                            mqtt_use_tls BOOLEAN NOT NULL DEFAULT 0,
+                            mqtt_username VARCHAR(128),
+                            mqtt_password TEXT,
+                            http_pull_url VARCHAR(2048),
+                            http_pull_interval_sec INTEGER NOT NULL DEFAULT 5,
+                            http_pull_headers_json TEXT NOT NULL DEFAULT '{}',
+                            simulator_enabled BOOLEAN NOT NULL DEFAULT 1,
+                            temp_threshold FLOAT NOT NULL,
+                            vibration_threshold FLOAT NOT NULL,
+                            current_threshold FLOAT NOT NULL,
+                            rpm_min_threshold FLOAT,
+                            rpm_max_threshold FLOAT,
+                            last_seen_at DATETIME,
+                            created_at DATETIME NOT NULL,
+                            updated_at DATETIME NOT NULL,
+                            CONSTRAINT ck_devices_status CHECK (
+                                status IN (
+                                    'running',
+                                    'idle',
+                                    'warning',
+                                    'fault',
+                                    'maintenance',
+                                    'offline'
+                                )
+                            ),
+                            CONSTRAINT ck_devices_protocol CHECK (
+                                protocol IN ('mqtt', 'http', 'http_pull')
+                            ),
+                            CONSTRAINT ck_devices_mqtt_broker_mode CHECK (
+                                mqtt_broker_mode IN ('platform', 'custom')
+                            ),
+                            CONSTRAINT ck_devices_mqtt_broker_port CHECK (
+                                mqtt_broker_port IS NULL
+                                OR (mqtt_broker_port >= 1 AND mqtt_broker_port <= 65535)
+                            ),
+                            CONSTRAINT ck_devices_http_pull_interval CHECK (
+                                http_pull_interval_sec >= 2 AND http_pull_interval_sec <= 3600
+                            )
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO devices_migrated ("
+                        "device_id, name, line_id, device_type, status, protocol, "
+                        "ingest_token, mqtt_topic, mqtt_broker_mode, mqtt_broker_host, "
+                        "mqtt_broker_port, mqtt_use_tls, mqtt_username, mqtt_password, "
+                        "http_pull_url, http_pull_interval_sec, http_pull_headers_json, "
+                        "simulator_enabled, temp_threshold, vibration_threshold, "
+                        "current_threshold, rpm_min_threshold, rpm_max_threshold, "
+                        "last_seen_at, created_at, updated_at"
+                        ") SELECT "
+                        "device_id, name, line_id, device_type, status, "
+                        "CASE WHEN protocol IN ('mqtt', 'http', 'http_pull') THEN protocol ELSE 'mqtt' END, "
+                        "COALESCE(ingest_token, ''), "
+                        "COALESCE(mqtt_topic, ''), "
+                        "CASE WHEN mqtt_broker_mode IN ('platform', 'custom') THEN mqtt_broker_mode ELSE 'platform' END, "
+                        "mqtt_broker_host, "
+                        "mqtt_broker_port, "
+                        "COALESCE(mqtt_use_tls, 0), "
+                        "mqtt_username, "
+                        "mqtt_password, "
+                        "http_pull_url, "
+                        "CASE WHEN http_pull_interval_sec BETWEEN 2 AND 3600 THEN http_pull_interval_sec ELSE 5 END, "
+                        "COALESCE(http_pull_headers_json, '{}'), "
+                        "COALESCE(simulator_enabled, 1), "
+                        "temp_threshold, vibration_threshold, current_threshold, "
+                        "rpm_min_threshold, rpm_max_threshold, last_seen_at, "
+                        "created_at, updated_at "
+                        "FROM devices"
+                    )
+                )
+                conn.execute(text("DROP TABLE devices"))
+                conn.execute(text("ALTER TABLE devices_migrated RENAME TO devices"))
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_devices_line_id ON devices (line_id)")
+                )
+                fk_violations = conn.execute(text("PRAGMA foreign_key_check")).all()
+                if fk_violations:
+                    raise RuntimeError(
+                        f"Foreign key integrity violation after devices rebuild: {fk_violations}"
+                    )
+                conn.execute(text("COMMIT"))
+            except Exception:
+                conn.execute(text("ROLLBACK"))
+                raise
+        finally:
+            conn.execute(text("PRAGMA foreign_keys=ON"))
+
+
 def _migrate_sqlite_schema(engine: Engine) -> None:
     """Idempotently upgrade legacy SQLite databases without losing existing rows."""
+    needs_devices_rebuild = False
     with engine.begin() as conn:
         existing_cols = {
             str(row[1]) for row in conn.execute(text("PRAGMA table_info(devices)")).all()
@@ -117,7 +250,7 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
         for dev_id, line_id, protocol, ingest_token, mqtt_topic in device_rows:
             updates: dict[str, Any] = {"device_id": dev_id}
             set_clauses: list[str] = []
-            if not protocol or str(protocol) not in ("mqtt", "http"):
+            if not protocol or str(protocol) not in ("mqtt", "http", "http_pull"):
                 updates["protocol"] = "mqtt"
                 set_clauses.append("protocol = :protocol")
             if not ingest_token or not str(ingest_token).strip():
@@ -256,6 +389,22 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                     "ON approval_requests (archived_at)"
                 )
             )
+
+        devices_ddl_row = conn.execute(
+            text(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'devices'"
+            )
+        ).first()
+        devices_ddl = str(devices_ddl_row[0]) if devices_ddl_row and devices_ddl_row[0] else ""
+        if devices_ddl and (
+            "http_pull" not in devices_ddl
+            or "ck_devices_mqtt_broker_mode" not in devices_ddl
+        ):
+            needs_devices_rebuild = True
+
+    if needs_devices_rebuild:
+        _rebuild_sqlite_devices_table(engine)
 
 
 def _configure_sqlite_connection(
