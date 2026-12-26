@@ -92,6 +92,9 @@ const PRIMARY_NAV_ITEMS: PrimaryNavSpec[] = [
   { id: "approvals", label: "人工审批", mobileLabel: "审批", icon: ShieldCheck },
 ];
 
+const TOP_NAV_ACTIVE_PILL_CLASS =
+  "pointer-events-none absolute inset-0 rounded-full bg-black/[0.06] ring-1 ring-inset ring-black/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.7)] dark:bg-white/[0.095] dark:ring-white/[0.11] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_1px_4px_-1px_rgba(0,0,0,0.4)]";
+
 const CONFIG_NAV_ITEMS: ConfigNavSpec[] = [
   {
     id: "assets",
@@ -1077,10 +1080,9 @@ export function App() {
                       layoutId="apple-nav-pill"
                       transition={APPLE_SPRING}
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 rounded-full bg-black/[0.045] dark:bg-white/[0.06] ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.07]"
-                    >
-                      <span className="absolute inset-x-3 -bottom-[1px] h-[1.5px] rounded-full bg-gradient-to-r from-transparent via-[var(--text-primary)]/85 to-transparent" />
-                    </motion.span>
+                      data-nav-active-pill="true"
+                      className={TOP_NAV_ACTIVE_PILL_CLASS}
+                    />
                   )}
                   <span className="relative z-10 inline-flex items-center gap-1.5">
                     <span>{item.label}</span>
@@ -1140,10 +1142,9 @@ export function App() {
                   layoutId="apple-nav-pill"
                   transition={APPLE_SPRING}
                   aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 rounded-full bg-black/[0.045] dark:bg-white/[0.06] ring-1 ring-inset ring-black/[0.04] dark:ring-white/[0.07]"
-                >
-                  <span className="absolute inset-x-3 -bottom-[1px] h-[1.5px] rounded-full bg-gradient-to-r from-transparent via-[var(--text-primary)]/85 to-transparent" />
-                </motion.span>
+                  data-nav-active-pill="true"
+                  className={TOP_NAV_ACTIVE_PILL_CLASS}
+                />
               )}
               <span className="relative z-10 inline-flex items-center gap-1">
                 <span>平台配置</span>
