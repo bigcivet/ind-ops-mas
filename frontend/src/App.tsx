@@ -1,4 +1,5 @@
 import {
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -37,19 +38,11 @@ import {
   isAbortError,
   setUnauthorizedHandler,
 } from "./api/client";
-import { ApprovalsView } from "./components/ApprovalsView";
-import { AuditLogsView } from "./components/AuditLogsView";
-import { AssetIngestView } from "./components/AssetIngestView";
 import { CollaborationView } from "./components/CollaborationView";
-import { DashboardView } from "./components/DashboardView";
-import { KnowledgeView } from "./components/KnowledgeView";
-import { LlmConfigModal } from "./components/LlmConfigModal";
-import { LoginView } from "./components/LoginView";
-import { McpServersView } from "./components/McpServersView";
-import { UsersView } from "./components/UsersView";
 import { AmbientMeshBackground } from "./components/fx/AmbientMeshBackground";
 import { DotMatrixThinkingOrb } from "./components/fx/DotMatrixThinkingOrb";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./components/ui/tooltip";
+import { ViewLoadingSkeleton } from "./components/ui/view-loading-skeleton";
 import { useTheme } from "./context/ThemeContext";
 import {
   computeFloatingCoords,
@@ -63,6 +56,20 @@ import {
   APPLE_VIEW_TRANSITION,
 } from "./lib/motion";
 import { cn } from "./lib/utils";
+import {
+  LazyApprovalsView,
+  LazyAssetIngestView,
+  LazyAuditLogsView,
+  LazyDashboardView,
+  LazyKnowledgeView,
+  LazyLlmConfigModal,
+  LazyLoginView,
+  LazyMcpServersView,
+  LazyUsersView,
+  preloadLlmConfigModal,
+  preloadLoginView,
+  preloadTabView,
+} from "./lib/viewLoaders";
 import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
 
 type PrimaryTabId = "home" | "monitor" | "approvals";
@@ -224,6 +231,7 @@ export function App() {
   const [mobileConfigOpen, setMobileConfigOpen] = useState<boolean>(false);
 
   const [llmModalOpen, setLlmModalOpen] = useState<boolean>(false);
+  const [llmModalMounted, setLlmModalMounted] = useState<boolean>(false);
   const [loggingOut, setLoggingOut] = useState<boolean>(false);
   const [manualLoginOpen, setManualLoginOpen] = useState<boolean>(false);
   const [loginNotice, setLoginNotice] = useState<string | null>(null);
@@ -280,6 +288,7 @@ export function App() {
     setPlatformMenuOpen(false);
     setMobileConfigOpen(false);
     setLlmModalOpen(false);
+    setLlmModalMounted(false);
     setStatusOpen(false);
     setPendingApprovals(0);
     setHealth(null);
@@ -298,6 +307,10 @@ export function App() {
 
     const bootstrapAuth = async () => {
       const hadToken = Boolean(getAuthToken());
+      if (!hadToken) {
+        // Preload LoginView in parallel with /api/auth/me when no local token exists
+        preloadLoginView();
+      }
       try {
         const me = await apiClient.getAuthMe({ signal: controller.signal });
         if (controller.signal.aborted) return;
@@ -884,12 +897,19 @@ export function App() {
     }
   };
 
+  const handleOpenLlmModal = useCallback(() => {
+    preloadLlmConfigModal();
+    setLlmModalMounted(true);
+    setLlmModalOpen(true);
+  }, []);
+
   const handleJumpToDiagnose = (deviceId: string, presetQuery: string) => {
     setCollabDraft({ deviceId, query: presetQuery });
     setActiveTab("home");
   };
 
   const handleJumpToMonitor = (lineId?: string, deviceId?: string) => {
+    preloadTabView("monitor");
     if (lineId || deviceId) {
       setMonitorTarget((prev) => ({
         lineId: lineId ?? null,
@@ -901,6 +921,7 @@ export function App() {
   };
 
   const handleJumpToKnowledge = (deviceId?: string) => {
+    preloadTabView("knowledge");
     if (deviceId) {
       setKnowledgeTarget((prev) => ({
         deviceId,
@@ -911,6 +932,7 @@ export function App() {
   };
 
   const handleJumpToDeviceMetrics = (deviceId: string) => {
+    preloadTabView("assets");
     setAssetsMetricsTarget((prev) => ({
       deviceId,
       seq: prev.seq + 1,
@@ -954,12 +976,14 @@ export function App() {
     return (
       <>
         {toasterNode}
-        <LoginView
-          onLoginSuccess={handleLoginSuccess}
-          authRequired={auth.authRequired}
-          notice={loginNotice}
-          onContinueAnonymous={auth.authRequired ? undefined : handleContinueAnonymous}
-        />
+        <Suspense fallback={<ViewLoadingSkeleton fullscreen />}>
+          <LazyLoginView
+            onLoginSuccess={handleLoginSuccess}
+            authRequired={auth.authRequired}
+            notice={loginNotice}
+            onContinueAnonymous={auth.authRequired ? undefined : handleContinueAnonymous}
+          />
+        </Suspense>
       </>
     );
   }
@@ -1064,6 +1088,8 @@ export function App() {
                   role="tab"
                   aria-selected={isActive}
                   data-tab-id={item.id}
+                  onMouseEnter={() => preloadTabView(item.id)}
+                  onFocus={() => preloadTabView(item.id)}
                   onClick={() => {
                     closePlatformMenu(false);
                     setActiveTab(item.id);
@@ -1173,10 +1199,16 @@ export function App() {
                       ? "查看系统运行状态或打开大模型热配置"
                       : "查看系统与 MCP 实时运行状态"
                   }
+                  onMouseEnter={() => {
+                    if (effectiveRole === "admin") preloadLlmConfigModal();
+                  }}
+                  onFocus={() => {
+                    if (effectiveRole === "admin") preloadLlmConfigModal();
+                  }}
                   onClick={() => {
                     if (effectiveRole === "admin") {
                       setStatusOpen(false);
-                      setLlmModalOpen(true);
+                      handleOpenLlmModal();
                     } else {
                       setStatusOpen((v) => !v);
                     }
@@ -1438,9 +1470,11 @@ export function App() {
                       type="button"
                       role="menuitem"
                       data-open-llm-config-menu="true"
+                      onMouseEnter={() => preloadLlmConfigModal()}
+                      onFocus={() => preloadLlmConfigModal()}
                       onClick={() => {
                         closeUserMenu(false);
-                        setLlmModalOpen(true);
+                        handleOpenLlmModal();
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
@@ -1460,6 +1494,8 @@ export function App() {
                         role="menuitem"
                         disabled={loggingOut}
                         data-switch-account-btn="true"
+                        onMouseEnter={() => preloadLoginView()}
+                        onFocus={() => preloadLoginView()}
                         onClick={() => void handleLogout({ switchAccount: true })}
                         className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-45"
                       >
@@ -1471,6 +1507,8 @@ export function App() {
                         role="menuitem"
                         disabled={loggingOut}
                         data-logout-btn="true"
+                        onMouseEnter={() => preloadLoginView()}
+                        onFocus={() => preloadLoginView()}
                         onClick={() => void handleLogout({ switchAccount: false })}
                         className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
                       >
@@ -1483,6 +1521,8 @@ export function App() {
                       type="button"
                       role="menuitem"
                       data-switch-account-btn="true"
+                      onMouseEnter={() => preloadLoginView()}
+                      onFocus={() => preloadLoginView()}
                       onClick={handleOpenLoginFromAnonymous}
                       className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
@@ -1562,6 +1602,8 @@ export function App() {
                           type="button"
                           role="menuitem"
                           data-platform-menu-item={item.id}
+                          onMouseEnter={() => preloadTabView(item.id)}
+                          onFocus={() => preloadTabView(item.id)}
                           onClick={() => {
                             closePlatformMenu(false);
                             setActiveTab(item.id);
@@ -1609,6 +1651,8 @@ export function App() {
                             type="button"
                             role="menuitem"
                             data-platform-menu-item={item.id}
+                            onMouseEnter={() => preloadTabView(item.id)}
+                            onFocus={() => preloadTabView(item.id)}
                             onClick={() => {
                               closePlatformMenu(false);
                               setActiveTab(item.id);
@@ -1658,6 +1702,8 @@ export function App() {
                               type="button"
                               role="menuitem"
                               data-platform-menu-item={item.id}
+                              onMouseEnter={() => preloadTabView(item.id)}
+                              onFocus={() => preloadTabView(item.id)}
                               onClick={() => {
                                 closePlatformMenu(false);
                                 setActiveTab(item.id);
@@ -1691,9 +1737,11 @@ export function App() {
                         type="button"
                         role="menuitem"
                         data-platform-menu-item="llm"
+                        onMouseEnter={() => preloadLlmConfigModal()}
+                        onFocus={() => preloadLlmConfigModal()}
                         onClick={() => {
                           closePlatformMenu(false);
-                          setLlmModalOpen(true);
+                          handleOpenLlmModal();
                         }}
                         className="flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
                       >
@@ -1748,6 +1796,8 @@ export function App() {
                       role="tab"
                       aria-selected={active}
                       data-subnav-tab-id={item.id}
+                      onMouseEnter={() => preloadTabView(item.id)}
+                      onFocus={() => preloadTabView(item.id)}
                       onClick={() => setActiveTab(item.id)}
                       className={cn(
                         "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
@@ -1774,7 +1824,9 @@ export function App() {
             {effectiveRole === "admin" && (
               <button
                 type="button"
-                onClick={() => setLlmModalOpen(true)}
+                onMouseEnter={() => preloadLlmConfigModal()}
+                onFocus={() => preloadLlmConfigModal()}
+                onClick={handleOpenLlmModal}
                 className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <KeyRound className="h-3 w-3" />
@@ -1815,105 +1867,122 @@ export function App() {
                   }
             }
           >
-            {activeTab === "home" && (
-              <CollaborationView
-                userRole={effectiveRole}
-                initialDeviceId={collabDraft.deviceId}
-                initialQuery={collabDraft.query}
-                pendingApprovalCount={pendingApprovals}
-                onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
-                onJumpToApprovals={() => setActiveTab("approvals")}
-                onJumpToMonitor={() => handleJumpToMonitor()}
-                onJumpToMcp={() => setActiveTab("mcp")}
-              />
-            )}
-            {activeTab === "monitor" && (
-              <DashboardView
-                userRole={effectiveRole}
-                initialLineFilter={monitorTarget.lineId}
-                initialDeviceId={monitorTarget.deviceId}
-                initialSelectSeq={monitorTarget.seq}
-                onJumpToCollaborate={handleJumpToDiagnose}
-                onJumpToMcp={() => setActiveTab("mcp")}
-                onJumpToAssets={() => setActiveTab("assets")}
-                onJumpToKnowledge={handleJumpToKnowledge}
-                onJumpToDeviceMetrics={handleJumpToDeviceMetrics}
-              />
-            )}
-            {activeTab === "approvals" && (
-              <ApprovalsView
-                currentUser={auth.user}
-                userRole={effectiveRole}
-                onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
-                onOpenKnowledge={handleJumpToKnowledge}
-              />
-            )}
-            {activeTab === "assets" && (
-              <AssetIngestView
-                userRole={effectiveRole}
-                initialMetricsDeviceId={assetsMetricsTarget.deviceId}
-                initialMetricsSeq={assetsMetricsTarget.seq}
-                onClearInitialMetricsDevice={() =>
-                  setAssetsMetricsTarget((prev) => ({ ...prev, deviceId: null }))
-                }
-                onJumpToMonitor={handleJumpToMonitor}
-                onJumpToKnowledge={handleJumpToKnowledge}
-              />
-            )}
-            {activeTab === "knowledge" && (
-              <KnowledgeView
-                userRole={effectiveRole}
-                knowledgeMcpEnabled={
-                  health
-                    ? Object.prototype.hasOwnProperty.call(
-                        health.mcp_servers_enabled,
-                        "knowledge-mcp",
-                      )
-                      ? Boolean(health.mcp_servers_enabled["knowledge-mcp"])
+            <Suspense fallback={<ViewLoadingSkeleton />}>
+              {activeTab === "home" && (
+                <CollaborationView
+                  userRole={effectiveRole}
+                  initialDeviceId={collabDraft.deviceId}
+                  initialQuery={collabDraft.query}
+                  pendingApprovalCount={pendingApprovals}
+                  onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
+                  onJumpToApprovals={() => {
+                    preloadTabView("approvals");
+                    setActiveTab("approvals");
+                  }}
+                  onJumpToMonitor={() => handleJumpToMonitor()}
+                  onJumpToMcp={() => {
+                    preloadTabView("mcp");
+                    setActiveTab("mcp");
+                  }}
+                />
+              )}
+              {activeTab === "monitor" && (
+                <LazyDashboardView
+                  userRole={effectiveRole}
+                  initialLineFilter={monitorTarget.lineId}
+                  initialDeviceId={monitorTarget.deviceId}
+                  initialSelectSeq={monitorTarget.seq}
+                  onJumpToCollaborate={handleJumpToDiagnose}
+                  onJumpToMcp={() => {
+                    preloadTabView("mcp");
+                    setActiveTab("mcp");
+                  }}
+                  onJumpToAssets={() => {
+                    preloadTabView("assets");
+                    setActiveTab("assets");
+                  }}
+                  onJumpToKnowledge={handleJumpToKnowledge}
+                  onJumpToDeviceMetrics={handleJumpToDeviceMetrics}
+                />
+              )}
+              {activeTab === "approvals" && (
+                <LazyApprovalsView
+                  currentUser={auth.user}
+                  userRole={effectiveRole}
+                  onApprovalsChanged={() => void refreshGlobalStatus({ force: true })}
+                  onOpenKnowledge={handleJumpToKnowledge}
+                />
+              )}
+              {activeTab === "assets" && (
+                <LazyAssetIngestView
+                  userRole={effectiveRole}
+                  initialMetricsDeviceId={assetsMetricsTarget.deviceId}
+                  initialMetricsSeq={assetsMetricsTarget.seq}
+                  onClearInitialMetricsDevice={() =>
+                    setAssetsMetricsTarget((prev) => ({ ...prev, deviceId: null }))
+                  }
+                  onJumpToMonitor={handleJumpToMonitor}
+                  onJumpToKnowledge={handleJumpToKnowledge}
+                />
+              )}
+              {activeTab === "knowledge" && (
+                <LazyKnowledgeView
+                  userRole={effectiveRole}
+                  knowledgeMcpEnabled={
+                    health
+                      ? Object.prototype.hasOwnProperty.call(
+                          health.mcp_servers_enabled,
+                          "knowledge-mcp",
+                        )
+                        ? Boolean(health.mcp_servers_enabled["knowledge-mcp"])
+                        : true
                       : true
-                    : true
-                }
-                initialDeviceId={knowledgeTarget.deviceId}
-                initialFilterSeq={knowledgeTarget.seq}
-                onClearInitialDevice={() =>
-                  setKnowledgeTarget((prev) => ({ ...prev, deviceId: null }))
-                }
-                onJumpToMcp={() => setActiveTab("mcp")}
-              />
-            )}
-            {activeTab === "mcp" && (
-              <McpServersView
-                userRole={effectiveRole}
-                onStatusChanged={() => void refreshGlobalStatus({ force: true })}
-                onOpenLlmConfig={
-                  effectiveRole === "admin" ? () => setLlmModalOpen(true) : undefined
-                }
-              />
-            )}
-            {activeTab === "users" && effectiveRole === "admin" && (
-              <UsersView
-                currentUser={auth.user}
-                onCurrentUserUpdated={(updated) =>
-                  setAuth((prev) =>
-                    prev.user && prev.user.user_id === updated.user_id
-                      ? { ...prev, user: updated }
-                      : prev,
-                  )
-                }
-              />
-            )}
-            {activeTab === "audit-logs" && <AuditLogsView userRole={effectiveRole} />}
+                  }
+                  initialDeviceId={knowledgeTarget.deviceId}
+                  initialFilterSeq={knowledgeTarget.seq}
+                  onClearInitialDevice={() =>
+                    setKnowledgeTarget((prev) => ({ ...prev, deviceId: null }))
+                  }
+                  onJumpToMcp={() => {
+                    preloadTabView("mcp");
+                    setActiveTab("mcp");
+                  }}
+                />
+              )}
+              {activeTab === "mcp" && (
+                <LazyMcpServersView
+                  userRole={effectiveRole}
+                  onStatusChanged={() => void refreshGlobalStatus({ force: true })}
+                  onOpenLlmConfig={effectiveRole === "admin" ? handleOpenLlmModal : undefined}
+                />
+              )}
+              {activeTab === "users" && effectiveRole === "admin" && (
+                <LazyUsersView
+                  currentUser={auth.user}
+                  onCurrentUserUpdated={(updated) =>
+                    setAuth((prev) =>
+                      prev.user && prev.user.user_id === updated.user_id
+                        ? { ...prev, user: updated }
+                        : prev,
+                    )
+                  }
+                />
+              )}
+              {activeTab === "audit-logs" && <LazyAuditLogsView userRole={effectiveRole} />}
+            </Suspense>
           </motion.div>
         </AnimatePresence>
       </main>
 
-      {effectiveRole === "admin" && (
-        <LlmConfigModal
-          key={sessionGeneration}
-          open={llmModalOpen}
-          onOpenChange={setLlmModalOpen}
-          onConfigUpdated={() => void refreshGlobalStatus({ force: true })}
-        />
+      {effectiveRole === "admin" && (llmModalOpen || llmModalMounted) && (
+        <Suspense fallback={null}>
+          <LazyLlmConfigModal
+            key={sessionGeneration}
+            open={llmModalOpen}
+            onOpenChange={setLlmModalOpen}
+            onConfigUpdated={() => void refreshGlobalStatus({ force: true })}
+          />
+        </Suspense>
       )}
 
       {/* Mobile Secondary Config Sheet Portal (< 768px) */}
@@ -1990,7 +2059,7 @@ export function App() {
                         data-mobile-config-item="llm"
                         onClick={() => {
                           setMobileConfigOpen(false);
-                          setLlmModalOpen(true);
+                          handleOpenLlmModal();
                         }}
                         className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer border-t border-[var(--glass-hairline)] mt-1 pt-2.5"
                       >
