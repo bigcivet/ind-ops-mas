@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -17,8 +18,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ind_ops_mas import __version__
@@ -48,6 +51,96 @@ _LOCAL_CORS_ORIGINS: list[str] = [
     "http://127.0.0.1:4173",
     "http://localhost:4173",
 ]
+
+_FRONTEND_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+_FRONTEND_HTML_CACHE_CONTROL = "no-cache"
+_GZIP_EXCLUDED_CONTENT_TYPES: tuple[str, ...] = (
+    "text/event-stream",
+    "application/grpc",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zip",
+    "font/woff",
+    "font/woff2",
+    "image/*",
+    "audio/*",
+    "video/*",
+)
+_PRECOMPRESSED_EXTENSIONS: tuple[str, ...] = (
+    ".woff2",
+    ".woff",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".avif",
+    ".gz",
+    ".br",
+    ".zip",
+)
+_GZIP_SUPPORTS_EXCLUDE_CONTENT_TYPES = (
+    "exclude_content_types" in inspect.signature(GZipMiddleware.__init__).parameters
+)
+
+
+class _StreamingSafeGZipMiddleware:
+    """Apply GZip compression (>= minimum_size) while never buffering SSE streams or re-compressing binary assets."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        minimum_size: int = 500,
+        compresslevel: int = 6,
+    ) -> None:
+        self.app = app
+        if _GZIP_SUPPORTS_EXCLUDE_CONTENT_TYPES:
+            self._gzip_app: ASGIApp = GZipMiddleware(
+                app,
+                minimum_size=minimum_size,
+                compresslevel=compresslevel,
+                exclude_content_types=_GZIP_EXCLUDED_CONTENT_TYPES,
+            )
+        else:
+            self._gzip_app = GZipMiddleware(
+                app,
+                minimum_size=minimum_size,
+                compresslevel=compresslevel,
+            )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "").lower()
+        headers = Headers(scope=scope)
+        accept = headers.get("accept", "").lower()
+        if "text/event-stream" in accept or path.endswith(_PRECOMPRESSED_EXTENSIONS):
+            await self.app(scope, receive, send)
+            return
+
+        await self._gzip_app(scope, receive, send)
+
+
+class _FrontendStaticFiles(StaticFiles):
+    """Serve Vite hashed /assets/* with immutable 1-year caching and HTML shell with no-cache."""
+
+    def __init__(self, *, directory: str, html: bool = True) -> None:
+        super().__init__(directory=directory, html=html)
+        self._assets_dir = (Path(directory).resolve() / "assets").resolve()
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 206, 304):
+            full_path, _ = self.lookup_path(path)
+            resolved = Path(full_path).resolve()
+            content_type = response.headers.get("content-type", "").lower()
+            if resolved.is_relative_to(self._assets_dir):
+                response.headers["Cache-Control"] = _FRONTEND_IMMUTABLE_CACHE_CONTROL
+            elif content_type.startswith("text/html") or resolved.name == "index.html":
+                response.headers["Cache-Control"] = _FRONTEND_HTML_CACHE_CONTROL
+        return response
 
 
 def _append_vary_headers(headers: MutableHeaders, tokens: tuple[str, ...]) -> None:
@@ -331,6 +424,11 @@ def create_app(
     )
     application.state.runtime = runtime
 
+    application.add_middleware(
+        _StreamingSafeGZipMiddleware,
+        minimum_size=500,
+        compresslevel=6,
+    )
     application.add_middleware(_AuthNoStoreMiddleware)
     application.add_middleware(
         CORSMiddleware,
@@ -446,7 +544,11 @@ def create_app(
     if mount_frontend:
         dist_dir = _resolve_frontend_dist_dir()
         if dist_dir is not None:
-            application.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="web-ui")
+            application.mount(
+                "/",
+                _FrontendStaticFiles(directory=str(dist_dir), html=True),
+                name="web-ui",
+            )
 
     return application
 
