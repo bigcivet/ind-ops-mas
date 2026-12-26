@@ -39,9 +39,13 @@ from ind_ops_mas.security import (
     validate_strict_network_hostname,
 )
 from ind_ops_mas.thing_model import (
+    BUILTIN_METRIC_SPEC_BY_KEY,
+    MAX_CUSTOM_METRICS_PER_DEVICE,
+    MAX_METRIC_RULES_PER_DEVICE,
     METRIC_KEY_PATTERN,
     extract_extra_metrics,
     validate_metric_key,
+    validate_safe_text_field,
 )
 
 USERNAME_PATTERN: Final[str] = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$"
@@ -59,6 +63,7 @@ McpHealthStatus = Literal["unknown", "online", "error"]
 LlmProvider = Literal["deepseek", "qwen", "openai", "siliconflow", "ollama", "custom"]
 LlmConfigSource = Literal["custom", "env", "offline"]
 MetricSource = Literal["builtin", "custom", "discovered"]
+RuleSeverity = Literal["warning", "critical"]
 
 # Frozen REST endpoint map shared between backend FastAPI and frontend Web UI.
 API_ROUTES: Final[dict[str, tuple[str, str]]] = {
@@ -115,6 +120,145 @@ class HealthResponse(BaseModel):
     timestamp: datetime = Field(default_factory=utc_now)
 
 
+class DeviceMetricRuleInput(BaseModel):
+    """Single dynamic metric threshold rule submitted via ``POST/PATCH /api/devices``."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+    metric_key: str = Field(min_length=2, max_length=48)
+    label: str = Field(min_length=1, max_length=64)
+    unit: str = Field(default="", max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    severity: RuleSeverity = "warning"
+    enabled: bool = True
+    precision: int = Field(default=1, ge=0, le=3)
+    visible: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=10000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_display_name_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "label" not in data and "display_name" in data:
+            copied = dict(data)
+            copied["label"] = copied.pop("display_name")
+            return copied
+        return data
+
+    @field_validator("metric_key")
+    @classmethod
+    def _validate_rule_metric_key(cls, value: str) -> str:
+        return validate_metric_key(value, allow_builtin=True)
+
+    @field_validator("label")
+    @classmethod
+    def _validate_rule_label(cls, value: str) -> str:
+        return validate_safe_text_field(value, field_name="label", max_len=64, allow_empty=False)
+
+    @field_validator("unit")
+    @classmethod
+    def _validate_rule_unit(cls, value: str) -> str:
+        return validate_safe_text_field(value, field_name="unit", max_len=24, allow_empty=True)
+
+    @field_validator("min_threshold", "max_threshold", "precision", "sort_order", mode="before")
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004 - Pydantic v2 only converts ValueError to ValidationError
+                "Numeric threshold field must not be a boolean."
+            )
+        if isinstance(value, int):
+            try:
+                num = float(value)
+            except (OverflowError, ValueError) as exc:
+                raise ValueError("Numeric threshold field must be finite.") from exc
+            if not math.isfinite(num):
+                raise ValueError("Numeric threshold field must be finite.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_rule_bounds(self) -> DeviceMetricRuleInput:
+        if (
+            self.min_threshold is not None
+            and self.max_threshold is not None
+            and self.min_threshold >= self.max_threshold
+        ):
+            raise ValueError("min_threshold must be strictly less than max_threshold.")
+        builtin_limits: dict[str, tuple[float, float]] = {
+            "temperature": (-40.0, 250.0),
+            "vibration": (0.0, 100.0),
+            "current": (0.0, 500.0),
+            "rpm": (0.0, 30000.0),
+        }
+        if self.metric_key in builtin_limits:
+            lo, hi = builtin_limits[self.metric_key]
+            if self.min_threshold is not None and not (lo <= self.min_threshold <= hi):
+                raise ValueError(
+                    f"Built-in metric '{self.metric_key}' min_threshold must be within [{lo}, {hi}]."
+                )
+            if self.max_threshold is not None and not (0.0 < self.max_threshold <= hi):
+                raise ValueError(
+                    f"Built-in metric '{self.metric_key}' max_threshold must be within (0, {hi}]."
+                )
+        return self
+
+
+class DeviceMetricRuleItem(BaseModel):
+    """Serialized dynamic metric threshold rule returned on devices & templates."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    metric_key: str = Field(pattern=METRIC_KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=64)
+    unit: str = Field(default="", max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    severity: RuleSeverity = "warning"
+    enabled: bool = True
+    is_builtin: bool = False
+    precision: int = Field(default=1, ge=0, le=3)
+    visible: bool = True
+    source: MetricSource = "custom"
+    sort_order: int = 100
+
+
+class CommonMetricPresetItem(BaseModel):
+    """Quick-pick industrial custom metric preset descriptor."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    metric_key: str = Field(pattern=METRIC_KEY_PATTERN)
+    label: str = Field(min_length=1, max_length=64)
+    unit: str = Field(default="", max_length=24)
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    severity: RuleSeverity = "warning"
+    precision: int = Field(default=1, ge=0, le=3)
+
+
+class DeviceTypeMetricTemplateItem(BaseModel):
+    """Recommended metric rule template bundle for a single industrial device type."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    device_type: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=128)
+    description: str = ""
+    matched_preset: str = Field(min_length=1, max_length=64)
+    is_fallback: bool = False
+    rules: list[DeviceMetricRuleItem] = Field(default_factory=list)
+
+
+class DeviceTypeTemplateListResponse(BaseModel):
+    """Response body for ``GET /api/ingest/metric-templates`` and ``GET /api/device-types``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    templates: list[DeviceTypeMetricTemplateItem] = Field(default_factory=list)
+    common_custom_metrics: list[CommonMetricPresetItem] = Field(default_factory=list)
+    resolved_template: DeviceTypeMetricTemplateItem | None = None
+
+
 class DeviceItem(BaseModel):
     """Device record returned by ``GET /api/devices`` (never leaks secrets or passwords)."""
 
@@ -149,6 +293,7 @@ class DeviceItem(BaseModel):
     current_threshold: float
     rpm_min_threshold: float | None = None
     rpm_max_threshold: float | None = None
+    metric_rules: list[DeviceMetricRuleItem] = Field(default_factory=list)
     latest_health_score: float | None = Field(default=None, ge=0.0, le=100.0)
     updated_at: datetime
 
@@ -593,6 +738,10 @@ class DeviceCreateRequest(BaseModel):
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
     rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
     rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+    metric_rules: list[DeviceMetricRuleInput] | None = Field(
+        default=None,
+        max_length=MAX_METRIC_RULES_PER_DEVICE,
+    )
 
     @field_validator("mqtt_broker_port", "http_pull_interval_sec", mode="before")
     @classmethod
@@ -645,6 +794,21 @@ class DeviceCreateRequest(BaseModel):
             if not self.http_pull_url:
                 raise ValueError("HTTP Pull protocol requires http_pull_url.")
             self.simulator_enabled = False
+        if self.metric_rules is not None:
+            seen_keys: set[str] = set()
+            non_builtin_count = 0
+            for rule in self.metric_rules:
+                if rule.metric_key in seen_keys:
+                    raise ValueError(
+                        f"Duplicate metric_key '{rule.metric_key}' in metric_rules."
+                    )
+                seen_keys.add(rule.metric_key)
+                if rule.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY:
+                    non_builtin_count += 1
+            if non_builtin_count > MAX_CUSTOM_METRICS_PER_DEVICE:
+                raise ValueError(
+                    f"metric_rules allows at most {MAX_CUSTOM_METRICS_PER_DEVICE} custom metrics per device."
+                )
         return self
 
 
@@ -675,6 +839,10 @@ class DeviceUpdateRequest(BaseModel):
     current_threshold: float | None = Field(default=None, gt=0.0, le=500.0)
     rpm_min_threshold: float | None = Field(default=None, ge=0.0, le=30000.0)
     rpm_max_threshold: float | None = Field(default=None, gt=0.0, le=30000.0)
+    metric_rules: list[DeviceMetricRuleInput] | None = Field(
+        default=None,
+        max_length=MAX_METRIC_RULES_PER_DEVICE,
+    )
 
     @field_validator("mqtt_broker_port", "http_pull_interval_sec", mode="before")
     @classmethod
@@ -718,6 +886,21 @@ class DeviceUpdateRequest(BaseModel):
             raise ValueError("mqtt_topic must not contain MQTT wildcards '+' or '#'.")
         if self.mqtt_broker_host is not None:
             self.mqtt_broker_host = validate_strict_network_hostname(self.mqtt_broker_host)
+        if self.metric_rules is not None:
+            seen_keys: set[str] = set()
+            non_builtin_count = 0
+            for rule in self.metric_rules:
+                if rule.metric_key in seen_keys:
+                    raise ValueError(
+                        f"Duplicate metric_key '{rule.metric_key}' in metric_rules."
+                    )
+                seen_keys.add(rule.metric_key)
+                if rule.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY:
+                    non_builtin_count += 1
+            if non_builtin_count > MAX_CUSTOM_METRICS_PER_DEVICE:
+                raise ValueError(
+                    f"metric_rules allows at most {MAX_CUSTOM_METRICS_PER_DEVICE} custom metrics per device."
+                )
         return self
 
 
@@ -1358,6 +1541,8 @@ class DeviceMetricItem(BaseModel):
     unit: str = Field(default="", max_length=24)
     min_threshold: float | None = None
     max_threshold: float | None = None
+    severity: RuleSeverity = "warning"
+    enabled: bool = True
     precision: int = Field(default=1, ge=0, le=3)
     visible: bool = True
     source: MetricSource
@@ -1390,6 +1575,8 @@ class DeviceMetricCreateRequest(BaseModel):
     unit: str = Field(default="", max_length=24)
     min_threshold: float | None = None
     max_threshold: float | None = None
+    severity: RuleSeverity = "warning"
+    enabled: bool = True
     precision: int = Field(default=1, ge=0, le=3)
     visible: bool = True
     sort_order: int = Field(default=100, ge=0, le=10000)
@@ -1435,6 +1622,8 @@ class DeviceMetricUpdateRequest(BaseModel):
     unit: str | None = Field(default=None, max_length=24)
     min_threshold: float | None = None
     max_threshold: float | None = None
+    severity: RuleSeverity | None = None
+    enabled: bool | None = None
     precision: int | None = Field(default=None, ge=0, le=3)
     visible: bool | None = None
     sort_order: int | None = Field(default=None, ge=0, le=10000)
@@ -1539,6 +1728,7 @@ __all__ = [
     "AuthMeResponse",
     "CollaborationRequest",
     "CollaborationResponse",
+    "CommonMetricPresetItem",
     "CustomMcpServerCreateRequest",
     "CustomMcpServerDeleteResponse",
     "CustomMcpServerUpdateRequest",
@@ -1552,10 +1742,14 @@ __all__ = [
     "DeviceMetricDeleteResponse",
     "DeviceMetricItem",
     "DeviceMetricListResponse",
+    "DeviceMetricRuleInput",
+    "DeviceMetricRuleItem",
     "DeviceMetricUpdateRequest",
     "DeviceProtocol",
     "DeviceTelemetryResponse",
     "DeviceTokenRotateResponse",
+    "DeviceTypeMetricTemplateItem",
+    "DeviceTypeTemplateListResponse",
     "DeviceUpdateRequest",
     "ExternalMqttConnectionState",
     "HealthResponse",
@@ -1601,6 +1795,7 @@ __all__ = [
     "PublicEndpointSource",
     "PublicIngestEndpointsResponse",
     "PublicIngestEndpointsUpdateRequest",
+    "RuleSeverity",
     "UserCreateRequest",
     "UserDeleteResponse",
     "UserItem",

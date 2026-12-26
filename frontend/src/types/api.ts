@@ -47,6 +47,7 @@ export type LlmProvider =
   | "custom";
 export type LlmConfigSource = "custom" | "env" | "offline";
 export type MetricSource = "builtin" | "custom" | "discovered";
+export type RuleSeverity = "warning" | "critical";
 export type AgentRole = "coordinator" | "diagnostics" | "operations";
 export type RunMode = "multi_agent" | "single_agent" | "offline_rule";
 
@@ -105,6 +106,59 @@ export interface HealthResponse {
   timestamp: string;
 }
 
+export interface DeviceMetricRuleInput {
+  metric_key: string;
+  label: string;
+  unit?: string;
+  min_threshold?: number | null;
+  max_threshold?: number | null;
+  severity?: RuleSeverity;
+  enabled?: boolean;
+  precision?: number;
+  visible?: boolean | null;
+  sort_order?: number | null;
+}
+
+export interface DeviceMetricRuleItem {
+  metric_key: string;
+  label: string;
+  unit: string;
+  min_threshold: number | null;
+  max_threshold: number | null;
+  severity: RuleSeverity;
+  enabled: boolean;
+  is_builtin: boolean;
+  precision: number;
+  visible: boolean;
+  source: MetricSource;
+  sort_order: number;
+}
+
+export interface CommonMetricPresetItem {
+  metric_key: string;
+  label: string;
+  unit: string;
+  min_threshold: number | null;
+  max_threshold: number | null;
+  severity: RuleSeverity;
+  precision: number;
+}
+
+export interface DeviceTypeMetricTemplateItem {
+  device_type: string;
+  label: string;
+  description: string;
+  matched_preset: string;
+  is_fallback: boolean;
+  rules: DeviceMetricRuleItem[];
+}
+
+export interface DeviceTypeTemplateListResponse {
+  templates: DeviceTypeMetricTemplateItem[];
+  common_custom_metrics: CommonMetricPresetItem[];
+  resolved_template?: DeviceTypeMetricTemplateItem | null;
+}
+
 export interface DeviceItem {
   device_id: string;
   name: string;
@@ -135,6 +189,7 @@ export interface DeviceItem {
   current_threshold: number;
   rpm_min_threshold?: number | null;
   rpm_max_threshold?: number | null;
+  metric_rules?: DeviceMetricRuleItem[];
   latest_health_score: number | null;
   updated_at: string;
 }
@@ -606,6 +661,7 @@ export interface DeviceCreateRequest {
   current_threshold?: number | null;
   rpm_min_threshold?: number | null;
   rpm_max_threshold?: number | null;
+  metric_rules?: DeviceMetricRuleInput[] | null;
 }
 
 export interface DeviceUpdateRequest {
@@ -631,6 +687,7 @@ export interface DeviceUpdateRequest {
   current_threshold?: number | null;
   rpm_min_threshold?: number | null;
   rpm_max_threshold?: number | null;
+  metric_rules?: DeviceMetricRuleInput[] | null;
 }
 
 export interface DeviceConnectionResponse {
@@ -864,6 +921,8 @@ export interface DeviceMetricItem {
   unit: string;
   min_threshold: number | null;
   max_threshold: number | null;
+  severity?: RuleSeverity;
+  enabled?: boolean;
   precision: number;
   visible: boolean;
   source: MetricSource;
@@ -888,6 +947,8 @@ export interface DeviceMetricCreateRequest {
   unit?: string;
   min_threshold?: number | null;
   max_threshold?: number | null;
+  severity?: RuleSeverity;
+  enabled?: boolean;
   precision?: number;
   visible?: boolean;
   sort_order?: number;
@@ -898,6 +959,8 @@ export interface DeviceMetricUpdateRequest {
   unit?: string | null;
   min_threshold?: number | null;
   max_threshold?: number | null;
+  severity?: RuleSeverity | null;
+  enabled?: boolean | null;
   precision?: number | null;
   visible?: boolean | null;
   sort_order?: number | null;

@@ -215,20 +215,25 @@ function TelemetryTooltip({ active, payload, activeMetric }: CustomTooltipProps)
   const point = payload[0].payload;
   const val = point.activeValue;
   const dec = clampPrecision(activeMetric.precision);
-  const evalResult = evaluateMetricThresholds(
-    val,
-    activeMetric.min_threshold,
-    activeMetric.max_threshold,
-  );
+  const ruleEnabled = activeMetric.enabled !== false;
+  const evalResult = ruleEnabled
+    ? evaluateMetricThresholds(
+        val,
+        activeMetric.min_threshold,
+        activeMetric.max_threshold,
+      )
+    : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
   const hasVal = typeof val === "number" && Number.isFinite(val);
 
   let statusLabel = "正常区间";
   if (!hasVal) {
     statusLabel = "未上报";
+  } else if (!ruleEnabled) {
+    statusLabel = "已禁用告警";
   } else if (evalResult.overMax) {
-    statusLabel = "高于上限";
+    statusLabel = activeMetric.severity === "critical" ? "严重超上限" : "高于上限";
   } else if (evalResult.belowMin) {
-    statusLabel = "低于下限";
+    statusLabel = activeMetric.severity === "critical" ? "严重低于下限" : "低于下限";
   } else if (!evalResult.hasThreshold) {
     statusLabel = "参考读数";
   }
@@ -435,16 +440,19 @@ export function TelemetryChart({
     }
 
     const latestFrame = chartData[chartData.length - 1];
+    const ruleEnabled = activeMetric.enabled !== false;
     if (finiteEntries.length === 0) {
       const fallbackVal =
         typeof activeMetric.last_value === "number" && Number.isFinite(activeMetric.last_value)
           ? activeMetric.last_value
           : null;
-      const evalFallback = evaluateMetricThresholds(
-        fallbackVal,
-        activeMetric.min_threshold,
-        activeMetric.max_threshold,
-      );
+      const evalFallback = ruleEnabled
+        ? evaluateMetricThresholds(
+            fallbackVal,
+            activeMetric.min_threshold,
+            activeMetric.max_threshold,
+          )
+        : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
       return {
         hasSeriesPoints: false,
         latestTimeLabel: activeMetric.last_seen_at
@@ -482,28 +490,36 @@ export function TelemetryChart({
     const peak = Math.max(...finiteVals);
     const trough = Math.min(...finiteVals);
     const avg = finiteVals.reduce((acc, v) => acc + v, 0) / finiteVals.length;
-    const evalLatest = evaluateMetricThresholds(
-      latestVal,
-      activeMetric.min_threshold,
-      activeMetric.max_threshold,
-    );
+    const evalLatest = ruleEnabled
+      ? evaluateMetricThresholds(
+          latestVal,
+          activeMetric.min_threshold,
+          activeMetric.max_threshold,
+        )
+      : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
     const anyOverMax =
-      activeMetric.max_threshold !== null && peak > activeMetric.max_threshold;
+      ruleEnabled &&
+      activeMetric.max_threshold !== null &&
+      peak > activeMetric.max_threshold;
     const anyBelowMin =
-      activeMetric.min_threshold !== null && trough < activeMetric.min_threshold;
+      ruleEnabled &&
+      activeMetric.min_threshold !== null &&
+      trough < activeMetric.min_threshold;
     const anyExceeded = anyOverMax || anyBelowMin;
 
+    const effMinAnchor = ruleEnabled ? activeMetric.min_threshold : null;
+    const effMaxAnchor = ruleEnabled ? activeMetric.max_threshold : null;
     const { domain: candidateDomain, step } = computeCandidateEnvelope(
       activeMetric.metric_key,
       finiteVals,
-      activeMetric.min_threshold,
-      activeMetric.max_threshold,
+      effMinAnchor,
+      effMaxAnchor,
     );
-    const cacheKey = `${device.device_id}:${activeMetric.metric_key}:${activeMetric.min_threshold ?? "n"}:${activeMetric.max_threshold ?? "n"}`;
+    const cacheKey = `${device.device_id}:${activeMetric.metric_key}:${ruleEnabled ? 1 : 0}:${effMinAnchor ?? "n"}:${effMaxAnchor ?? "n"}`;
     const latched = envelopeCacheRef.current.get(cacheKey);
     const anchors = [trough, peak];
-    if (activeMetric.min_threshold !== null) anchors.push(activeMetric.min_threshold);
-    if (activeMetric.max_threshold !== null) anchors.push(activeMetric.max_threshold);
+    if (effMinAnchor !== null) anchors.push(effMinAnchor);
+    if (effMaxAnchor !== null) anchors.push(effMaxAnchor);
     const requiredMin = Math.min(...anchors);
     const requiredMax = Math.max(...anchors);
 
@@ -543,11 +559,26 @@ export function TelemetryChart({
     };
   }, [activeDecimals, activeMetric, chartData, device.device_id]);
 
-  // 95% monochrome architectural curve + 5% warm coral accent ONLY when breaching threshold
+  const configuredExtensionMetrics = useMemo(
+    () =>
+      visibleMetrics.filter(
+        (m) =>
+          !m.is_builtin &&
+          (m.min_threshold !== null || m.max_threshold !== null),
+      ),
+    [visibleMetrics],
+  );
+
+  // 95% monochrome architectural curve + 5% warm coral/amber accent ONLY when breaching threshold
+  const isCriticalRule = activeMetric?.severity === "critical";
   const strokeColor = stats?.anyExceeded
-    ? theme === "dark"
-      ? "#fb7185"
-      : "#e11d48"
+    ? isCriticalRule
+      ? theme === "dark"
+        ? "#fb7185"
+        : "#e11d48"
+      : theme === "dark"
+        ? "#fbbf24"
+        : "#d97706"
     : theme === "dark"
       ? "#e4e4e7"
       : "#1d1d1f";
@@ -644,6 +675,9 @@ export function TelemetryChart({
       : "";
     if (stats.latestVal === null) {
       return "等待上报采样";
+    }
+    if (activeMetric.enabled === false) {
+      return `${trendArrow} 告警规则已禁用`;
     }
     if (stats.overMax && activeMetric.max_threshold !== null) {
       return `${trendArrow} 高于上限 ${(stats.latestVal - activeMetric.max_threshold).toFixed(activeDecimals)}${unitSuffix}`;
@@ -801,12 +835,27 @@ export function TelemetryChart({
 
             <div className="inline-flex min-w-0 items-baseline gap-1.5 whitespace-nowrap">
               <span className="shrink-0 text-[var(--text-muted)]">额定阈值</span>
-              {thresholdRangeText ? (
+              {activeMetric.enabled === false ? (
+                <span
+                  data-threshold-summary="disabled"
+                  className="font-sans text-[11.5px] text-[var(--text-muted)]"
+                >
+                  已禁用告警
+                </span>
+              ) : thresholdRangeText ? (
                 <span
                   data-threshold-summary="true"
-                  className="font-mono font-medium tabular-nums text-[var(--text-secondary)]"
+                  className="inline-flex items-center gap-1.5 font-mono font-medium tabular-nums text-[var(--text-secondary)]"
                 >
-                  {thresholdRangeText}
+                  <span>{thresholdRangeText}</span>
+                  {activeMetric.severity === "critical" && (
+                    <span
+                      data-threshold-severity-badge="critical"
+                      className="rounded-full border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.2 font-sans text-[10px] font-medium text-rose-600 dark:text-rose-300"
+                    >
+                      严重
+                    </span>
+                  )}
                 </span>
               ) : (
                 <span
@@ -855,11 +904,14 @@ export function TelemetryChart({
               const previewVal = latestTabValueByKey.get(m.metric_key);
               const hasPreview =
                 typeof previewVal === "number" && Number.isFinite(previewVal);
-              const evalTab = evaluateMetricThresholds(
-                previewVal,
-                m.min_threshold,
-                m.max_threshold,
-              );
+              const evalTab =
+                m.enabled === false
+                  ? { exceeded: false, overMax: false, belowMin: false, hasThreshold: false }
+                  : evaluateMetricThresholds(
+                      previewVal,
+                      m.min_threshold,
+                      m.max_threshold,
+                    );
               const compactUnit = compactTabUnit(m.metric_key, m.unit);
               const isDiscovered = m.source === "discovered";
 
@@ -928,6 +980,75 @@ export function TelemetryChart({
           </div>
         </div>
       </div>
+
+      {/* Dynamic Extension Metric Threshold Overview Strip (Clickable Jump to Curve) */}
+      {configuredExtensionMetrics.length > 0 && (
+        <div
+          data-extension-metrics-strip="true"
+          className="flex flex-wrap items-center gap-2"
+        >
+          {configuredExtensionMetrics.map((ext) => {
+            const dec = clampPrecision(ext.precision);
+            const val = latestTabValueByKey.get(ext.metric_key);
+            const hasVal = typeof val === "number" && Number.isFinite(val);
+            const isEnabled = ext.enabled !== false;
+            const evalExt = isEnabled
+              ? evaluateMetricThresholds(val, ext.min_threshold, ext.max_threshold)
+              : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
+            const rangeText = formatThresholdRangeText(
+              ext.min_threshold,
+              ext.max_threshold,
+              ext.unit,
+              dec,
+            );
+            const selected = activeMetric?.metric_key === ext.metric_key;
+
+            return (
+              <button
+                key={ext.metric_key}
+                type="button"
+                data-extension-rule-pill={ext.metric_key}
+                data-exceeded={evalExt.exceeded ? "true" : "false"}
+                onClick={() => setActiveMetricKey(ext.metric_key)}
+                className={cn(
+                  "inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11.5px] transition-colors cursor-pointer",
+                  evalExt.exceeded
+                    ? ext.severity === "critical"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                    : selected
+                      ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)] text-[var(--text-primary)]"
+                      : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border)]",
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    !isEnabled
+                      ? "bg-zinc-400/70"
+                      : evalExt.exceeded
+                        ? ext.severity === "critical"
+                          ? "bg-rose-500"
+                          : "bg-amber-500"
+                        : "bg-emerald-500/80",
+                  )}
+                />
+                <span className="font-medium text-[var(--text-primary)]">
+                  {ext.display_name}
+                </span>
+                <span className="font-mono tabular-nums">
+                  {hasVal ? `${val.toFixed(dec)}${ext.unit ? ` ${ext.unit}` : ""}` : "—"}
+                </span>
+                {rangeText && (
+                  <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                    ({isEnabled ? rangeText : "已禁用"})
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Airy Unobstructed Recharts AreaChart Canvas (Strict 296px height lock) */}
       <div>
@@ -1027,7 +1148,9 @@ export function TelemetryChart({
                     content={<TelemetryTooltip activeMetric={activeMetric} />}
                   />
                 )}
-                {activeMetric && activeMetric.max_threshold !== null && (
+                {activeMetric &&
+                  activeMetric.enabled !== false &&
+                  activeMetric.max_threshold !== null && (
                   <ReferenceLine
                     y={activeMetric.max_threshold}
                     stroke={
@@ -1056,7 +1179,9 @@ export function TelemetryChart({
                     }}
                   />
                 )}
-                {activeMetric && activeMetric.min_threshold !== null && (
+                {activeMetric &&
+                  activeMetric.enabled !== false &&
+                  activeMetric.min_threshold !== null && (
                   <ReferenceLine
                     y={activeMetric.min_threshold}
                     stroke={

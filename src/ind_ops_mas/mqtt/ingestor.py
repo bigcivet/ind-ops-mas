@@ -58,10 +58,15 @@ DEFAULT_NOMINAL_RPM_BY_TYPE: Final[dict[str, float]] = {
 DEFAULT_THRESHOLDS_BY_TYPE: Final[dict[str, tuple[float, float, float]]] = {
     "cnc_machine": (75.0, 6.0, 38.0),
     "hydraulic_pump": (70.0, 7.5, 32.0),
+    "hydraulic_press": (68.0, 6.5, 42.0),
     "induction_motor": (85.0, 5.5, 45.0),
+    "spindle_motor": (85.0, 4.5, 40.0),
     "air_compressor": (90.0, 8.0, 55.0),
+    "cooling_pump": (65.0, 5.5, 25.0),
     "welding_robot": (65.0, 4.5, 28.0),
     "conveyor_drive": (68.0, 6.5, 24.0),
+    "vibration_sensor": (75.0, 6.5, 45.0),
+    "temperature_sensor": (75.0, 7.5, 45.0),
 }
 
 _FALLBACK_THRESHOLDS: Final[tuple[float, float, float]] = (80.0, 7.5, 45.0)
@@ -88,6 +93,18 @@ _SEVERITY_RANK: Final[dict[str, int]] = {
 
 
 @dataclass(frozen=True)
+class BuiltinMetricRuleConfig:
+    """Per-device dynamic rule override for a built-in core metric."""
+
+    display_name: str | None = None
+    unit: str | None = None
+    min_threshold: float | None = None
+    max_threshold: float | None = None
+    severity: AlertSeverity = AlertSeverity.WARNING
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
 class CustomMetricReading:
     """Single extension thing-model metric reading and its configured alert thresholds."""
 
@@ -98,6 +115,7 @@ class CustomMetricReading:
     min_threshold: float | None = None
     max_threshold: float | None = None
     precision: int = 1
+    severity: AlertSeverity = AlertSeverity.WARNING
 
 
 @dataclass(frozen=True)
@@ -152,6 +170,7 @@ def compute_health_and_anomaly(
     device_status: DeviceStatus | str = DeviceStatus.RUNNING,
     custom_metrics: Sequence[CustomMetricReading] = (),
     evaluated_core_metrics: frozenset[str] | set[str] | None = None,
+    builtin_rules: Mapping[str, BuiltinMetricRuleConfig] | None = None,
 ) -> HealthAssessment:
     """Evaluate telemetry metrics against rated device thresholds to score health.
 
@@ -164,90 +183,211 @@ def compute_health_and_anomaly(
         if isinstance(device_status, DeviceStatus)
         else DeviceStatus(str(device_status))
     )
-    core_scope = (
+    rules_map = builtin_rules or {}
+    disabled_core = {
+        key for key, cfg in rules_map.items() if key in BUILTIN_METRIC_KEYS and not cfg.enabled
+    }
+    base_core_scope = (
         frozenset(BUILTIN_METRIC_KEYS)
         if evaluated_core_metrics is None
         else frozenset(evaluated_core_metrics)
     )
+    core_scope = base_core_scope - disabled_core
 
     breaches: list[ThresholdBreach] = []
     penalty = 0.0
 
-    # Temperature check
-    if "temperature" in core_scope and temp_threshold > 0:
-        temp_ratio = temperature / temp_threshold
-        if temp_ratio > 1.0:
-            sev = AlertSeverity.CRITICAL if temp_ratio >= 1.15 else AlertSeverity.WARNING
-            penalty += min(45.0, 22.0 + (temp_ratio - 1.0) * 110.0)
+    # Temperature check (when a builtin rule exists, its max_threshold is authoritative; None skips upper check)
+    temp_rule = rules_map.get("temperature")
+    if "temperature" in core_scope:
+        eff_temp_max = (
+            temp_rule.max_threshold
+            if temp_rule is not None
+            else (temp_threshold if temp_threshold > 0 else None)
+        )
+        if eff_temp_max is not None and eff_temp_max > 0:
+            temp_ratio = temperature / eff_temp_max
+            if temp_ratio > 1.0:
+                sev = (
+                    AlertSeverity.CRITICAL
+                    if (temp_rule is not None and temp_rule.severity == AlertSeverity.CRITICAL)
+                    or temp_ratio >= 1.15
+                    else AlertSeverity.WARNING
+                )
+                penalty += min(45.0, 22.0 + (temp_ratio - 1.0) * 110.0)
+                breaches.append(
+                    ThresholdBreach(
+                        category="over_temperature",
+                        metric_name="temperature",
+                        metric_value=round(temperature, 2),
+                        threshold_value=round(eff_temp_max, 2),
+                        severity=sev,
+                        message=(
+                            f"设备温度 {temperature:.1f}°C 超过额定阈值 {eff_temp_max:.1f}°C "
+                            f"({temp_ratio * 100:.0f}%)。"
+                        ),
+                    )
+                )
+            elif temp_ratio > 0.85:
+                penalty += (temp_ratio - 0.85) * 40.0
+        if (
+            temp_rule is not None
+            and temp_rule.min_threshold is not None
+            and temperature < temp_rule.min_threshold
+        ):
+            denom = max(abs(temp_rule.min_threshold), 1.0)
+            undershoot = (temp_rule.min_threshold - temperature) / denom
+            sev = (
+                AlertSeverity.CRITICAL
+                if temp_rule.severity == AlertSeverity.CRITICAL or undershoot >= 0.15
+                else AlertSeverity.WARNING
+            )
+            penalty += min(45.0, 22.0 + undershoot * 100.0)
             breaches.append(
                 ThresholdBreach(
                     category="over_temperature",
                     metric_name="temperature",
                     metric_value=round(temperature, 2),
-                    threshold_value=round(temp_threshold, 2),
+                    threshold_value=round(temp_rule.min_threshold, 2),
                     severity=sev,
                     message=(
-                        f"设备温度 {temperature:.1f}°C 超过额定阈值 {temp_threshold:.1f}°C "
-                        f"({temp_ratio * 100:.0f}%)。"
+                        f"设备温度 {temperature:.1f}°C 低于额定下限 "
+                        f"{temp_rule.min_threshold:.1f}°C。"
                     ),
                 )
             )
-        elif temp_ratio > 0.85:
-            penalty += (temp_ratio - 0.85) * 40.0
 
     # Vibration check
-    if "vibration" in core_scope and vibration_threshold > 0:
-        vib_ratio = vibration / vibration_threshold
-        if vib_ratio > 1.0:
-            sev = AlertSeverity.CRITICAL if vib_ratio >= 1.30 else AlertSeverity.WARNING
-            penalty += min(45.0, 22.0 + (vib_ratio - 1.0) * 95.0)
+    vib_rule = rules_map.get("vibration")
+    if "vibration" in core_scope:
+        eff_vib_max = (
+            vib_rule.max_threshold
+            if vib_rule is not None
+            else (vibration_threshold if vibration_threshold > 0 else None)
+        )
+        if eff_vib_max is not None and eff_vib_max > 0:
+            vib_ratio = vibration / eff_vib_max
+            if vib_ratio > 1.0:
+                sev = (
+                    AlertSeverity.CRITICAL
+                    if (vib_rule is not None and vib_rule.severity == AlertSeverity.CRITICAL)
+                    or vib_ratio >= 1.30
+                    else AlertSeverity.WARNING
+                )
+                penalty += min(45.0, 22.0 + (vib_ratio - 1.0) * 95.0)
+                breaches.append(
+                    ThresholdBreach(
+                        category="high_vibration",
+                        metric_name="vibration",
+                        metric_value=round(vibration, 2),
+                        threshold_value=round(eff_vib_max, 2),
+                        severity=sev,
+                        message=(
+                            f"设备振动 {vibration:.2f} mm/s RMS 超过额定阈值 "
+                            f"{eff_vib_max:.2f} mm/s RMS ({vib_ratio * 100:.0f}%)。"
+                        ),
+                    )
+                )
+            elif vib_ratio > 0.82:
+                penalty += (vib_ratio - 0.82) * 35.0
+        if (
+            vib_rule is not None
+            and vib_rule.min_threshold is not None
+            and vibration < vib_rule.min_threshold
+        ):
+            denom = max(abs(vib_rule.min_threshold), 1.0)
+            undershoot = (vib_rule.min_threshold - vibration) / denom
+            sev = (
+                AlertSeverity.CRITICAL
+                if vib_rule.severity == AlertSeverity.CRITICAL or undershoot >= 0.15
+                else AlertSeverity.WARNING
+            )
+            penalty += min(45.0, 22.0 + undershoot * 95.0)
             breaches.append(
                 ThresholdBreach(
                     category="high_vibration",
                     metric_name="vibration",
                     metric_value=round(vibration, 2),
-                    threshold_value=round(vibration_threshold, 2),
+                    threshold_value=round(vib_rule.min_threshold, 2),
                     severity=sev,
                     message=(
-                        f"设备振动 {vibration:.2f} mm/s RMS 超过额定阈值 "
-                        f"{vibration_threshold:.2f} mm/s RMS ({vib_ratio * 100:.0f}%)。"
+                        f"设备振动 {vibration:.2f} mm/s RMS 低于额定下限 "
+                        f"{vib_rule.min_threshold:.2f} mm/s RMS。"
                     ),
                 )
             )
-        elif vib_ratio > 0.82:
-            penalty += (vib_ratio - 0.82) * 35.0
 
     # Current check
-    if "current" in core_scope and current_threshold > 0:
-        curr_ratio = current / current_threshold
-        if curr_ratio > 1.0:
-            sev = AlertSeverity.CRITICAL if curr_ratio >= 1.20 else AlertSeverity.WARNING
-            penalty += min(42.0, 20.0 + (curr_ratio - 1.0) * 105.0)
+    curr_rule = rules_map.get("current")
+    if "current" in core_scope:
+        eff_curr_max = (
+            curr_rule.max_threshold
+            if curr_rule is not None
+            else (current_threshold if current_threshold > 0 else None)
+        )
+        if eff_curr_max is not None and eff_curr_max > 0:
+            curr_ratio = current / eff_curr_max
+            if curr_ratio > 1.0:
+                sev = (
+                    AlertSeverity.CRITICAL
+                    if (curr_rule is not None and curr_rule.severity == AlertSeverity.CRITICAL)
+                    or curr_ratio >= 1.20
+                    else AlertSeverity.WARNING
+                )
+                penalty += min(42.0, 20.0 + (curr_ratio - 1.0) * 105.0)
+                breaches.append(
+                    ThresholdBreach(
+                        category="overcurrent",
+                        metric_name="current",
+                        metric_value=round(current, 2),
+                        threshold_value=round(eff_curr_max, 2),
+                        severity=sev,
+                        message=(
+                            f"运行电流 {current:.1f} A 超过额定阈值 {eff_curr_max:.1f} A "
+                            f"({curr_ratio * 100:.0f}%)。"
+                        ),
+                    )
+                )
+            elif curr_ratio > 0.85:
+                penalty += (curr_ratio - 0.85) * 35.0
+        if (
+            curr_rule is not None
+            and curr_rule.min_threshold is not None
+            and current < curr_rule.min_threshold
+        ):
+            denom = max(abs(curr_rule.min_threshold), 1.0)
+            undershoot = (curr_rule.min_threshold - current) / denom
+            sev = (
+                AlertSeverity.CRITICAL
+                if curr_rule.severity == AlertSeverity.CRITICAL or undershoot >= 0.15
+                else AlertSeverity.WARNING
+            )
+            penalty += min(42.0, 20.0 + undershoot * 105.0)
             breaches.append(
                 ThresholdBreach(
                     category="overcurrent",
                     metric_name="current",
                     metric_value=round(current, 2),
-                    threshold_value=round(current_threshold, 2),
+                    threshold_value=round(curr_rule.min_threshold, 2),
                     severity=sev,
                     message=(
-                        f"运行电流 {current:.1f} A 超过额定阈值 {current_threshold:.1f} A "
-                        f"({curr_ratio * 100:.0f}%)。"
+                        f"运行电流 {current:.1f} A 低于额定下限 {curr_rule.min_threshold:.1f} A。"
                     ),
                 )
             )
-        elif curr_ratio > 0.85:
-            penalty += (curr_ratio - 0.85) * 35.0
 
     # RPM drop / stall check (device-level rpm_min_threshold overrides type nominal default)
+    rpm_rule = rules_map.get("rpm")
     if (
         "rpm" in core_scope
         and status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE)
     ):
+        eff_rpm_min_cfg = rpm_rule.min_threshold if rpm_rule is not None else rpm_min_threshold
+        eff_rpm_max_cfg = rpm_rule.max_threshold if rpm_rule is not None else rpm_max_threshold
         effective_min_rpm: float | None = None
-        if rpm_min_threshold is not None and rpm_min_threshold > 0:
-            effective_min_rpm = float(rpm_min_threshold)
-        elif nominal_rpm is not None and nominal_rpm > 0:
+        if eff_rpm_min_cfg is not None and eff_rpm_min_cfg > 0:
+            effective_min_rpm = float(eff_rpm_min_cfg)
+        elif rpm_rule is None and nominal_rpm is not None and nominal_rpm > 0:
             effective_min_rpm = nominal_rpm * 0.55
 
         if effective_min_rpm is not None and rpm < effective_min_rpm:
@@ -259,7 +399,8 @@ def compute_health_and_anomaly(
             rpm_ratio = rpm / max(denom, 1.0)
             sev = (
                 AlertSeverity.CRITICAL
-                if (rpm < effective_min_rpm * 0.65 or rpm_ratio < 0.35)
+                if (rpm_rule is not None and rpm_rule.severity == AlertSeverity.CRITICAL)
+                or (rpm < effective_min_rpm * 0.65 or rpm_ratio < 0.35)
                 else AlertSeverity.WARNING
             )
             penalty += min(42.0, 20.0 + max(0.0, 0.55 - rpm_ratio) * 65.0)
@@ -277,19 +418,24 @@ def compute_health_and_anomaly(
                 )
             )
 
-        if rpm_max_threshold is not None and rpm_max_threshold > 0 and rpm > rpm_max_threshold:
-            over_ratio = rpm / rpm_max_threshold
-            sev = AlertSeverity.CRITICAL if over_ratio >= 1.15 else AlertSeverity.WARNING
+        if eff_rpm_max_cfg is not None and eff_rpm_max_cfg > 0 and rpm > eff_rpm_max_cfg:
+            over_ratio = rpm / eff_rpm_max_cfg
+            sev = (
+                AlertSeverity.CRITICAL
+                if (rpm_rule is not None and rpm_rule.severity == AlertSeverity.CRITICAL)
+                or over_ratio >= 1.15
+                else AlertSeverity.WARNING
+            )
             penalty += min(42.0, 20.0 + (over_ratio - 1.0) * 95.0)
             breaches.append(
                 ThresholdBreach(
                     category="overspeed",
                     metric_name="rpm",
                     metric_value=round(rpm, 1),
-                    threshold_value=round(rpm_max_threshold, 1),
+                    threshold_value=round(eff_rpm_max_cfg, 1),
                     severity=sev,
                     message=(
-                        f"设备转速 {rpm:.0f} RPM 超过额定上限 {rpm_max_threshold:.0f} RPM "
+                        f"设备转速 {rpm:.0f} RPM 超过额定上限 {eff_rpm_max_cfg:.0f} RPM "
                         f"({over_ratio * 100:.0f}%)，存在超速风险。"
                     ),
                 )
@@ -302,12 +448,20 @@ def compute_health_and_anomaly(
         if cm.max_threshold is not None and cm.value > cm.max_threshold:
             if cm.max_threshold > 0:
                 ratio = cm.value / cm.max_threshold
-                sev = AlertSeverity.CRITICAL if ratio >= 1.15 else AlertSeverity.WARNING
+                sev = (
+                    AlertSeverity.CRITICAL
+                    if cm.severity == AlertSeverity.CRITICAL or ratio >= 1.15
+                    else AlertSeverity.WARNING
+                )
                 penalty += min(40.0, 20.0 + (ratio - 1.0) * 100.0)
             else:
                 span = max(abs(cm.max_threshold), 1.0)
                 overshoot = (cm.value - cm.max_threshold) / span
-                sev = AlertSeverity.CRITICAL if overshoot >= 0.15 else AlertSeverity.WARNING
+                sev = (
+                    AlertSeverity.CRITICAL
+                    if cm.severity == AlertSeverity.CRITICAL or overshoot >= 0.15
+                    else AlertSeverity.WARNING
+                )
                 penalty += min(40.0, 20.0 + overshoot * 100.0)
             breaches.append(
                 ThresholdBreach(
@@ -326,7 +480,11 @@ def compute_health_and_anomaly(
         elif cm.min_threshold is not None and cm.value < cm.min_threshold:
             denom = max(abs(cm.min_threshold), 1.0)
             undershoot = (cm.min_threshold - cm.value) / denom
-            sev = AlertSeverity.CRITICAL if undershoot >= 0.15 else AlertSeverity.WARNING
+            sev = (
+                AlertSeverity.CRITICAL
+                if cm.severity == AlertSeverity.CRITICAL or undershoot >= 0.15
+                else AlertSeverity.WARNING
+            )
             penalty += min(40.0, 20.0 + undershoot * 100.0)
             breaches.append(
                 ThresholdBreach(
@@ -998,9 +1156,19 @@ class MqttTelemetryIngestor:
                     cap_warned = True
                 continue
 
-            if metric_row.source != "builtin" and (
-                metric_row.min_threshold is not None or metric_row.max_threshold is not None
+            if (
+                metric_row.source != "builtin"
+                and bool(metric_row.enabled)
+                and (
+                    metric_row.min_threshold is not None
+                    or metric_row.max_threshold is not None
+                )
             ):
+                rule_sev = (
+                    AlertSeverity.CRITICAL
+                    if str(metric_row.severity or "").lower() == AlertSeverity.CRITICAL.value
+                    else AlertSeverity.WARNING
+                )
                 custom_readings.append(
                     CustomMetricReading(
                         metric_key=metric_row.metric_key,
@@ -1010,7 +1178,26 @@ class MqttTelemetryIngestor:
                         min_threshold=metric_row.min_threshold,
                         max_threshold=metric_row.max_threshold,
                         precision=metric_row.precision,
+                        severity=rule_sev,
                     )
+                )
+
+        builtin_rules: dict[str, BuiltinMetricRuleConfig] = {}
+        for core_key in BUILTIN_METRIC_KEYS:
+            b_row = metrics_by_key.get(core_key)
+            if b_row is not None:
+                b_sev = (
+                    AlertSeverity.CRITICAL
+                    if str(b_row.severity or "").lower() == AlertSeverity.CRITICAL.value
+                    else AlertSeverity.WARNING
+                )
+                builtin_rules[core_key] = BuiltinMetricRuleConfig(
+                    display_name=b_row.display_name,
+                    unit=b_row.unit,
+                    min_threshold=b_row.min_threshold,
+                    max_threshold=b_row.max_threshold,
+                    severity=b_sev,
+                    enabled=bool(b_row.enabled),
                 )
 
         was_offline = device.status == DeviceStatus.OFFLINE.value
@@ -1030,6 +1217,7 @@ class MqttTelemetryIngestor:
             device_status=eval_status,
             custom_metrics=custom_readings,
             evaluated_core_metrics=evaluated_core_metrics,
+            builtin_rules=builtin_rules,
         )
 
         effective_anomaly = payload.is_anomaly or assessment.is_anomaly
@@ -1302,6 +1490,7 @@ class MqttTelemetryIngestor:
 __all__ = [
     "DEFAULT_NOMINAL_RPM_BY_TYPE",
     "DEFAULT_THRESHOLDS_BY_TYPE",
+    "BuiltinMetricRuleConfig",
     "CustomMetricReading",
     "HealthAssessment",
     "MqttIngestResult",

@@ -32,6 +32,7 @@ import type {
   DeviceStatus,
   DeviceTelemetryResponse,
   DeviceTokenRotateResponse,
+  DeviceTypeTemplateListResponse,
   DeviceUpdateRequest,
   HealthResponse,
   HttpPullNowResponse,
@@ -477,8 +478,23 @@ export const apiClient = {
   },
 
   // -------------------------------------------------------------------------
-  // IIoT Custom Device Thing-Model Metrics (Dual-Track)
+  // IIoT Custom Device Thing-Model Metrics & Templates (Dual-Track)
   // -------------------------------------------------------------------------
+  getMetricTemplates(
+    deviceType?: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DeviceTypeTemplateListResponse> {
+    const qs = new URLSearchParams();
+    if (deviceType && deviceType.trim()) {
+      qs.set("device_type", deviceType.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<DeviceTypeTemplateListResponse>(
+      `/api/ingest/metric-templates${suffix}`,
+      { signal: options?.signal },
+    );
+  },
+
   getDeviceMetrics(
     deviceId: string,
     options?: { signal?: AbortSignal },

@@ -49,13 +49,27 @@ import {
   type LineSummaryItem,
 } from "../lib/lineDeviceLayout";
 import { APPLE_EASE, APPLE_SPRING, appleStaggerDelay } from "../lib/motion";
+import {
+  FALLBACK_COMMON_CUSTOM_METRICS,
+  FALLBACK_DEVICE_TYPE_TEMPLATES,
+  MAX_METRIC_RULES_PER_DEVICE,
+  createBlankCustomRuleDraft,
+  deviceToRuleDrafts,
+  presetToRuleDraft,
+  resolveTemplateForDeviceType,
+  ruleItemsToDrafts,
+  validateMetricRuleDrafts,
+  type MetricRuleDraft,
+} from "../lib/metricRules";
 import { validateClientMetricKey } from "../lib/thingModel";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
+  CommonMetricPresetItem,
   DeviceConnectionResponse,
   DeviceItem,
   DeviceProtocol,
   DeviceStatus,
+  DeviceTypeMetricTemplateItem,
   ExternalMqttConnectionState,
   HttpPullNowResponse,
   HttpTelemetryIngestResponse,
@@ -63,6 +77,7 @@ import type {
   MqttBrokerMode,
   ProductionLineItem,
   PublicIngestEndpointsResponse,
+  RuleSeverity,
   UserRole,
 } from "../types/api";
 import { AppleSurface } from "./fx/AppleSurface";
@@ -97,13 +112,17 @@ const MQTT_TOPIC_RE = /^[a-zA-Z0-9/_.-]{1,256}$/;
 
 const DEVICE_TYPE_PRESETS = [
   { value: "cnc_machine", label: "CNC 数控加工中心" },
-  { value: "hydraulic_pump", label: "高压液压泵" },
-  { value: "induction_motor", label: "变频感应电机" },
   { value: "air_compressor", label: "螺杆空气压缩机" },
+  { value: "hydraulic_press", label: "液压机" },
+  { value: "hydraulic_pump", label: "高压液压泵" },
+  { value: "cooling_pump", label: "冷却循环泵" },
+  { value: "vibration_sensor", label: "外部振动传感器（单指标）" },
+  { value: "spindle_motor", label: "高速主轴电机" },
+  { value: "induction_motor", label: "变频感应电机" },
   { value: "welding_robot", label: "焊接机械臂" },
   { value: "conveyor_drive", label: "输送带驱动" },
-  { value: "vibration_sensor", label: "外部振动传感器" },
-  { value: "temperature_sensor", label: "外部温控传感节点" },
+  { value: "temperature_sensor", label: "外部温控传感节点（单指标）" },
+  { value: "generic_industrial", label: "通用工业设备" },
 ];
 
 const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
@@ -133,13 +152,6 @@ function formatProtocolBadge(protocol: DeviceProtocol): string {
 
 function getOwn<T>(map: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
-}
-
-function parseOptionalNumber(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : Number.NaN;
 }
 
 export function AssetIngestView({
@@ -208,11 +220,16 @@ export function AssetIngestView({
   const [devPullHeaders, setDevPullHeaders] = useState<
     Array<{ id: number; key: string; value: string }>
   >([]);
-  const [devTempInput, setDevTempInput] = useState<string>("");
-  const [devVibInput, setDevVibInput] = useState<string>("");
-  const [devCurrInput, setDevCurrInput] = useState<string>("");
-  const [devRpmMinInput, setDevRpmMinInput] = useState<string>("");
-  const [devRpmMaxInput, setDevRpmMaxInput] = useState<string>("");
+  const [metricTemplates, setMetricTemplates] = useState<DeviceTypeMetricTemplateItem[]>(
+    () => [...FALLBACK_DEVICE_TYPE_TEMPLATES],
+  );
+  const [commonCustomMetrics, setCommonCustomMetrics] = useState<CommonMetricPresetItem[]>(
+    () => [...FALLBACK_COMMON_CUSTOM_METRICS],
+  );
+  const [devMetricRules, setDevMetricRules] = useState<MetricRuleDraft[]>([]);
+  const [devRulesCustomized, setDevRulesCustomized] = useState<boolean>(false);
+  const [metricRulesDirty, setMetricRulesDirty] = useState<boolean>(false);
+  const [loadingEditRules, setLoadingEditRules] = useState<boolean>(false);
   const [savingDevice, setSavingDevice] = useState<boolean>(false);
 
   // Platform Public Endpoints Settings Dialog State
@@ -269,7 +286,15 @@ export function AssetIngestView({
 
   const extraRowSeqRef = useRef<number>(1);
   const pullHeaderSeqRef = useRef<number>(1);
+  const ruleRowSeqRef = useRef<number>(1);
+  const editRulesAbortRef = useRef<AbortController | null>(null);
   const handledMetricsSeqRef = useRef<number>(0);
+
+  const nextRuleRowId = useCallback(() => {
+    const id = ruleRowSeqRef.current;
+    ruleRowSeqRef.current += 1;
+    return id;
+  }, []);
 
   const mountedRef = useRef<boolean>(true);
   const canWriteRef = useRef<boolean>(canWrite);
@@ -294,6 +319,7 @@ export function AssetIngestView({
       mountedRef.current = false;
       loadAbortRef.current?.abort();
       connAbortRef.current?.abort();
+      editRulesAbortRef.current?.abort();
       connActiveDeviceIdRef.current = null;
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
@@ -340,17 +366,24 @@ export function AssetIngestView({
     else setLoading(true);
     setErrorMsg(null);
     try {
-      const [statusRes, linesRes, devRes, pubRes] = await Promise.all([
+      const [statusRes, linesRes, devRes, pubRes, tplRes] = await Promise.all([
         apiClient.getIngestStatus({ signal: controller.signal }),
         apiClient.listLines({ signal: controller.signal }),
         apiClient.listDevices({ signal: controller.signal }),
         apiClient.getPublicIngestEndpoints({ signal: controller.signal }).catch(() => null),
+        apiClient.getMetricTemplates(undefined, { signal: controller.signal }).catch(() => null),
       ]);
       if (controller.signal.aborted) return;
       setIngestStatus(statusRes);
       setLines(linesRes.lines);
       setDevices(devRes.devices);
       if (pubRes) setPublicEndpoints(pubRes);
+      if (tplRes) {
+        if (tplRes.templates.length > 0) setMetricTemplates(tplRes.templates);
+        if (tplRes.common_custom_metrics.length > 0) {
+          setCommonCustomMetrics(tplRes.common_custom_metrics);
+        }
+      }
       if (manual) {
         toast.success(
           `已同步 ${linesRes.lines.length} 条产线与 ${devRes.devices.length} 台设备`,
@@ -809,12 +842,94 @@ export function AssetIngestView({
     setDevPullHeaders((prev) => prev.filter((row) => row.id !== id));
   };
 
+  const handleApplyDeviceTypeTemplate = useCallback(
+    (targetDeviceType: string, notify = false) => {
+      const { template, isFallback } = resolveTemplateForDeviceType(
+        targetDeviceType,
+        metricTemplates,
+      );
+      setDevMetricRules(ruleItemsToDrafts(template.rules, nextRuleRowId));
+      setDevRulesCustomized(false);
+      if (notify) {
+        setMetricRulesDirty(true);
+        toast.success(
+          isFallback
+            ? `未匹配到专属预设，已载入通用轻量模板（${template.rules.length} 条规则）`
+            : `已按「${template.label}」重置 ${template.rules.length} 条推荐指标规则`,
+        );
+      }
+    },
+    [metricTemplates, nextRuleRowId],
+  );
+
+  const handleDeviceTypeChange = (nextType: string) => {
+    setDevTypeInput(nextType);
+    if (deviceModalMode === "create" && !devRulesCustomized) {
+      const { template } = resolveTemplateForDeviceType(nextType, metricTemplates);
+      setDevMetricRules(ruleItemsToDrafts(template.rules, nextRuleRowId));
+    }
+  };
+
+  const handleUpdateMetricRule = <K extends keyof MetricRuleDraft>(
+    ruleId: number,
+    field: K,
+    value: MetricRuleDraft[K],
+  ) => {
+    setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
+    setDevMetricRules((prev) =>
+      prev.map((row) => (row.id === ruleId ? { ...row, [field]: value } : row)),
+    );
+  };
+
+  const handleDeleteMetricRule = (ruleId: number) => {
+    setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
+    setDevMetricRules((prev) => prev.filter((row) => row.id !== ruleId));
+  };
+
+  const handleAddPresetMetricRule = (preset: CommonMetricPresetItem) => {
+    if (!canEditThresholdsRef.current) return;
+    if (devMetricRules.length >= MAX_METRIC_RULES_PER_DEVICE) {
+      toast.warning(`单台设备最多允许配置 ${MAX_METRIC_RULES_PER_DEVICE} 条指标告警规则。`);
+      return;
+    }
+    if (devMetricRules.some((r) => r.metric_key.trim().toLowerCase() === preset.metric_key)) {
+      toast.info(`规则「${preset.label}」(${preset.metric_key}) 已存在于当前列表中。`);
+      return;
+    }
+    setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
+    setDevMetricRules((prev) => [
+      ...prev,
+      presetToRuleDraft(preset, nextRuleRowId, 100 + prev.length * 10),
+    ]);
+  };
+
+  const handleAddBlankMetricRule = () => {
+    if (!canEditThresholdsRef.current) return;
+    if (devMetricRules.length >= MAX_METRIC_RULES_PER_DEVICE) {
+      toast.warning(`单台设备最多允许配置 ${MAX_METRIC_RULES_PER_DEVICE} 条指标告警规则。`);
+      return;
+    }
+    setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
+    setDevMetricRules((prev) => [
+      ...prev,
+      createBlankCustomRuleDraft(nextRuleRowId, 100 + prev.length * 10),
+    ]);
+  };
+
   const openCreateDeviceModal = (preferredLineId?: string) => {
     if (!canWriteRef.current) return;
+    editRulesAbortRef.current?.abort();
+    editRulesAbortRef.current = null;
+    setLoadingEditRules(false);
     setEditingDevice(null);
     setDevIdInput("");
     setDevNameInput("");
-    setDevTypeInput("vibration_sensor");
+    const initialType = "vibration_sensor";
+    setDevTypeInput(initialType);
     const defaultLine =
       preferredLineId && preferredLineId !== "all"
         ? preferredLineId
@@ -837,16 +952,19 @@ export function AssetIngestView({
     setDevPullUrlInput("");
     setDevPullIntervalInput("5");
     setDevPullHeaders([]);
-    setDevTempInput("");
-    setDevVibInput("");
-    setDevCurrInput("");
-    setDevRpmMinInput("");
-    setDevRpmMaxInput("");
+    const { template } = resolveTemplateForDeviceType(initialType, metricTemplates);
+    setDevMetricRules(ruleItemsToDrafts(template.rules, nextRuleRowId));
+    setDevRulesCustomized(false);
+    setMetricRulesDirty(false);
     setDeviceModalMode("create");
   };
 
   const openEditDeviceModal = (dev: DeviceItem) => {
     if (!canWriteRef.current) return;
+    editRulesAbortRef.current?.abort();
+    const controller = new AbortController();
+    editRulesAbortRef.current = controller;
+
     setEditingDevice(dev);
     setDevIdInput(dev.device_id);
     setDevNameInput(dev.name);
@@ -879,24 +997,35 @@ export function AssetIngestView({
       return { id, key, value };
     });
     setDevPullHeaders(headerRows);
-    setDevTempInput(String(dev.temp_threshold));
-    setDevVibInput(String(dev.vibration_threshold));
-    setDevCurrInput(String(dev.current_threshold));
-    setDevRpmMinInput(
-      dev.rpm_min_threshold !== null && dev.rpm_min_threshold !== undefined
-        ? String(dev.rpm_min_threshold)
-        : "",
-    );
-    setDevRpmMaxInput(
-      dev.rpm_max_threshold !== null && dev.rpm_max_threshold !== undefined
-        ? String(dev.rpm_max_threshold)
-        : "",
-    );
+    setDevMetricRules(deviceToRuleDrafts(dev, nextRuleRowId));
+    setDevRulesCustomized(true);
+    setMetricRulesDirty(false);
+    setLoadingEditRules(true);
     setDeviceModalMode("edit");
+
+    apiClient
+      .getDeviceMetrics(dev.device_id, { signal: controller.signal })
+      .then((res) => {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setDevMetricRules(deviceToRuleDrafts(dev, nextRuleRowId, res.items));
+        setMetricRulesDirty(false);
+      })
+      .catch(() => {
+        // Fallback rules from dev.metric_rules remain displayed cleanly
+      })
+      .finally(() => {
+        if (editRulesAbortRef.current === controller) {
+          editRulesAbortRef.current = null;
+        }
+        if (mountedRef.current && !controller.signal.aborted) {
+          setLoadingEditRules(false);
+        }
+      });
   };
 
   const handleSaveDevice = async () => {
     if (!canWriteRef.current || savingDevice || !deviceModalMode) return;
+    if (deviceModalMode === "edit" && loadingEditRules) return;
     const cleanId = devIdInput.trim().toLowerCase();
     const cleanName = devNameInput.trim();
     const cleanType = devTypeInput.trim();
@@ -986,30 +1115,14 @@ export function AssetIngestView({
       }
     }
 
-    let tempVal: number | null = null;
-    let vibVal: number | null = null;
-    let currVal: number | null = null;
-    let rpmMinVal: number | null = null;
-    let rpmMaxVal: number | null = null;
-
     const allowThresholds = canEditThresholds && canEditThresholdsRef.current;
-    if (allowThresholds) {
-      tempVal = parseOptionalNumber(devTempInput);
-      vibVal = parseOptionalNumber(devVibInput);
-      currVal = parseOptionalNumber(devCurrInput);
-      rpmMinVal = parseOptionalNumber(devRpmMinInput);
-      rpmMaxVal = parseOptionalNumber(devRpmMaxInput);
-
-      if (
-        [tempVal, vibVal, currVal, rpmMinVal, rpmMaxVal].some(
-          (v) => v !== null && Number.isNaN(v),
-        )
-      ) {
-        toast.warning("告警阈值必须为合法数字。");
-        return;
-      }
-      if (rpmMinVal !== null && rpmMaxVal !== null && rpmMinVal >= rpmMaxVal) {
-        toast.warning("转速下限必须严格小于转速上限。");
+    const shouldSubmitMetricRules =
+      allowThresholds && (deviceModalMode === "create" || metricRulesDirty);
+    let validatedMetricRules: ReturnType<typeof validateMetricRuleDrafts> | null = null;
+    if (shouldSubmitMetricRules) {
+      validatedMetricRules = validateMetricRuleDrafts(devMetricRules);
+      if (!validatedMetricRules.ok) {
+        toast.warning(validatedMetricRules.error);
         return;
       }
     }
@@ -1048,13 +1161,9 @@ export function AssetIngestView({
                 http_pull_headers: pullHeadersObj,
               }
             : {}),
-          ...(allowThresholds
+          ...(allowThresholds && validatedMetricRules?.ok
             ? {
-                temp_threshold: tempVal,
-                vibration_threshold: vibVal,
-                current_threshold: currVal,
-                rpm_min_threshold: rpmMinVal,
-                rpm_max_threshold: rpmMaxVal,
+                metric_rules: validatedMetricRules.rules,
               }
             : {}),
         });
@@ -1105,13 +1214,9 @@ export function AssetIngestView({
                 http_pull_headers: pullHeadersObj,
               }
             : {}),
-          ...(allowThresholds
+          ...(shouldSubmitMetricRules && validatedMetricRules?.ok
             ? {
-                temp_threshold: tempVal ?? undefined,
-                vibration_threshold: vibVal ?? undefined,
-                current_threshold: currVal ?? undefined,
-                rpm_min_threshold: rpmMinVal,
-                rpm_max_threshold: rpmMaxVal,
+                metric_rules: validatedMetricRules.rules,
               }
             : {}),
         });
@@ -2572,10 +2677,14 @@ export function AssetIngestView({
       <Dialog
         open={deviceModalMode !== null}
         onOpenChange={(open) => {
-          if (!open && !savingDevice) setDeviceModalMode(null);
+          if (!open && !savingDevice) {
+            editRulesAbortRef.current?.abort();
+            editRulesAbortRef.current = null;
+            setDeviceModalMode(null);
+          }
         }}
       >
-        <DialogContent className="max-h-[90vh] max-w-[540px] overflow-y-auto p-5 sm:p-6">
+        <DialogContent className="max-h-[90vh] w-[min(95vw,600px)] max-w-[600px] overflow-y-auto p-5 sm:p-6">
           <DialogHeader>
             <DialogTitle>
               {deviceModalMode === "create"
@@ -2649,8 +2758,8 @@ export function AssetIngestView({
                   list="device-type-presets"
                   maxLength={64}
                   value={devTypeInput}
-                  onChange={(e) => setDevTypeInput(e.target.value)}
-                  placeholder="如 vibration_sensor"
+                  onChange={(e) => handleDeviceTypeChange(e.target.value)}
+                  placeholder="如 hydraulic_press / vibration_sensor"
                   data-dev-type-input="true"
                   className="h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
                 />
@@ -3043,21 +3152,41 @@ export function AssetIngestView({
               />
             </div>
 
-            {/* Alert Thresholds Section (Admin Editable + Audited / Operator Read-Only Locked) */}
+            {/* Dynamic Metric Alert Threshold Rules Section (Admin Editable + Audited / Operator Read-Only Locked) */}
             <div
               data-threshold-section="true"
+              data-dynamic-metric-rules-editor="true"
               data-threshold-locked={canEditThresholds ? "false" : "true"}
-              className="border-t border-[var(--glass-hairline)] pt-3.5 space-y-2.5"
+              className="border-t border-[var(--glass-hairline)] pt-3.5 space-y-3"
             >
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
-                    {!canEditThresholds && (
-                      <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                    )}
-                    <span>告警阈值配置</span>
-                  </span>
-                  {!canEditThresholds && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                      {!canEditThresholds && (
+                        <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                      )}
+                      <span>动态指标告警阈值规则</span>
+                    </span>
+                    <span
+                      data-metric-rules-count-badge="true"
+                      className="rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-secondary)]"
+                    >
+                      {devMetricRules.filter((r) => r.enabled).length}/{devMetricRules.length} 启用
+                    </span>
+                  </div>
+
+                  {canEditThresholds ? (
+                    <button
+                      type="button"
+                      data-reset-template-btn="true"
+                      onClick={() => handleApplyDeviceTypeTemplate(devTypeInput, true)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <RotateCw className="h-3 w-3 shrink-0" />
+                      <span>按设备类型重置推荐模板</span>
+                    </button>
+                  ) : (
                     <span
                       data-threshold-lock-badge="true"
                       className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]"
@@ -3067,138 +3196,335 @@ export function AssetIngestView({
                     </span>
                   )}
                 </div>
+
                 <p
                   data-threshold-rbac-note="true"
                   className="m-0 text-[11px] leading-relaxed text-[var(--text-muted)]"
                 >
                   {canEditThresholds
-                    ? "仅管理员可调整 · 变更前后旧新值自动记入只追加审计日志"
-                    : "告警阈值仅限系统管理员修改，可正常调整设备名称/产线/协议"}
+                    ? "支持通用指标启停与任意扩展指标（extra）上下限规则 · 切换设备类型自动匹配推荐模板 · 变更自动写入只追加审计日志"
+                    : "告警阈值规则仅限系统管理员修改，当前视角可查看规则并正常调整设备名称/产线/协议"}
                 </p>
               </div>
 
-              <div
-                className={cn(
-                  "space-y-2.5",
-                  !canEditThresholds && "opacity-75",
-                )}
-              >
-                <div className="grid grid-cols-3 gap-2">
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      温度上限 (°C)
-                    </span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      disabled={!canEditThresholds}
-                      readOnly={!canEditThresholds}
-                      value={devTempInput}
-                      onChange={(e) => {
-                        if (canEditThresholds) setDevTempInput(e.target.value);
-                      }}
-                      placeholder={canEditThresholds ? "默认 75" : "机型默认"}
-                      data-threshold-temp-input="true"
-                      className={cn(
-                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
-                        !canEditThresholds &&
-                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
-                      )}
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      振动上限 (mm/s)
-                    </span>
-                    <input
-                      type="number"
-                      step="0.1"
-                      disabled={!canEditThresholds}
-                      readOnly={!canEditThresholds}
-                      value={devVibInput}
-                      onChange={(e) => {
-                        if (canEditThresholds) setDevVibInput(e.target.value);
-                      }}
-                      placeholder={canEditThresholds ? "默认 6.0" : "机型默认"}
-                      data-threshold-vib-input="true"
-                      className={cn(
-                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
-                        !canEditThresholds &&
-                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
-                      )}
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      电流上限 (A)
-                    </span>
-                    <input
-                      type="number"
-                      step="0.5"
-                      disabled={!canEditThresholds}
-                      readOnly={!canEditThresholds}
-                      value={devCurrInput}
-                      onChange={(e) => {
-                        if (canEditThresholds) setDevCurrInput(e.target.value);
-                      }}
-                      placeholder={canEditThresholds ? "默认 38" : "机型默认"}
-                      data-threshold-curr-input="true"
-                      className={cn(
-                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
-                        !canEditThresholds &&
-                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
-                      )}
-                    />
-                  </label>
+              {loadingEditRules ? (
+                <div className="space-y-2">
+                  {[0, 1, 2].map((i) => (
+                    <Skeleton key={i} className="h-20 w-full rounded-xl" />
+                  ))}
                 </div>
+              ) : (
+                <div
+                  data-metric-rules-list="true"
+                  className={cn("space-y-2", !canEditThresholds && "opacity-75")}
+                >
+                  {devMetricRules.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[var(--glass-border)] px-3.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
+                      暂未配置告警指标规则。可点击「按设备类型重置推荐模板」或下方「+ 添加自定义指标规则」添加。
+                    </div>
+                  ) : (
+                    devMetricRules.map((rule, idx) => {
+                      const rowKeyTag = rule.metric_key.trim() || `custom-${rule.id}`;
+                      const minNum = rule.min_threshold.trim() ? Number(rule.min_threshold) : null;
+                      const maxNum = rule.max_threshold.trim() ? Number(rule.max_threshold) : null;
+                      const rangeInvalid =
+                        minNum !== null &&
+                        maxNum !== null &&
+                        Number.isFinite(minNum) &&
+                        Number.isFinite(maxNum) &&
+                        minNum >= maxNum;
 
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      转速下限 (RPM，可选)
-                    </span>
-                    <input
-                      type="number"
-                      step="50"
-                      disabled={!canEditThresholds}
-                      readOnly={!canEditThresholds}
-                      value={devRpmMinInput}
-                      onChange={(e) => {
-                        if (canEditThresholds) setDevRpmMinInput(e.target.value);
-                      }}
-                      placeholder={canEditThresholds ? "留空不限" : "机型默认"}
-                      data-threshold-rpm-min-input="true"
-                      className={cn(
-                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
-                        !canEditThresholds &&
-                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
-                      )}
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      转速上限 (RPM，可选)
-                    </span>
-                    <input
-                      type="number"
-                      step="50"
-                      disabled={!canEditThresholds}
-                      readOnly={!canEditThresholds}
-                      value={devRpmMaxInput}
-                      onChange={(e) => {
-                        if (canEditThresholds) setDevRpmMaxInput(e.target.value);
-                      }}
-                      placeholder={canEditThresholds ? "留空不限" : "机型默认"}
-                      data-threshold-rpm-max-input="true"
-                      className={cn(
-                        "h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none",
-                        !canEditThresholds &&
-                          "cursor-not-allowed bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)]",
-                      )}
-                    />
-                  </label>
+                      return (
+                        <div
+                          key={rule.id}
+                          data-metric-rule-card={rowKeyTag}
+                          data-metric-rule-index={idx}
+                          data-metric-rule-enabled={rule.enabled ? "true" : "false"}
+                          className={cn(
+                            "rounded-xl border p-3 transition-colors space-y-2.5",
+                            rule.enabled
+                              ? "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)]"
+                              : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)]/60 opacity-65",
+                            rangeInvalid && "border-rose-500/50",
+                          )}
+                        >
+                          {/* Rule Card Header: Enable Switch + Metric Key / Type Badge + Severity + Delete */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Switch
+                                checked={rule.enabled}
+                                disabled={!canEditThresholds}
+                                aria-label={`启停指标 ${rule.label || rule.metric_key} 告警规则`}
+                                data-rule-enabled-switch={rowKeyTag}
+                                onCheckedChange={(checked) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(rule.id, "enabled", checked);
+                                  }
+                                }}
+                              />
+                              <span
+                                className={cn(
+                                  "rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                                  rule.is_builtin
+                                    ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
+                                    : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                                )}
+                              >
+                                {rule.is_builtin ? "通用" : "扩展"}
+                              </span>
+                              {rule.is_builtin && (
+                                <code className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                  {rule.metric_key}
+                                </code>
+                              )}
+                              {!rule.enabled && (
+                                <span className="rounded-full border border-[var(--glass-hairline)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                                  已禁用告警
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {/* Severity Selector (warning / critical) */}
+                              <select
+                                value={rule.severity}
+                                disabled={!canEditThresholds}
+                                aria-label={`告警级别 ${rule.label || rule.metric_key}`}
+                                data-rule-severity-select={rowKeyTag}
+                                onChange={(e) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(
+                                      rule.id,
+                                      "severity",
+                                      e.target.value as RuleSeverity,
+                                    );
+                                  }
+                                }}
+                                className={cn(
+                                  "h-7 rounded-full border px-2 text-[11px] font-medium focus:outline-none disabled:cursor-not-allowed",
+                                  rule.severity === "critical"
+                                    ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                                    : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                                )}
+                              >
+                                <option value="warning">告警 (Warning)</option>
+                                <option value="critical">严重 (Critical)</option>
+                              </select>
+
+                              {canEditThresholds && (
+                                <button
+                                  type="button"
+                                  aria-label={`删除指标规则 ${rule.label || rule.metric_key}`}
+                                  title="移除此指标规则"
+                                  data-rule-delete-btn={rowKeyTag}
+                                  onClick={() => handleDeleteMetricRule(rule.id)}
+                                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-hairline)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Rule Metadata Inputs: metric_key (if custom) + label + unit */}
+                          <div
+                            className={cn(
+                              "grid gap-2",
+                              rule.is_builtin
+                                ? "grid-cols-1 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,0.8fr)]"
+                                : "grid-cols-1 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1.1fr)_minmax(0,0.65fr)]",
+                            )}
+                          >
+                            {!rule.is_builtin && (
+                              <label className="block min-w-0 space-y-1">
+                                <span className="text-[10.5px] text-[var(--text-muted)]">
+                                  指标键 (metric_key) *
+                                </span>
+                                <input
+                                  type="text"
+                                  maxLength={48}
+                                  disabled={!canEditThresholds}
+                                  readOnly={!canEditThresholds}
+                                  value={rule.metric_key}
+                                  onChange={(e) => {
+                                    if (canEditThresholds) {
+                                      handleUpdateMetricRule(
+                                        rule.id,
+                                        "metric_key",
+                                        e.target.value,
+                                      );
+                                    }
+                                  }}
+                                  placeholder="如 oil_pressure_bar"
+                                  data-rule-key-input={idx}
+                                  className="h-8 w-full min-w-0 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none disabled:cursor-not-allowed"
+                                />
+                              </label>
+                            )}
+
+                            <label className="block min-w-0 space-y-1">
+                              <span className="text-[10.5px] text-[var(--text-muted)]">
+                                中文名称 *
+                              </span>
+                              <input
+                                type="text"
+                                maxLength={64}
+                                disabled={!canEditThresholds}
+                                readOnly={!canEditThresholds}
+                                value={rule.label}
+                                onChange={(e) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(rule.id, "label", e.target.value);
+                                  }
+                                }}
+                                placeholder="如 主缸油压"
+                                data-rule-label-input={rowKeyTag}
+                                className="h-8 w-full min-w-0 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2 text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none disabled:cursor-not-allowed"
+                              />
+                            </label>
+
+                            <label className="block min-w-0 space-y-1">
+                              <span className="text-[10.5px] text-[var(--text-muted)]">
+                                单位
+                              </span>
+                              <input
+                                type="text"
+                                maxLength={24}
+                                disabled={!canEditThresholds}
+                                readOnly={!canEditThresholds}
+                                value={rule.unit}
+                                onChange={(e) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(rule.id, "unit", e.target.value);
+                                  }
+                                }}
+                                placeholder="bar / MPa"
+                                data-rule-unit-input={rowKeyTag}
+                                className="h-8 w-full min-w-0 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none disabled:cursor-not-allowed"
+                              />
+                            </label>
+                          </div>
+
+                          {/* Min / Max Thresholds */}
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="block min-w-0 space-y-1">
+                              <span className="text-[10.5px] text-[var(--text-muted)]">
+                                下限阈值（可选）
+                              </span>
+                              <input
+                                type="number"
+                                step="any"
+                                disabled={!canEditThresholds}
+                                readOnly={!canEditThresholds}
+                                value={rule.min_threshold}
+                                onChange={(e) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(
+                                      rule.id,
+                                      "min_threshold",
+                                      e.target.value,
+                                    );
+                                  }
+                                }}
+                                placeholder="留空不限"
+                                data-rule-min-input={rowKeyTag}
+                                className="h-8 w-full min-w-0 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none disabled:cursor-not-allowed"
+                              />
+                            </label>
+
+                            <label className="block min-w-0 space-y-1">
+                              <span className="text-[10.5px] text-[var(--text-muted)]">
+                                上限阈值（可选）
+                              </span>
+                              <input
+                                type="number"
+                                step="any"
+                                disabled={!canEditThresholds}
+                                readOnly={!canEditThresholds}
+                                value={rule.max_threshold}
+                                onChange={(e) => {
+                                  if (canEditThresholds) {
+                                    handleUpdateMetricRule(
+                                      rule.id,
+                                      "max_threshold",
+                                      e.target.value,
+                                    );
+                                  }
+                                }}
+                                placeholder="留空不限"
+                                data-rule-max-input={rowKeyTag}
+                                className="h-8 w-full min-w-0 rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none disabled:cursor-not-allowed"
+                              />
+                            </label>
+                          </div>
+
+                          {rangeInvalid && (
+                            <p className="m-0 text-[10.5px] text-rose-600 dark:text-rose-400">
+                              下限阈值必须严格小于上限阈值。
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
-              </div>
+              )}
+
+              {/* Quick-Pick Industrial Extension Presets + Free Custom Rule Button (Admin Only) */}
+              {canEditThresholds && (
+                <div
+                  data-add-metric-rule-bar="true"
+                  className="rounded-xl border border-dashed border-[var(--glass-border)] bg-[var(--glass-subtle-bg)]/50 p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      快捷添加常见工业扩展指标
+                    </span>
+                    <button
+                      type="button"
+                      data-add-metric-rule-btn="true"
+                      disabled={devMetricRules.length >= MAX_METRIC_RULES_PER_DEVICE}
+                      onClick={handleAddBlankMetricRule}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>添加自定义指标规则</span>
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {commonCustomMetrics.map((preset) => {
+                      const alreadyAdded = devMetricRules.some(
+                        (r) => r.metric_key.trim().toLowerCase() === preset.metric_key,
+                      );
+                      return (
+                        <button
+                          key={preset.metric_key}
+                          type="button"
+                          disabled={
+                            alreadyAdded ||
+                            devMetricRules.length >= MAX_METRIC_RULES_PER_DEVICE
+                          }
+                          data-quick-metric-chip={preset.metric_key}
+                          onClick={() => handleAddPresetMetricRule(preset)}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                            alreadyAdded
+                              ? "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] text-[var(--text-muted)] opacity-55 cursor-not-allowed"
+                              : "border-[var(--glass-border)] bg-[var(--glass-input-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer",
+                          )}
+                        >
+                          <Plus className="h-2.5 w-2.5 shrink-0" />
+                          <span>{preset.label}</span>
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            {preset.unit}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Collapsible Custom MQTT Topic (hidden when custom broker already shows it or in HTTP Pull) */}
@@ -3261,7 +3587,7 @@ export function AssetIngestView({
             <RippleButton
               variant="apple"
               size="sm"
-              disabled={savingDevice}
+              disabled={savingDevice || (deviceModalMode === "edit" && loadingEditRules)}
               data-dev-submit-btn="true"
               onClick={() => void handleSaveDevice()}
             >

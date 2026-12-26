@@ -49,6 +49,10 @@ _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
 _SQLITE_TELEMETRY_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("extra_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
+_SQLITE_DEVICE_METRIC_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("severity", "VARCHAR(16) NOT NULL DEFAULT 'warning'"),
+    ("enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+)
 _SQLITE_APPROVAL_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("archived_at", "DATETIME"),
 )
@@ -225,6 +229,26 @@ def _migrate_sqlite_schema(engine: Engine) -> None:
                 conn.execute(
                     text(f"ALTER TABLE telemetry_records ADD COLUMN {col_name} {col_ddl}")
                 )
+
+        existing_metric_cols = {
+            str(row[1])
+            for row in conn.execute(text("PRAGMA table_info(device_metrics)")).all()
+        }
+        for col_name, col_ddl in _SQLITE_DEVICE_METRIC_MIGRATION_COLUMNS:
+            if col_name not in existing_metric_cols:
+                conn.execute(
+                    text(f"ALTER TABLE device_metrics ADD COLUMN {col_name} {col_ddl}")
+                )
+        if existing_metric_cols:
+            conn.execute(
+                text(
+                    "UPDATE device_metrics SET severity = 'warning' "
+                    "WHERE severity IS NULL OR severity NOT IN ('warning', 'critical')"
+                )
+            )
+            conn.execute(
+                text("UPDATE device_metrics SET enabled = 1 WHERE enabled IS NULL")
+            )
 
         existing_approval_cols = {
             str(row[1]) for row in conn.execute(text("PRAGMA table_info(approval_requests)")).all()
