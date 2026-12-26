@@ -93,14 +93,14 @@ const SEVERITY_ORDER: Record<AlertSeverity, number> = {
 
 const CITATION_SCOPE_STYLE: Record<string, string> = {
   device:
-    "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-  line: "border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-primary)]",
+  line: "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   device_type:
-    "border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   global:
-    "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   builtin:
-    "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)]",
+    "border-[var(--glass-hairline)] bg-transparent text-[var(--text-muted)]",
 };
 
 function getOwn<T>(
@@ -590,45 +590,29 @@ export const CollaborationView = memo(function CollaborationView({
   const isHomeIdle = !activeRun && !running;
 
   return (
-    <div className="mx-auto max-w-[780px] space-y-6">
-      {/* ================================================================
-          EDITORIAL HERO: Sculptural 3D Orb + Uppercase Eyebrow + Big Title
-         ================================================================ */}
+    <div className="mx-auto max-w-[780px] space-y-5">
+      {/* Compact Workbench Hero */}
       <div
         className={cn(
           "flex flex-col items-center text-center transition-[padding] duration-200",
-          isHomeIdle ? "pt-6 sm:pt-10" : "pt-1",
+          isHomeIdle ? "pt-3 sm:pt-5" : "pt-0",
         )}
       >
         <DotMatrixThinkingOrb
           active={running}
           thinking={running}
           focused={composerFocused}
-          size={isHomeIdle ? 92 : 52}
+          size={isHomeIdle ? 68 : 44}
         />
-
-        <div className="mt-4 flex items-center gap-2 text-[10.5px] font-medium uppercase tracking-[0.22em] text-[var(--text-muted)]">
-          <span>MULTI-AGENT INDUSTRIAL O&amp;M</span>
-          <span>·</span>
-          <span className="liquid-metal-text font-mono text-xs font-bold tracking-wider">
-            MAS
-          </span>
-        </div>
 
         <h2
           className={cn(
-            "mt-2 font-semibold tracking-tight text-[var(--text-primary)] leading-[1.15]",
-            isHomeIdle ? "text-[26px] sm:text-[36px]" : "text-lg sm:text-xl",
+            "mt-3 font-semibold tracking-tight text-[var(--text-primary)] leading-[1.18]",
+            isHomeIdle ? "text-[24px] sm:text-[30px]" : "text-lg sm:text-xl",
           )}
         >
           {running ? "多智能体正在协同诊断…" : "今天先排查哪台设备？"}
         </h2>
-
-        {isHomeIdle && (
-          <p className="mt-2 max-w-md text-xs sm:text-[13px] text-[var(--text-muted)]">
-            描述设备异常或选择下方实时态势，调度、诊断与运维智能体将自动检索 SOP 并生成受控工单。
-          </p>
-        )}
       </div>
 
       {/* ================================================================
@@ -644,7 +628,7 @@ export const CollaborationView = memo(function CollaborationView({
               setComposerFocused(false);
             }
           }}
-          className="minimal-composer relative rounded-[26px] p-4 sm:p-5"
+          className="minimal-composer relative rounded-2xl p-4 sm:p-5"
         >
           <div className="relative z-10">
             <textarea
@@ -833,7 +817,7 @@ export const CollaborationView = memo(function CollaborationView({
                 }}
                 className="liquid-popover fixed z-50 w-[min(340px,calc(100vw-16px))] overflow-y-auto rounded-2xl p-1.5"
               >
-                <div className="px-2.5 pt-1 pb-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-[var(--text-muted)]">
+                <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
                   快捷故障场景
                 </div>
                 <div className="space-y-0.5">
@@ -873,15 +857,15 @@ export const CollaborationView = memo(function CollaborationView({
           NAKED EDITORIAL HORIZONTAL STATS & ACTIONS ROW
          ================================================================ */}
       {!activeRun && (
-        <div className="space-y-5 pt-2">
+        <div className="space-y-4 pt-1">
           {loadingSummary ? (
-            <div className="grid grid-cols-1 gap-6 border-t border-[var(--glass-hairline)] pt-7 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-5 border-t border-[var(--glass-hairline)] pt-5 sm:grid-cols-3">
               <Skeleton className="h-[72px]" />
               <Skeleton className="h-[72px]" />
               <Skeleton className="h-[72px]" />
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-6 border-t border-[var(--glass-hairline)] pt-7 sm:grid-cols-3 sm:gap-8">
+            <div className="grid grid-cols-1 gap-5 border-t border-[var(--glass-hairline)] pt-5 sm:grid-cols-3 sm:gap-8">
               {/* Naked Stat 1: Priority Alert */}
               <motion.div
                 role="button"
@@ -911,11 +895,11 @@ export const CollaborationView = memo(function CollaborationView({
                 }}
                 className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
               >
-                <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-[0.14em] text-[var(--text-muted)]">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      topAlert ? "bg-rose-400" : "bg-emerald-500",
+                      topAlert ? "bg-rose-500" : "bg-emerald-500",
                     )}
                   />
                   <span>优先告警</span>
@@ -952,7 +936,7 @@ export const CollaborationView = memo(function CollaborationView({
                 }}
                 className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
               >
-                <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-[0.14em] text-[var(--text-muted)]">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
                   <ShieldAlert className="h-3 w-3" />
                   <span>待人工审批</span>
                 </div>
@@ -993,7 +977,7 @@ export const CollaborationView = memo(function CollaborationView({
                 }}
                 className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
               >
-                <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-[0.14em] text-[var(--text-muted)]">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
                   <Activity className="h-3 w-3" />
                   <span>产线健康指数</span>
                 </div>

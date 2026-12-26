@@ -445,7 +445,7 @@ export function MarkdownReport({ text, className }: MarkdownReportProps) {
           return (
             <blockquote
               key={idx}
-              className="m-0 rounded-r-xl border-l-2 border-sky-500/45 bg-[var(--glass-subtle-bg)] px-3.5 py-2 text-[13px] leading-6 text-[var(--text-secondary)]"
+              className="m-0 rounded-r-xl border-l-2 border-[var(--glass-border-strong)] bg-[var(--glass-subtle-bg)] px-3.5 py-2 text-[13px] leading-6 text-[var(--text-secondary)]"
             >
               {block.lines.map((line, qIdx) => (
                 <p key={qIdx} className="m-0">

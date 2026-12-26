@@ -122,10 +122,6 @@ export function LoginView({
       className="relative flex min-h-screen flex-col items-center justify-center px-4 py-10"
     >
       <AmbientMeshBackground />
-      <div
-        aria-hidden="true"
-        className="apple-login-aurora pointer-events-none fixed inset-0 z-0"
-      />
 
       {/* Top-right quiet theme switcher */}
       <div className="fixed right-5 top-4 z-30 flex items-center gap-2">
@@ -167,19 +163,9 @@ export function LoginView({
             transition={{ duration: 0.28, delay: 0.055, ease: APPLE_EASE }}
             className="flex flex-col items-center"
           >
-            <div className="mt-4 flex items-center gap-2 text-[10.5px] font-medium uppercase tracking-[0.22em] text-[var(--text-muted)]">
-              <span>MULTI-AGENT INDUSTRIAL O&amp;M</span>
-              <span>·</span>
-              <span className="liquid-metal-text font-mono text-xs font-bold tracking-wider">
-                MAS
-              </span>
-            </div>
-            <h1 className="mt-2 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <h1 className="mt-3 text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
               工业运维协同控制台
             </h1>
-            <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-              使用 RBAC 身份会话接入统一协议数据面与多智能体工作台
-            </p>
           </motion.div>
         </div>
 
@@ -196,7 +182,7 @@ export function LoginView({
                 setFormFocused(false);
               }
             }}
-            className="minimal-composer rounded-[26px] p-6 sm:p-7"
+            className="minimal-composer rounded-2xl p-6 sm:p-7"
           >
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {notice && (

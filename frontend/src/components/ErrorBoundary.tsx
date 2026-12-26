@@ -26,9 +26,9 @@ export class ErrorBoundary extends React.Component<
     if (this.state.hasError) {
       return (
         <div className="flex min-h-screen items-center justify-center p-6">
-          <div className="liquid-glass-elevated liquid-glass-rim max-w-md rounded-[28px] p-7 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-400/40 bg-rose-500/15 text-rose-400">
-              <AlertTriangle className="h-6 w-6" />
+          <div className="liquid-glass-elevated max-w-md rounded-2xl p-7 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-rose-500">
+              <AlertTriangle className="h-5 w-5" />
             </div>
             <h2 className="mt-4 text-base font-semibold text-[var(--text-primary)]">
               控制台渲染遇到异常
@@ -39,7 +39,7 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-5 inline-flex items-center gap-2 rounded-full bg-gradient-to-b from-sky-500 to-blue-600 px-5 py-2 text-xs font-medium text-white shadow-lg cursor-pointer"
+              className="apple-cta-surface mt-5 inline-flex items-center gap-2 rounded-full bg-[#18181b] px-5 py-2 text-xs font-medium text-white hover:bg-[#27272a] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               重新加载控制台

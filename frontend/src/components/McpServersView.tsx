@@ -1119,7 +1119,7 @@ export function McpServersView({
                       HITL 受控写
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                       <Lock className="h-3 w-3" />
                       只读隔离
                     </span>
@@ -1191,15 +1191,10 @@ export function McpServersView({
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       {/* Minimal Editorial Header + Admin Extension Actions */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            MODEL CONTEXT PROTOCOL · OPEN EXTENSIONS
-          </div>
-          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-            MCP 热插拔模块
-          </h2>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+          MCP 热插拔模块
+        </h2>
 
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2.5 py-1 font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
@@ -1326,7 +1321,7 @@ export function McpServersView({
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h3 className="m-0 text-xs font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">
+            <h3 className="m-0 text-xs font-semibold text-[var(--text-secondary)]">
               内置核心 MCP 服务
             </h3>
             <span className="rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
@@ -1374,37 +1369,10 @@ export function McpServersView({
                   data-builtin="true"
                   data-enabled={srv.enabled ? "true" : "false"}
                   className={cn(
-                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,border-color] duration-200",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 transition-[opacity,border-color] duration-200",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
-                  {/* Top Gateway Connection Pulse Rail */}
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-transparent"
-                  >
-                    {srv.enabled ? (
-                      <>
-                        <div
-                          className={cn(
-                            "absolute inset-0 opacity-25",
-                            isReadOnly ? "bg-sky-400" : "bg-amber-400",
-                          )}
-                        />
-                        <div
-                          className="gateway-rail-shimmer absolute inset-y-0 left-0 w-1/3"
-                          style={{
-                            background: isReadOnly
-                              ? "linear-gradient(90deg, transparent 0%, rgba(56,189,248,0.85) 50%, transparent 100%)"
-                              : "linear-gradient(90deg, transparent 0%, rgba(251,191,36,0.85) 50%, transparent 100%)",
-                          }}
-                        />
-                      </>
-                    ) : (
-                      <div className="h-full w-full border-t border-dashed border-[var(--glass-border-strong)] opacity-60" />
-                    )}
-                  </div>
-
                   {/* Module Header + Hot-Plug Toggle */}
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -1462,12 +1430,12 @@ export function McpServersView({
                     </div>
 
                     {isReadOnly ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                         <Lock className="h-2.5 w-2.5" />
                         只读隔离
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
                         <ShieldCheck className="h-2.5 w-2.5" />
                         HITL 受控写
                       </span>
@@ -1556,7 +1524,7 @@ export function McpServersView({
       <section className="space-y-3 pt-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <h3 className="m-0 text-xs font-semibold uppercase tracking-[0.14em] text-[var(--text-muted)]">
+            <h3 className="m-0 text-xs font-semibold text-[var(--text-secondary)]">
               外部自定义 MCP 扩展
             </h3>
             <span className="rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
@@ -1631,31 +1599,10 @@ export function McpServersView({
                   data-enabled={srv.enabled ? "true" : "false"}
                   data-health-status={srv.last_health_status}
                   className={cn(
-                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,border-color] duration-200",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 transition-[opacity,border-color] duration-200",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
-                  {/* Top Accent Rail */}
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-0 top-0 h-[2px] overflow-hidden bg-transparent"
-                  >
-                    {srv.enabled ? (
-                      <div
-                        className={cn(
-                          "h-full w-full opacity-40",
-                          srv.last_health_status === "error"
-                            ? "bg-rose-400"
-                            : isHitlWrite
-                              ? "bg-amber-400"
-                              : "bg-emerald-400",
-                        )}
-                      />
-                    ) : (
-                      <div className="h-full w-full border-t border-dashed border-[var(--glass-border-strong)] opacity-60" />
-                    )}
-                  </div>
-
                   {/* Header: Display Name + Server Name + Switch */}
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -1690,19 +1637,19 @@ export function McpServersView({
 
                   {/* Badges Row: External + Transport + Permission + Health */}
                   <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/25 bg-violet-500/10 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                       外部 MCP
                     </span>
-                    <span className="inline-flex items-center rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-pill-bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center rounded-full border border-[var(--glass-hairline)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                       {transportLabel}
                     </span>
                     {isHitlWrite ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
                         <ShieldCheck className="h-2.5 w-2.5" />
                         HITL 受控写
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/20 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                         <Lock className="h-2.5 w-2.5" />
                         只读隔离
                       </span>
@@ -2260,7 +2207,7 @@ export function McpServersView({
                       <span>删除中…</span>
                     </>
                   ) : (
-                    <span>确认删除</span>
+                    <span>删除服务</span>
                   )}
                 </RippleButton>
               </div>

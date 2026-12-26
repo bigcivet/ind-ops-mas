@@ -25,6 +25,7 @@ import {
   APPLE_SPRING,
   appleStaggerDelay,
 } from "../lib/motion";
+import { readEnumParam, syncScopedUrlParams } from "../lib/urlState";
 import { cn, formatDateTime } from "../lib/utils";
 import type {
   ApprovalActionType,
@@ -457,16 +458,34 @@ export function ApprovalsView({
   const canManageArchive = userRole === "admin" && currentUser?.role === "admin";
   const boundReviewer = currentUser?.username ?? null;
 
-  const [activeSection, setActiveSection] = useState<ApprovalsSection>("approvals");
+  const [activeSection, setActiveSection] = useState<ApprovalsSection>(() =>
+    readEnumParam<ApprovalsSection>(
+      "section",
+      ["approvals", "workorders"],
+      "approvals",
+    ),
+  );
   const [activeApprovals, setActiveApprovals] = useState<ApprovalItem[]>([]);
   const [archivedApprovals, setArchivedApprovals] = useState<ApprovalItem[]>([]);
   const [allWorkorders, setAllWorkorders] = useState<WorkorderItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
-  const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">("all");
+  const [statusFilter, setStatusFilter] = useState<ApprovalStatus | "all">(() =>
+    readEnumParam<ApprovalStatus | "all">(
+      "filter",
+      ["all", "pending", "approved", "rejected"],
+      "all",
+    ),
+  );
   const [archivedStatusFilter, setArchivedStatusFilter] =
     useState<ArchivedApprovalFilterKey>("all");
   const [showArchived, setShowArchived] = useState(false);
-  const [woStatusFilter, setWoStatusFilter] = useState<WorkorderFilterKey>("all");
+  const [woStatusFilter, setWoStatusFilter] = useState<WorkorderFilterKey>(() =>
+    readEnumParam<WorkorderFilterKey>(
+      "filter",
+      ["all", "approved", "in_progress", "resolved"],
+      "all",
+    ),
+  );
   const [defaultReviewer, setDefaultReviewer] = useState<string>(
     boundReviewer ?? "ops-engineer-01",
   );
@@ -513,6 +532,15 @@ export function ApprovalsView({
   const [saveAsSop, setSaveAsSop] = useState<boolean>(false);
   const [sopTitle, setSopTitle] = useState<string>("");
   const [completing, setCompleting] = useState<boolean>(false);
+
+  useEffect(() => {
+    const activeFilter =
+      activeSection === "workorders" ? woStatusFilter : statusFilter;
+    syncScopedUrlParams("approvals", {
+      section: activeSection === "approvals" ? null : activeSection,
+      filter: activeFilter === "all" ? null : activeFilter,
+    });
+  }, [activeSection, statusFilter, woStatusFilter]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1109,16 +1137,11 @@ export function ApprovalsView({
   }, [completeTarget]);
 
   return (
-    <div className="mx-auto max-w-[780px] space-y-6">
+    <div className="mx-auto max-w-[780px] space-y-5">
       {/* Frameless Editorial Header + Role-Invariant Primary Section Switch (待审批 | 维修工单) */}
-      <header className="space-y-1.5 pt-1">
-        <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-          {activeSection === "approvals"
-            ? "HUMAN-IN-THE-LOOP"
-            : "WORKORDER EXECUTION CLOSURE"}
-        </div>
+      <header className="pt-0.5">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
-          <h2 className="m-0 text-[26px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
+          <h2 className="m-0 text-[22px] sm:text-[24px] font-semibold leading-tight tracking-[-0.02em] text-[var(--text-primary)]">
             人工审批
           </h2>
 
@@ -1192,11 +1215,6 @@ export function ApprovalsView({
             })}
           </div>
         </div>
-        <p className="m-0 text-[13px] text-[var(--text-muted)]">
-          {activeSection === "approvals"
-            ? "所有高风险写操作经人工授权后方可落库，全程记入只追加审计日志"
-            : "已批准工单在此接单开工与完工闭环，支持设备复归、消警与一键沉淀专属 SOP"}
-        </p>
       </header>
 
       {!canDecide && (
@@ -1495,16 +1513,16 @@ export function ApprovalsView({
                       onPointerLeave={cardSpotlight.onPointerLeave}
                       data-apple-surface="true"
                       data-approval-card={item.approval_id}
-                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
+                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6"
                     >
-                      {/* Brief Iridescent Shimmer Wave on Approval Decision */}
+                      {/* Subtle Monochrome Shimmer on Approval Decision */}
                       {showWave && (
                         <div
                           aria-hidden="true"
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.11) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
+                              "linear-gradient(180deg, transparent 0%, rgba(161,161,170,0.09) 50%, transparent 100%)",
                           }}
                         />
                       )}
@@ -1708,8 +1726,8 @@ export function ApprovalsView({
 
                               <div className="overflow-hidden rounded-2xl bg-[var(--glass-code-bg)]">
                                 <div className="flex items-center justify-between border-b border-[var(--glass-hairline)] px-4 py-2">
-                                  <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
-                                    PAYLOAD JSON
+                                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                                    载荷 JSON
                                   </span>
                                   <button
                                     type="button"
@@ -2034,7 +2052,7 @@ export function ApprovalsView({
                       data-apple-surface="true"
                       data-workorder-card={wo.workorder_id}
                       data-workorder-status={wo.status}
-                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-[24px] p-6 sm:p-7"
+                      className="apple-surface liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6"
                     >
                       {showWave && (
                         <div
@@ -2042,7 +2060,7 @@ export function ApprovalsView({
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.11) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
+                              "linear-gradient(180deg, transparent 0%, rgba(161,161,170,0.09) 50%, transparent 100%)",
                           }}
                         />
                       )}

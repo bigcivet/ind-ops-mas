@@ -739,10 +739,10 @@ export const TelemetryChart = memo(function TelemetryChart({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Apple Stocks Hero Primary Reading + Frameless Inline Spec Strip (0.000px jitter lock) */}
       {stats && activeMetric ? (
-        <div className="space-y-3" data-hero-telemetry="true">
+        <div className="space-y-2.5" data-hero-telemetry="true">
           <div className="flex h-[46px] sm:h-[50px] items-baseline justify-between gap-x-3 sm:gap-x-4">
             <div className="flex min-w-0 items-baseline gap-x-3 sm:gap-x-3.5 overflow-hidden">
               <div
@@ -870,7 +870,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       type="button"
                       data-inline-config-metric-btn="true"
                       onClick={onOpenThingModel}
-                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-600 dark:text-sky-400 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--text-primary)] underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
                     >
                       <span>配置物模型指标</span>
                     </button>
@@ -951,7 +951,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       <span
                         data-metric-discovered-dot={m.metric_key}
                         aria-label="自动发现指标"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/85 dark:bg-sky-400/90"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]"
                       />
                     )}
                     <span>{m.display_name}</span>

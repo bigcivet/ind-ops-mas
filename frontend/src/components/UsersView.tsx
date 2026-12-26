@@ -45,12 +45,12 @@ const ROLE_META: Record<
 > = {
   admin: {
     label: "管理员",
-    variant: "violet",
+    variant: "neutral",
     desc: "全量系统控制、MCP 热插拔、产线/设备删除与用户权限管理",
   },
   operator: {
     label: "运维员",
-    variant: "info",
+    variant: "neutral",
     desc: "多智能体诊断、人工审批决策、新建/编辑产线与设备及查看凭证",
   },
   viewer: {
@@ -300,15 +300,10 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
   return (
     <div data-users-view="true" className="mx-auto max-w-4xl space-y-5">
       {/* Minimal Editorial Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            ROLE-BASED ACCESS CONTROL
-          </div>
-          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-            用户与角色管理
-          </h2>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+          用户与角色管理
+        </h2>
 
         <div className="flex items-center gap-2">
           <RippleButton
@@ -335,7 +330,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
       {/* Compact Summary Bar */}
       <AppleSurface className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-violet-500/20 bg-violet-500/10 text-violet-600 dark:text-violet-400">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
             <Users className="h-3.5 w-3.5" />
           </div>
           <span className="text-xs font-medium text-[var(--text-primary)]">
@@ -357,7 +352,6 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
           </div>
           <span className="h-3 w-px bg-[var(--glass-hairline)]" />
           <div className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-violet-400" />
             <span className="text-[var(--text-muted)]">管理员</span>
             <NumberTicker
               value={counts.admin}
@@ -366,7 +360,6 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
           </div>
           <span className="h-3 w-px bg-[var(--glass-hairline)]" />
           <div className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
             <span className="text-[var(--text-muted)]">运维员</span>
             <NumberTicker
               value={counts.operator}
@@ -375,7 +368,6 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
           </div>
           <span className="h-3 w-px bg-[var(--glass-hairline)]" />
           <div className="inline-flex items-center gap-1.5">
-            <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
             <span className="text-[var(--text-muted)]">只读</span>
             <NumberTicker
               value={counts.viewer}
@@ -732,7 +724,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                   <span>保存中…</span>
                 </>
               ) : modalMode === "create" ? (
-                <span>确认创建</span>
+                <span>创建用户</span>
               ) : (
                 <span>保存更改</span>
               )}
@@ -774,7 +766,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
               disabled={deleting}
               onClick={() => void handleDeleteUser()}
             >
-              {deleting ? "删除中…" : "确认删除"}
+              {deleting ? "删除中…" : "删除用户"}
             </RippleButton>
           </DialogFooter>
         </DialogContent>
