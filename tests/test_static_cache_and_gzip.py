@@ -103,6 +103,7 @@ def test_static_assets_immutable_cache_html_no_cache_and_gzip(
         assert "immutable" not in missing_resp.headers.get("cache-control", "").lower()
 
         # 5. SPA entrypoints / and /index.html stay strictly no-cache + GZip compressed
+        #    and preserve Cache-Control: no-cache on conditional 304 Not Modified responses
         for entry_path in ("/", "/index.html"):
             html_resp = client.get(entry_path, headers={"Accept-Encoding": "gzip"})
             assert html_resp.status_code == 200
@@ -111,6 +112,17 @@ def test_static_assets_immutable_cache_html_no_cache_and_gzip(
             assert "immutable" not in cc
             assert html_resp.headers.get("content-encoding") == "gzip"
             assert "<title>MAS</title>" in html_resp.text
+
+            html_etag = html_resp.headers.get("etag")
+            assert html_etag
+            html_304 = client.get(
+                entry_path,
+                headers={"If-None-Match": html_etag, "Accept-Encoding": "gzip"},
+            )
+            assert html_304.status_code == 304
+            cc_304 = html_304.headers.get("cache-control", "").lower()
+            assert cc_304 == "no-cache"
+            assert "immutable" not in cc_304
 
         # 6. Sensitive auth & credential routes strictly keep no-store + Vary: Authorization, Cookie
         auth_me = client.get(

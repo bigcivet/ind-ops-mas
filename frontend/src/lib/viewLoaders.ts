@@ -74,28 +74,32 @@ export type PreloadableTabId =
   | "users"
   | "audit-logs";
 
+function triggerPreload(loader: () => Promise<unknown>): void {
+  void loader().catch(() => undefined);
+}
+
 export function preloadTabView(tabId: PreloadableTabId): void {
   switch (tabId) {
     case "monitor":
-      void loadDashboardView();
+      triggerPreload(loadDashboardView);
       break;
     case "approvals":
-      void loadApprovalsView();
+      triggerPreload(loadApprovalsView);
       break;
     case "assets":
-      void loadAssetIngestView();
+      triggerPreload(loadAssetIngestView);
       break;
     case "knowledge":
-      void loadKnowledgeView();
+      triggerPreload(loadKnowledgeView);
       break;
     case "mcp":
-      void loadMcpServersView();
+      triggerPreload(loadMcpServersView);
       break;
     case "users":
-      void loadUsersView();
+      triggerPreload(loadUsersView);
       break;
     case "audit-logs":
-      void loadAuditLogsView();
+      triggerPreload(loadAuditLogsView);
       break;
     case "home":
     default:
@@ -104,9 +108,9 @@ export function preloadTabView(tabId: PreloadableTabId): void {
 }
 
 export function preloadLlmConfigModal(): void {
-  void loadLlmConfigModal();
+  triggerPreload(loadLlmConfigModal);
 }
 
 export function preloadLoginView(): void {
-  void loadLoginView();
+  triggerPreload(loadLoginView);
 }

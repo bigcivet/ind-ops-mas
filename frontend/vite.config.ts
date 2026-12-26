@@ -11,6 +11,14 @@ const CHART_PACKAGES = [
   "eventemitter3",
   "es-toolkit",
   "react-is",
+  "@reduxjs/toolkit",
+  "immer",
+  "react-redux",
+  "redux",
+  "redux-thunk",
+  "reselect",
+  "tiny-invariant",
+  "use-sync-external-store",
 ];
 
 const MARKDOWN_PACKAGES = [
@@ -42,6 +50,12 @@ const MARKDOWN_PACKAGES = [
   "is-alphanumerical",
   "is-decimal",
   "is-hexadecimal",
+  "dequal",
+  "estree-util-is-identifier-name",
+  "@ungap/structured-clone",
+  "character-reference-invalid",
+  "debug",
+  "ms",
 ];
 
 function getNodeModulePackage(id: string): string | null {

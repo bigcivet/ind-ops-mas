@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from enum import Enum
@@ -130,15 +131,25 @@ class _FrontendStaticFiles(StaticFiles):
         super().__init__(directory=directory, html=html)
         self._assets_dir = (Path(directory).resolve() / "assets").resolve()
 
-    async def get_response(self, path: str, scope: Scope) -> Response:
-        response = await super().get_response(path, scope)
+    def file_response(
+        self,
+        full_path: str | os.PathLike[str],
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        response = super().file_response(
+            full_path,
+            stat_result,
+            scope,
+            status_code=status_code,
+        )
         if response.status_code in (200, 206, 304):
-            full_path, _ = self.lookup_path(path)
             resolved = Path(full_path).resolve()
             content_type = response.headers.get("content-type", "").lower()
             if resolved.is_relative_to(self._assets_dir):
                 response.headers["Cache-Control"] = _FRONTEND_IMMUTABLE_CACHE_CONTROL
-            elif content_type.startswith("text/html") or resolved.name == "index.html":
+            elif resolved.name == "index.html" or content_type.startswith("text/html"):
                 response.headers["Cache-Control"] = _FRONTEND_HTML_CACHE_CONTROL
         return response
 
