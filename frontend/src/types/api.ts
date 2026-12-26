@@ -11,7 +11,10 @@ export type DeviceStatus =
   | "maintenance"
   | "offline";
 
-export type DeviceProtocol = "mqtt" | "http";
+export type DeviceProtocol = "mqtt" | "http" | "http_pull";
+export type MqttBrokerMode = "platform" | "custom";
+export type ExternalMqttConnectionState = "idle" | "connecting" | "connected" | "error";
+export type PublicEndpointSource = "custom" | "env" | "default";
 export type UserRole = "admin" | "operator" | "viewer";
 
 export type AlertSeverity = "info" | "warning" | "critical";
@@ -110,6 +113,22 @@ export interface DeviceItem {
   status: DeviceStatus;
   protocol: DeviceProtocol;
   mqtt_topic?: string | null;
+  mqtt_broker_mode?: MqttBrokerMode;
+  mqtt_broker_host?: string | null;
+  mqtt_broker_port?: number | null;
+  mqtt_use_tls?: boolean;
+  mqtt_username?: string | null;
+  has_mqtt_password?: boolean;
+  external_mqtt_status?: ExternalMqttConnectionState | null;
+  external_mqtt_error?: string | null;
+  http_pull_url?: string | null;
+  http_pull_interval_sec?: number;
+  http_pull_headers?: Record<string, string>;
+  http_pull_last_at?: string | null;
+  http_pull_last_status_code?: number | null;
+  http_pull_last_latency_ms?: number | null;
+  http_pull_last_ok?: boolean | null;
+  http_pull_last_error?: string | null;
   simulator_enabled: boolean;
   temp_threshold: number;
   vibration_threshold: number;
@@ -573,6 +592,15 @@ export interface DeviceCreateRequest {
   protocol: DeviceProtocol;
   simulator_enabled: boolean;
   mqtt_topic?: string | null;
+  mqtt_broker_mode?: MqttBrokerMode;
+  mqtt_broker_host?: string | null;
+  mqtt_broker_port?: number | null;
+  mqtt_use_tls?: boolean;
+  mqtt_username?: string | null;
+  mqtt_password?: string | null;
+  http_pull_url?: string | null;
+  http_pull_interval_sec?: number;
+  http_pull_headers?: Record<string, string> | null;
   temp_threshold?: number | null;
   vibration_threshold?: number | null;
   current_threshold?: number | null;
@@ -588,6 +616,16 @@ export interface DeviceUpdateRequest {
   protocol?: DeviceProtocol | null;
   simulator_enabled?: boolean | null;
   mqtt_topic?: string | null;
+  mqtt_broker_mode?: MqttBrokerMode | null;
+  mqtt_broker_host?: string | null;
+  mqtt_broker_port?: number | null;
+  mqtt_use_tls?: boolean | null;
+  mqtt_username?: string | null;
+  mqtt_password?: string | null;
+  clear_mqtt_password?: boolean;
+  http_pull_url?: string | null;
+  http_pull_interval_sec?: number | null;
+  http_pull_headers?: Record<string, string> | null;
   temp_threshold?: number | null;
   vibration_threshold?: number | null;
   current_threshold?: number | null;
@@ -604,6 +642,21 @@ export interface DeviceConnectionResponse {
   mqtt_host: string;
   mqtt_port: number;
   mqtt_topic: string;
+  mqtt_broker_mode: MqttBrokerMode;
+  mqtt_use_tls: boolean;
+  mqtt_username?: string | null;
+  has_mqtt_password: boolean;
+  external_mqtt_status?: ExternalMqttConnectionState | null;
+  external_mqtt_error?: string | null;
+  http_pull_url?: string | null;
+  http_pull_interval_sec: number;
+  http_pull_headers: Record<string, string>;
+  http_pull_last_at?: string | null;
+  http_pull_last_status_code?: number | null;
+  http_pull_last_latency_ms?: number | null;
+  http_pull_last_ok?: boolean | null;
+  http_pull_last_error?: string | null;
+  public_endpoints_source: PublicEndpointSource;
   curl_example: string;
   python_http_example: string;
   mqtt_example: string;
@@ -661,8 +714,48 @@ export interface IngestStatusResponse {
   active_simulated_devices: number;
   mqtt_devices: number;
   http_devices: number;
+  http_pull_devices?: number;
+  custom_mqtt_devices?: number;
+  external_mqtt_connected?: number;
   last_mqtt_ingest_at?: string | null;
   last_http_ingest_at?: string | null;
+}
+
+export interface PublicIngestEndpointsResponse {
+  public_http_base_url: string | null;
+  public_mqtt_host: string | null;
+  public_mqtt_port: number | null;
+  public_mqtt_use_tls: boolean;
+  effective_http_base_url: string;
+  effective_mqtt_host: string;
+  effective_mqtt_port: number;
+  effective_mqtt_use_tls: boolean;
+  source: PublicEndpointSource;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PublicIngestEndpointsUpdateRequest {
+  public_http_base_url?: string | null;
+  public_mqtt_host?: string | null;
+  public_mqtt_port?: number | null;
+  public_mqtt_use_tls: boolean;
+}
+
+export interface HttpPullNowResponse {
+  ok: boolean;
+  device_id: string;
+  status_code?: number | null;
+  latency_ms: number;
+  pulled_at: string;
+  telemetry_record_id?: number | null;
+  health_score?: number | null;
+  is_anomaly?: boolean | null;
+  alerts_created: string[];
+  alerts_updated: string[];
+  device_status: DeviceStatus;
+  error?: string | null;
+  truncated: boolean;
 }
 
 // ---------------------------------------------------------------------------

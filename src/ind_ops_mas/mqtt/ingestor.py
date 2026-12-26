@@ -487,6 +487,17 @@ class MqttTelemetryIngestor:
     ) -> tuple[dict[str, Any], set[str] | None]:
         """Normalize external MQTT telemetry JSON and extract sanitized ``extra`` metrics."""
         data = dict(raw)
+        if (
+            isinstance(data.get("data"), Mapping)
+            and not any(k in data and data[k] is not None for k in BUILTIN_METRIC_KEYS)
+        ):
+            inner = dict(data["data"])
+            if "ts" not in inner and "timestamp" not in inner:
+                if "ts" in data:
+                    inner["ts"] = data["ts"]
+                elif "timestamp" in data:
+                    inner["timestamp"] = data["timestamp"]
+            data = inner
         if "timestamp" in data and "ts" not in data:
             data["ts"] = data.pop("timestamp")
         else:
@@ -524,6 +535,73 @@ class MqttTelemetryIngestor:
             evaluated_core = provided_core
 
         return data, evaluated_core
+
+    def ingest_for_device(
+        self,
+        session: Session,
+        device: Device,
+        *,
+        channel: MqttChannel,
+        payload: str | bytes | Mapping[str, Any],
+        allow_cross_protocol: bool = False,
+    ) -> MqttIngestResult:
+        """Ingest a telemetry or status frame directly for a known registered device.
+
+        Used by custom external MQTT broker subscribers whose topics may follow
+        arbitrary external naming conventions.
+        """
+        if channel == MqttChannel.TELEMETRY:
+            decoded = _decode_raw_payload(payload)
+            normalized, evaluated_core = self._normalize_telemetry_dict(
+                decoded,
+                session=session,
+                topic_line_id=device.line_id,
+                topic_device_id=device.device_id,
+            )
+            normalized["device_id"] = device.device_id
+            normalized["line_id"] = device.line_id
+            model = TelemetryPayload.model_validate(normalized)
+            return self._ingest_telemetry(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+                evaluated_core_metrics=evaluated_core,
+            )
+
+        if channel == MqttChannel.STATUS:
+            if isinstance(payload, bytes):
+                raw_text = payload.decode("utf-8").strip()
+            elif isinstance(payload, str):
+                raw_text = payload.strip()
+            else:
+                raw_text = ""
+
+            if isinstance(payload, Mapping):
+                status_dict = dict(payload)
+            else:
+                try:
+                    status_dict = _decode_raw_payload(raw_text)
+                except (ValueError, TypeError):
+                    # Support bare string payloads like "online" / "offline" / "running"
+                    status_dict = {"status": raw_text.lower()}
+
+            raw_status = str(status_dict.get("status", "")).strip().lower()
+            if raw_status == "online":
+                status_dict["status"] = DeviceStatus.RUNNING.value
+            status_dict["device_id"] = device.device_id
+            status_dict["line_id"] = device.line_id
+            if "timestamp" in status_dict and "ts" not in status_dict:
+                status_dict["ts"] = status_dict.pop("timestamp")
+            else:
+                status_dict.pop("timestamp", None)
+            model = DeviceStatusPayload.model_validate(status_dict)
+            return self._ingest_status(
+                session,
+                model,
+                allow_cross_protocol=allow_cross_protocol,
+            )
+
+        raise ValueError(f"Unsupported channel for device-bound ingest: {channel}")
 
     def ingest_http_telemetry(
         self,
@@ -733,15 +811,17 @@ class MqttTelemetryIngestor:
 
     @staticmethod
     def _enforce_mqtt_protocol(device: Device, *, channel: MqttChannel) -> None:
-        if (device.protocol or "mqtt").strip().lower() == "http":
+        proto = (device.protocol or "mqtt").strip().lower()
+        if proto != "mqtt":
             logger.warning(
-                "Rejected MQTT %s message for HTTP-only device %r (cross-protocol isolation).",
+                "Rejected MQTT %s message for non-MQTT device %r (protocol=%r, cross-protocol isolation).",
                 channel.value,
                 device.device_id,
+                proto,
             )
             raise PermissionError(
-                f"Device {device.device_id!r} is configured for HTTP ingestion "
-                f"(protocol='http') and rejects unauthenticated MQTT {channel.value} writes."
+                f"Device {device.device_id!r} is configured for protocol={proto!r} "
+                f"and rejects unauthenticated MQTT {channel.value} writes."
             )
 
     def _ingest_telemetry(

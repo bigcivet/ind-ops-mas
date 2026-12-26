@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Path, Query, Request
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from ind_ops_mas import __version__
 from ind_ops_mas.api.auth import resolve_auth_context
+from ind_ops_mas.api.extended_routes import device_to_item
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.agents import (
     AgentStepTrace,
@@ -31,9 +32,7 @@ from ind_ops_mas.contracts.api import (
     ApprovalDecisionResponse,
     ApprovalItem,
     ApprovalListResponse,
-    DeviceItem,
     DeviceListResponse,
-    DeviceProtocol,
     DeviceTelemetryResponse,
     HealthResponse,
     McpServerListResponse,
@@ -219,25 +218,10 @@ def list_devices(
             latest_scores = {row.device_id: float(row.health_score) for row in score_rows}
 
         items = [
-            DeviceItem(
-                device_id=dev.device_id,
-                name=dev.name,
-                line_id=dev.line_id,
-                device_type=dev.device_type,
-                status=DeviceStatus(dev.status),
-                protocol=cast(
-                    DeviceProtocol,
-                    "http" if (dev.protocol or "").lower() == "http" else "mqtt",
-                ),
-                mqtt_topic=dev.mqtt_topic or f"factory/{dev.line_id}/{dev.device_id}/telemetry",
-                simulator_enabled=bool(dev.simulator_enabled),
-                temp_threshold=dev.temp_threshold,
-                vibration_threshold=dev.vibration_threshold,
-                current_threshold=dev.current_threshold,
-                rpm_min_threshold=dev.rpm_min_threshold,
-                rpm_max_threshold=dev.rpm_max_threshold,
+            device_to_item(
+                dev,
+                runtime=runtime,
                 latest_health_score=latest_scores.get(dev.device_id),
-                updated_at=dev.updated_at,
             )
             for dev in devices
         ]

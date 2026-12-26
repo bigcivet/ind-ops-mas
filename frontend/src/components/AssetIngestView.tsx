@@ -11,9 +11,11 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Download,
   Eye,
   EyeOff,
   Factory,
+  Globe,
   KeyRound,
   Loader2,
   Lock,
@@ -24,6 +26,8 @@ import {
   RotateCw,
   Search,
   Send,
+  Server,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Wifi,
@@ -52,9 +56,13 @@ import type {
   DeviceItem,
   DeviceProtocol,
   DeviceStatus,
+  ExternalMqttConnectionState,
+  HttpPullNowResponse,
   HttpTelemetryIngestResponse,
   IngestStatusResponse,
+  MqttBrokerMode,
   ProductionLineItem,
+  PublicIngestEndpointsResponse,
   UserRole,
 } from "../types/api";
 import { AppleSurface } from "./fx/AppleSurface";
@@ -107,6 +115,22 @@ const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
   offline: { label: "离线", dot: "bg-zinc-500/75" },
 };
 
+const EXTERNAL_MQTT_STATUS_META: Record<
+  ExternalMqttConnectionState,
+  { label: string; badge: "ok" | "info" | "warn" | "neutral" }
+> = {
+  connected: { label: "外部已连", badge: "ok" },
+  connecting: { label: "连接中", badge: "info" },
+  error: { label: "连接异常", badge: "warn" },
+  idle: { label: "待连接", badge: "neutral" },
+};
+
+function formatProtocolBadge(protocol: DeviceProtocol): string {
+  if (protocol === "http_pull") return "HTTP PULL";
+  if (protocol === "http") return "HTTP PUSH";
+  return "MQTT";
+}
+
 function getOwn<T>(map: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
 }
@@ -130,8 +154,11 @@ export function AssetIngestView({
   const canWrite = userRole === "admin" || userRole === "operator";
   const canDelete = userRole === "admin";
   const canEditThresholds = userRole === "admin";
+  const canEditPublicEndpoints = userRole === "admin";
 
   const [ingestStatus, setIngestStatus] = useState<IngestStatusResponse | null>(null);
+  const [publicEndpoints, setPublicEndpoints] =
+    useState<PublicIngestEndpointsResponse | null>(null);
   const [lines, setLines] = useState<ProductionLineItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -168,12 +195,37 @@ export function AssetIngestView({
   const [devSimInput, setDevSimInput] = useState<boolean>(false);
   const [devAdvancedOpen, setDevAdvancedOpen] = useState<boolean>(false);
   const [devTopicInput, setDevTopicInput] = useState<string>("");
+  const [devBrokerModeInput, setDevBrokerModeInput] = useState<MqttBrokerMode>("platform");
+  const [devBrokerHostInput, setDevBrokerHostInput] = useState<string>("");
+  const [devBrokerPortInput, setDevBrokerPortInput] = useState<string>("1883");
+  const [devBrokerTlsInput, setDevBrokerTlsInput] = useState<boolean>(false);
+  const [devBrokerUserInput, setDevBrokerUserInput] = useState<string>("");
+  const [devBrokerPassInput, setDevBrokerPassInput] = useState<string>("");
+  const [devClearBrokerPass, setDevClearBrokerPass] = useState<boolean>(false);
+  const [devHasExistingBrokerPass, setDevHasExistingBrokerPass] = useState<boolean>(false);
+  const [devPullUrlInput, setDevPullUrlInput] = useState<string>("");
+  const [devPullIntervalInput, setDevPullIntervalInput] = useState<string>("5");
+  const [devPullHeaders, setDevPullHeaders] = useState<
+    Array<{ id: number; key: string; value: string }>
+  >([]);
   const [devTempInput, setDevTempInput] = useState<string>("");
   const [devVibInput, setDevVibInput] = useState<string>("");
   const [devCurrInput, setDevCurrInput] = useState<string>("");
   const [devRpmMinInput, setDevRpmMinInput] = useState<string>("");
   const [devRpmMaxInput, setDevRpmMaxInput] = useState<string>("");
   const [savingDevice, setSavingDevice] = useState<boolean>(false);
+
+  // Platform Public Endpoints Settings Dialog State
+  const [publicEndpointsModalOpen, setPublicEndpointsModalOpen] = useState<boolean>(false);
+  const [pubHttpBaseInput, setPubHttpBaseInput] = useState<string>("");
+  const [pubMqttHostInput, setPubMqttHostInput] = useState<string>("");
+  const [pubMqttPortInput, setPubMqttPortInput] = useState<string>("");
+  const [pubMqttTlsInput, setPubMqttTlsInput] = useState<boolean>(false);
+  const [savingPublicEndpoints, setSavingPublicEndpoints] = useState<boolean>(false);
+
+  // On-demand HTTP Pull-Now state
+  const [pullingDeviceIds, setPullingDeviceIds] = useState<Record<string, boolean>>({});
+  const [connPullReceipt, setConnPullReceipt] = useState<HttpPullNowResponse | null>(null);
 
   // Recently created device highlight banner (1-click open connection modal)
   const [justCreatedConn, setJustCreatedConn] = useState<{
@@ -216,12 +268,14 @@ export function AssetIngestView({
   } | null>(null);
 
   const extraRowSeqRef = useRef<number>(1);
+  const pullHeaderSeqRef = useRef<number>(1);
   const handledMetricsSeqRef = useRef<number>(0);
 
   const mountedRef = useRef<boolean>(true);
   const canWriteRef = useRef<boolean>(canWrite);
   const canDeleteRef = useRef<boolean>(canDelete);
   const canEditThresholdsRef = useRef<boolean>(canEditThresholds);
+  const canEditPublicEndpointsRef = useRef<boolean>(canEditPublicEndpoints);
   const loadAbortRef = useRef<AbortController | null>(null);
   const connAbortRef = useRef<AbortController | null>(null);
   const connActiveDeviceIdRef = useRef<string | null>(null);
@@ -231,7 +285,8 @@ export function AssetIngestView({
     canWriteRef.current = canWrite;
     canDeleteRef.current = canDelete;
     canEditThresholdsRef.current = canEditThresholds;
-  }, [canDelete, canEditThresholds, canWrite]);
+    canEditPublicEndpointsRef.current = canEditPublicEndpoints;
+  }, [canDelete, canEditPublicEndpoints, canEditThresholds, canWrite]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -285,15 +340,17 @@ export function AssetIngestView({
     else setLoading(true);
     setErrorMsg(null);
     try {
-      const [statusRes, linesRes, devRes] = await Promise.all([
+      const [statusRes, linesRes, devRes, pubRes] = await Promise.all([
         apiClient.getIngestStatus({ signal: controller.signal }),
         apiClient.listLines({ signal: controller.signal }),
         apiClient.listDevices({ signal: controller.signal }),
+        apiClient.getPublicIngestEndpoints({ signal: controller.signal }).catch(() => null),
       ]);
       if (controller.signal.aborted) return;
       setIngestStatus(statusRes);
       setLines(linesRes.lines);
       setDevices(devRes.devices);
+      if (pubRes) setPublicEndpoints(pubRes);
       if (manual) {
         toast.success(
           `已同步 ${linesRes.lines.length} 条产线与 ${devRes.devices.length} 台设备`,
@@ -608,7 +665,150 @@ export function AssetIngestView({
     }
   };
 
+  // --- Platform Public Ingest Endpoints ---
+  const openPublicEndpointsModal = () => {
+    setPubHttpBaseInput(publicEndpoints?.public_http_base_url ?? "");
+    setPubMqttHostInput(publicEndpoints?.public_mqtt_host ?? "");
+    setPubMqttPortInput(
+      publicEndpoints?.public_mqtt_port !== null &&
+        publicEndpoints?.public_mqtt_port !== undefined
+        ? String(publicEndpoints.public_mqtt_port)
+        : "",
+    );
+    setPubMqttTlsInput(Boolean(publicEndpoints?.public_mqtt_use_tls));
+    setPublicEndpointsModalOpen(true);
+  };
+
+  const handleSavePublicEndpoints = async () => {
+    if (!canEditPublicEndpointsRef.current || savingPublicEndpoints) return;
+    const rawHttp = pubHttpBaseInput.trim();
+    const rawMqttHost = pubMqttHostInput.trim();
+    const rawMqttPort = pubMqttPortInput.trim();
+
+    if (rawHttp && !/^https?:\/\//i.test(rawHttp)) {
+      toast.warning("对外 HTTP 接入基址必须以 http:// 或 https:// 开头。");
+      return;
+    }
+
+    let parsedPort: number | null = null;
+    if (rawMqttPort) {
+      const portNum = Number(rawMqttPort);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        toast.warning("公网 MQTT 端口必须为 1–65535 之间的整数。");
+        return;
+      }
+      parsedPort = portNum;
+    }
+
+    setSavingPublicEndpoints(true);
+    try {
+      const updated = await apiClient.updatePublicIngestEndpoints({
+        public_http_base_url: rawHttp || null,
+        public_mqtt_host: rawMqttHost || null,
+        public_mqtt_port: parsedPort,
+        public_mqtt_use_tls: pubMqttTlsInput,
+      });
+      if (!mountedRef.current) return;
+      setPublicEndpoints(updated);
+      setPublicEndpointsModalOpen(false);
+      // Refresh cached connection banner if any
+      if (justCreatedConn) {
+        apiClient
+          .getDeviceConnection(justCreatedConn.device.device_id)
+          .then((fresh) => {
+            if (mountedRef.current) {
+              setJustCreatedConn((prev) =>
+                prev && prev.device.device_id === fresh.device_id
+                  ? { ...prev, connection: fresh }
+                  : prev,
+              );
+            }
+          })
+          .catch(() => {});
+      }
+      toast.success("已保存平台公网接入地址配置", {
+        description: `HTTP: ${updated.effective_http_base_url} · MQTT: ${updated.effective_mqtt_host}:${updated.effective_mqtt_port}`,
+      });
+      await loadAll(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("保存平台公网接入地址失败");
+      }
+    } finally {
+      if (mountedRef.current) setSavingPublicEndpoints(false);
+    }
+  };
+
+  // --- On-Demand HTTP Pull-Now ---
+  const handlePullDeviceNow = async (device: DeviceItem, fromConnModal = false) => {
+    if (!canWriteRef.current || pullingDeviceIds[device.device_id]) return;
+    setPullingDeviceIds((prev) => ({ ...prev, [device.device_id]: true }));
+    try {
+      const res = await apiClient.pullDeviceNow(device.device_id);
+      if (!mountedRef.current) return;
+      if (fromConnModal) {
+        setConnPullReceipt(res);
+      }
+      if (res.ok) {
+        toast.success(
+          `HTTP Pull 拉取成功 · ${device.device_id}（HTTP ${res.status_code ?? 200} · ${res.latency_ms.toFixed(0)}ms）`,
+          {
+            description:
+              res.health_score !== null && res.health_score !== undefined
+                ? `健康分 ${res.health_score.toFixed(1)} · 状态 ${res.device_status}`
+                : undefined,
+          },
+        );
+      } else {
+        toast.error(`HTTP Pull 拉取失败 · ${device.device_id}`, {
+          description: res.error || "目标接口返回异常",
+        });
+      }
+      await loadAll(false);
+      if (fromConnModal && connActiveDeviceIdRef.current === device.device_id) {
+        const fresh = await apiClient.getDeviceConnection(device.device_id);
+        if (mountedRef.current && connActiveDeviceIdRef.current === device.device_id) {
+          setConnData(fresh);
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiClientError) {
+        toast.error(`[${err.errorCode}] ${err.message}`);
+      } else {
+        toast.error("执行 HTTP Pull 立即拉取失败");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPullingDeviceIds((prev) => {
+          const next = { ...prev };
+          delete next[device.device_id];
+          return next;
+        });
+      }
+    }
+  };
+
   // --- Create / Edit Device ---
+  const handleAddPullHeader = () => {
+    const nextId = pullHeaderSeqRef.current;
+    pullHeaderSeqRef.current += 1;
+    setDevPullHeaders((prev) => [...prev, { id: nextId, key: "", value: "" }]);
+  };
+
+  const handleUpdatePullHeader = (id: number, field: "key" | "value", val: string) => {
+    setDevPullHeaders((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: val } : row)),
+    );
+  };
+
+  const handleRemovePullHeader = (id: number) => {
+    setDevPullHeaders((prev) => prev.filter((row) => row.id !== id));
+  };
+
   const openCreateDeviceModal = (preferredLineId?: string) => {
     if (!canWriteRef.current) return;
     setEditingDevice(null);
@@ -626,6 +826,17 @@ export function AssetIngestView({
     setDevSimInput(false);
     setDevAdvancedOpen(false);
     setDevTopicInput("");
+    setDevBrokerModeInput("platform");
+    setDevBrokerHostInput("");
+    setDevBrokerPortInput("1883");
+    setDevBrokerTlsInput(false);
+    setDevBrokerUserInput("");
+    setDevBrokerPassInput("");
+    setDevClearBrokerPass(false);
+    setDevHasExistingBrokerPass(false);
+    setDevPullUrlInput("");
+    setDevPullIntervalInput("5");
+    setDevPullHeaders([]);
     setDevTempInput("");
     setDevVibInput("");
     setDevCurrInput("");
@@ -642,9 +853,32 @@ export function AssetIngestView({
     setDevTypeInput(dev.device_type);
     setDevLineInput(dev.line_id);
     setDevProtocolInput(dev.protocol);
-    setDevSimInput(dev.simulator_enabled);
+    setDevSimInput(dev.protocol === "http_pull" ? false : dev.simulator_enabled);
     setDevAdvancedOpen(false);
     setDevTopicInput(dev.mqtt_topic ?? "");
+    setDevBrokerModeInput(dev.mqtt_broker_mode ?? "platform");
+    setDevBrokerHostInput(dev.mqtt_broker_host ?? "");
+    setDevBrokerPortInput(
+      dev.mqtt_broker_port !== null && dev.mqtt_broker_port !== undefined
+        ? String(dev.mqtt_broker_port)
+        : dev.mqtt_use_tls
+          ? "8883"
+          : "1883",
+    );
+    setDevBrokerTlsInput(Boolean(dev.mqtt_use_tls));
+    setDevBrokerUserInput(dev.mqtt_username ?? "");
+    setDevBrokerPassInput("");
+    setDevClearBrokerPass(false);
+    setDevHasExistingBrokerPass(Boolean(dev.has_mqtt_password));
+    setDevPullUrlInput(dev.http_pull_url ?? "");
+    setDevPullIntervalInput(String(dev.http_pull_interval_sec ?? 5));
+    const existingHeaders = dev.http_pull_headers ?? {};
+    const headerRows = Object.entries(existingHeaders).map(([key, value]) => {
+      const id = pullHeaderSeqRef.current;
+      pullHeaderSeqRef.current += 1;
+      return { id, key, value };
+    });
+    setDevPullHeaders(headerRows);
     setDevTempInput(String(dev.temp_threshold));
     setDevVibInput(String(dev.vibration_threshold));
     setDevCurrInput(String(dev.current_threshold));
@@ -698,6 +932,60 @@ export function AssetIngestView({
       }
     }
 
+    // Protocol-specific validation
+    let mqttBrokerPortVal: number | null = null;
+    const cleanBrokerHost = devBrokerHostInput.trim();
+    const cleanBrokerUser = devBrokerUserInput.trim();
+    const rawBrokerPass = devBrokerPassInput;
+
+    if (devProtocolInput === "mqtt" && devBrokerModeInput === "custom") {
+      if (!cleanBrokerHost) {
+        toast.warning("自定义外部 MQTT Broker 模式必须填写 Broker 主机地址。");
+        return;
+      }
+      const rawPort = devBrokerPortInput.trim();
+      if (rawPort) {
+        const parsedPort = Number(rawPort);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          toast.warning("外部 MQTT Broker 端口必须为 1–65535 之间的整数。");
+          return;
+        }
+        mqttBrokerPortVal = parsedPort;
+      } else {
+        mqttBrokerPortVal = devBrokerTlsInput ? 8883 : 1883;
+      }
+    }
+
+    const cleanPullUrl = devPullUrlInput.trim();
+    let pullIntervalVal = 5;
+    const pullHeadersObj: Record<string, string> = {};
+    if (devProtocolInput === "http_pull") {
+      if (!cleanPullUrl || !/^https?:\/\//i.test(cleanPullUrl)) {
+        toast.warning("HTTP Pull 模式必须填写以 http:// 或 https:// 开头的目标接口 URL。");
+        return;
+      }
+      const parsedInterval = Number(devPullIntervalInput.trim() || "5");
+      if (
+        !Number.isInteger(parsedInterval) ||
+        parsedInterval < 2 ||
+        parsedInterval > 3600
+      ) {
+        toast.warning("HTTP Pull 拉取周期必须为 2–3600 秒之间的整数。");
+        return;
+      }
+      pullIntervalVal = parsedInterval;
+      for (const row of devPullHeaders) {
+        const k = row.key.trim();
+        const v = row.value.trim();
+        if (!k && !v) continue;
+        if (!k || !v) {
+          toast.warning("自定义 HTTP 请求头的键名和值均不能为空。");
+          return;
+        }
+        pullHeadersObj[k] = v;
+      }
+    }
+
     let tempVal: number | null = null;
     let vibVal: number | null = null;
     let currVal: number | null = null;
@@ -726,6 +1014,8 @@ export function AssetIngestView({
       }
     }
 
+    const effSimEnabled = devProtocolInput === "http_pull" ? false : devSimInput;
+
     setSavingDevice(true);
     try {
       if (deviceModalMode === "create") {
@@ -735,8 +1025,29 @@ export function AssetIngestView({
           device_type: cleanType,
           line_id: cleanLine,
           protocol: devProtocolInput,
-          simulator_enabled: devSimInput,
+          simulator_enabled: effSimEnabled,
           mqtt_topic: cleanTopic || null,
+          ...(devProtocolInput === "mqtt"
+            ? {
+                mqtt_broker_mode: devBrokerModeInput,
+                ...(devBrokerModeInput === "custom"
+                  ? {
+                      mqtt_broker_host: cleanBrokerHost,
+                      mqtt_broker_port: mqttBrokerPortVal,
+                      mqtt_use_tls: devBrokerTlsInput,
+                      mqtt_username: cleanBrokerUser || null,
+                      mqtt_password: rawBrokerPass || null,
+                    }
+                  : {}),
+              }
+            : {}),
+          ...(devProtocolInput === "http_pull"
+            ? {
+                http_pull_url: cleanPullUrl,
+                http_pull_interval_sec: pullIntervalVal,
+                http_pull_headers: pullHeadersObj,
+              }
+            : {}),
           ...(allowThresholds
             ? {
                 temp_threshold: tempVal,
@@ -751,7 +1062,12 @@ export function AssetIngestView({
         setDeviceModalMode(null);
         setJustCreatedConn({ device: res.device, connection: res.connection });
         toast.success(`设备 ${res.device.device_id} 已注册接入`, {
-          description: "已自动签发专属 X-Device-Token，可立即打开接入凭证测试发数。",
+          description:
+            res.device.protocol === "http_pull"
+              ? `已启动 HTTP Pull 主动拉取（每 ${res.device.http_pull_interval_sec ?? 5}s），可立即手动拉取测试。`
+              : res.device.protocol === "mqtt" && res.device.mqtt_broker_mode === "custom"
+                ? `已配置自定义外部 MQTT Broker（${res.device.mqtt_broker_host}:${res.device.mqtt_broker_port}），后台正在建立订阅。`
+                : "已自动签发专属 X-Device-Token，可立即打开接入凭证测试发数。",
         });
         await loadAll(false);
       } else if (editingDevice) {
@@ -762,8 +1078,33 @@ export function AssetIngestView({
           device_type: cleanType,
           line_id: cleanLine,
           protocol: devProtocolInput,
-          simulator_enabled: devSimInput,
+          simulator_enabled: effSimEnabled,
           ...(topicChanged && cleanTopic ? { mqtt_topic: cleanTopic } : {}),
+          ...(devProtocolInput === "mqtt"
+            ? {
+                mqtt_broker_mode: devBrokerModeInput,
+                ...(devBrokerModeInput === "custom"
+                  ? {
+                      mqtt_broker_host: cleanBrokerHost,
+                      mqtt_broker_port: mqttBrokerPortVal,
+                      mqtt_use_tls: devBrokerTlsInput,
+                      mqtt_username: cleanBrokerUser || null,
+                      ...(devClearBrokerPass
+                        ? { clear_mqtt_password: true }
+                        : rawBrokerPass
+                          ? { mqtt_password: rawBrokerPass }
+                          : {}),
+                    }
+                  : {}),
+              }
+            : {}),
+          ...(devProtocolInput === "http_pull"
+            ? {
+                http_pull_url: cleanPullUrl,
+                http_pull_interval_sec: pullIntervalVal,
+                http_pull_headers: pullHeadersObj,
+              }
+            : {}),
           ...(allowThresholds
             ? {
                 temp_threshold: tempVal ?? undefined,
@@ -838,6 +1179,7 @@ export function AssetIngestView({
     setConnDeviceName(device.name);
     setShowToken(false);
     setTestReceipt(null);
+    setConnPullReceipt(null);
     setTestError(null);
     setSnippetTab(device.protocol === "mqtt" ? "mqtt" : "curl");
     setTestTemp("68.5");
@@ -1138,10 +1480,41 @@ export function AssetIngestView({
             <Badge variant={ingestStatus?.live_stream_running ? "info" : "neutral"}>
               {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
             </Badge>
+            {(ingestStatus?.custom_mqtt_devices ?? 0) > 0 && (
+              <Badge
+                variant={
+                  (ingestStatus?.external_mqtt_connected ?? 0) > 0 ? "ok" : "warn"
+                }
+              >
+                外部 Broker {ingestStatus?.external_mqtt_connected ?? 0}/
+                {ingestStatus?.custom_mqtt_devices ?? 0}
+              </Badge>
+            )}
           </div>
-          <span className="hidden md:inline text-[11px] text-[var(--text-muted)]">
-            内置协议模拟与外部真实硬件共享同一 MQTT / HTTP 入库管道
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {publicEndpoints && (
+              <span
+                data-public-endpoints-summary="true"
+                title={`HTTP: ${publicEndpoints.effective_http_base_url} · MQTT: ${publicEndpoints.effective_mqtt_host}:${publicEndpoints.effective_mqtt_port}`}
+                className="hidden xl:inline-flex max-w-[300px] items-center gap-1.5 truncate rounded-full border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+              >
+                <Globe className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                <span className="truncate">{publicEndpoints.effective_http_base_url}</span>
+              </span>
+            )}
+            <button
+              type="button"
+              data-public-endpoints-btn="true"
+              onClick={openPublicEndpointsModal}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            >
+              <Globe className="h-3 w-3" />
+              <span>公网接入地址</span>
+              {publicEndpoints?.source === "custom" && (
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              )}
+            </button>
+          </div>
         </div>
 
         {loading && !ingestStatus ? (
@@ -1183,7 +1556,7 @@ export function AssetIngestView({
                   <NumberTicker value={ingestStatus?.http_messages_ingested ?? 0} />
                 </span>
                 <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                  {ingestStatus?.http_devices ?? 0} 台设备
+                  {ingestStatus?.http_devices ?? 0} Push · {ingestStatus?.http_pull_devices ?? 0} Pull
                 </span>
               </div>
             </div>
@@ -1641,7 +2014,8 @@ export function AssetIngestView({
                   [
                     { id: "all", label: "全部协议" },
                     { id: "mqtt", label: "MQTT" },
-                    { id: "http", label: "HTTP" },
+                    { id: "http", label: "HTTP Push" },
+                    { id: "http_pull", label: "HTTP Pull" },
                   ] as const
                 ).map((opt) => {
                   const active = protocolFilter === opt.id;
@@ -1799,6 +2173,13 @@ export function AssetIngestView({
                 {paginatedDevices.items.map((dev, idx) => {
                   const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                   const isHttp = dev.protocol === "http";
+                  const isHttpPull = dev.protocol === "http_pull";
+                  const isCustomMqtt =
+                    dev.protocol === "mqtt" && dev.mqtt_broker_mode === "custom";
+                  const extMqttMeta = dev.external_mqtt_status
+                    ? EXTERNAL_MQTT_STATUS_META[dev.external_mqtt_status]
+                    : null;
+                  const isPulling = Boolean(pullingDeviceIds[dev.device_id]);
                   return (
                     <motion.div
                       key={dev.device_id}
@@ -1826,25 +2207,48 @@ export function AssetIngestView({
                               {dev.name}
                             </span>
                             <span
+                              data-device-protocol-badge={dev.protocol}
                               className={cn(
                                 "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium uppercase leading-none",
-                                isHttp
-                                  ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                                  : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                                isHttpPull
+                                  ? "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
+                                  : isHttp
+                                    ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                    : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
                               )}
                             >
-                              {dev.protocol}
+                              {formatProtocolBadge(dev.protocol)}
                             </span>
-                            <span
-                              className={cn(
-                                "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
-                                dev.simulator_enabled
-                                  ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
-                                  : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-                              )}
-                            >
-                              {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
-                            </span>
+                            {isCustomMqtt && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/20 bg-sky-500/8 px-2 py-0.5 text-[10px] font-medium leading-none text-sky-700 dark:text-sky-300">
+                                <Server className="h-2.5 w-2.5" />
+                                <span>外部 Broker</span>
+                              </span>
+                            )}
+                            {isCustomMqtt && extMqttMeta && (
+                              <Badge
+                                variant={extMqttMeta.badge}
+                                title={dev.external_mqtt_error || undefined}
+                              >
+                                {extMqttMeta.label}
+                              </Badge>
+                            )}
+                            {isHttpPull ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-teal-500/20 bg-teal-500/8 px-2 py-0.5 font-mono text-[10px] font-medium leading-none text-teal-700 dark:text-teal-300">
+                                每 {dev.http_pull_interval_sec ?? 5}s 主动拉取
+                              </span>
+                            ) : (
+                              <span
+                                className={cn(
+                                  "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
+                                  dev.simulator_enabled
+                                    ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
+                                    : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                                )}
+                              >
+                                {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-[var(--text-muted)]">
                             <span>{dev.device_id}</span>
@@ -1852,7 +2256,16 @@ export function AssetIngestView({
                             <span>{dev.line_id}</span>
                             <span>·</span>
                             <span>{dev.device_type}</span>
-                            {dev.mqtt_topic && dev.protocol === "mqtt" && (
+                            {isCustomMqtt && dev.mqtt_broker_host && (
+                              <>
+                                <span className="hidden xl:inline">·</span>
+                                <span className="hidden xl:inline truncate max-w-[200px]">
+                                  {dev.mqtt_use_tls ? "mqtts://" : "mqtt://"}
+                                  {dev.mqtt_broker_host}:{dev.mqtt_broker_port ?? (dev.mqtt_use_tls ? 8883 : 1883)}
+                                </span>
+                              </>
+                            )}
+                            {!isCustomMqtt && dev.mqtt_topic && dev.protocol === "mqtt" && (
                               <>
                                 <span className="hidden xl:inline">·</span>
                                 <span className="hidden xl:inline truncate max-w-[220px]">
@@ -1860,7 +2273,40 @@ export function AssetIngestView({
                                 </span>
                               </>
                             )}
+                            {isHttpPull && dev.http_pull_url && (
+                              <>
+                                <span className="hidden xl:inline">·</span>
+                                <span className="hidden xl:inline truncate max-w-[240px]">
+                                  {dev.http_pull_url}
+                                </span>
+                              </>
+                            )}
                           </div>
+                          {isCustomMqtt && dev.external_mqtt_error && (
+                            <div
+                              data-device-ext-mqtt-error={dev.device_id}
+                              className="mt-1 truncate text-[11px] text-amber-600 dark:text-amber-400"
+                              title={dev.external_mqtt_error}
+                            >
+                              外部 Broker：{dev.external_mqtt_error}
+                            </div>
+                          )}
+                          {isHttpPull && (dev.http_pull_last_at || dev.http_pull_last_error) && (
+                            <div
+                              data-device-http-pull-status={dev.device_id}
+                              className={cn(
+                                "mt-1 truncate text-[11px]",
+                                dev.http_pull_last_ok === false
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-[var(--text-muted)]",
+                              )}
+                              title={dev.http_pull_last_error || undefined}
+                            >
+                              {dev.http_pull_last_ok === false
+                                ? `最近拉取失败${dev.http_pull_last_status_code ? ` (HTTP ${dev.http_pull_last_status_code})` : ""}：${dev.http_pull_last_error ?? "连接异常"}`
+                                : `最近拉取 ${dev.http_pull_last_at ? formatShortTime(dev.http_pull_last_at) : ""} · HTTP ${dev.http_pull_last_status_code ?? 200}${dev.http_pull_last_latency_ms !== null && dev.http_pull_last_latency_ms !== undefined ? ` · ${dev.http_pull_last_latency_ms.toFixed(0)}ms` : ""}`}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1878,6 +2324,22 @@ export function AssetIngestView({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {canWrite && isHttpPull && (
+                            <RippleButton
+                              variant="apple"
+                              size="xs"
+                              disabled={isPulling}
+                              data-device-pull-now-btn={dev.device_id}
+                              onClick={() => void handlePullDeviceNow(dev, false)}
+                            >
+                              {isPulling ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Download className="h-3 w-3" />
+                              )}
+                              <span>立即拉取</span>
+                            </RippleButton>
+                          )}
                           <RippleButton
                             variant="glass"
                             size="xs"
@@ -1915,7 +2377,7 @@ export function AssetIngestView({
                                 onClick={() => void openConnectionModal(dev)}
                               >
                                 <KeyRound className="h-3 w-3" />
-                                <span>接入凭证</span>
+                                <span>{isHttpPull ? "拉取详情" : "接入凭证"}</span>
                               </RippleButton>
                               <button
                                 type="button"
@@ -2120,7 +2582,7 @@ export function AssetIngestView({
                 : `编辑设备 · ${editingDevice?.device_id ?? ""}`}
             </DialogTitle>
             <DialogDescription>
-              支持 MQTT 订阅与 HTTP Push 两种标准接入方式；关闭模拟发数后将等待外部真实硬件推送。
+              支持 MQTT（平台默认或自定义外部 Broker）、HTTP Push 主动推送与 HTTP Pull 周期拉取三种标准接入模式。
             </DialogDescription>
           </DialogHeader>
 
@@ -2201,23 +2663,28 @@ export function AssetIngestView({
               </label>
             </div>
 
-            {/* Protocol Segmented Switch */}
+            {/* Protocol 3-Card Selector */}
             <div className="space-y-1.5">
               <span className="text-xs font-medium text-[var(--text-secondary)]">
                 接入协议 *
               </span>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {(
                   [
                     {
                       id: "mqtt",
                       title: "MQTT",
-                      desc: "发布遥测 JSON 至 Broker Topic",
+                      desc: "平台或外部 Broker 订阅",
                     },
                     {
                       id: "http",
                       title: "HTTP Push",
-                      desc: "携带 X-Device-Token POST 推送",
+                      desc: "携带 Token POST 推送",
+                    },
+                    {
+                      id: "http_pull",
+                      title: "HTTP Pull",
+                      desc: "平台定时主动 GET 拉取",
                     },
                   ] as const
                 ).map((p) => {
@@ -2227,11 +2694,17 @@ export function AssetIngestView({
                       key={p.id}
                       type="button"
                       data-dev-protocol-opt={p.id}
-                      onClick={() => setDevProtocolInput(p.id)}
+                      data-selected={active ? "true" : undefined}
+                      onClick={() => {
+                        setDevProtocolInput(p.id);
+                        if (p.id === "http_pull") {
+                          setDevSimInput(false);
+                        }
+                      }}
                       className={cn(
                         "rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer",
                         active
-                          ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
+                          ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
                           : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)]",
                       )}
                     >
@@ -2247,19 +2720,323 @@ export function AssetIngestView({
               </div>
             </div>
 
+            {/* MQTT Broker Mode Selector & External Broker Form */}
+            {devProtocolInput === "mqtt" && (
+              <div
+                data-mqtt-broker-mode-section="true"
+                className="space-y-2.5 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--text-primary)]">
+                    MQTT Broker 来源
+                  </span>
+                  <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
+                    {(
+                      [
+                        { id: "platform", label: "平台默认 Broker" },
+                        { id: "custom", label: "自定义外部 Broker" },
+                      ] as const
+                    ).map((modeOpt) => {
+                      const active = devBrokerModeInput === modeOpt.id;
+                      return (
+                        <button
+                          key={modeOpt.id}
+                          type="button"
+                          data-mqtt-broker-mode-opt={modeOpt.id}
+                          data-selected={active ? "true" : undefined}
+                          onClick={() => {
+                            setDevBrokerModeInput(modeOpt.id);
+                            if (modeOpt.id === "custom") {
+                              setDevSimInput(false);
+                            }
+                          }}
+                          className={cn(
+                            "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+                            active
+                              ? "liquid-pill-active text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                          )}
+                        >
+                          {modeOpt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {devBrokerModeInput === "custom" ? (
+                  <div data-external-mqtt-form="true" className="space-y-2.5 pt-1">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_110px]">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          外部 Broker 主机 / IP *
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={255}
+                          value={devBrokerHostInput}
+                          onChange={(e) => setDevBrokerHostInput(e.target.value)}
+                          placeholder="例如 broker.emqx.io 或 mqtt.factory.com"
+                          data-mqtt-broker-host-input="true"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          端口 *
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={devBrokerPortInput}
+                          onChange={(e) => setDevBrokerPortInput(e.target.value)}
+                          placeholder={devBrokerTlsInput ? "8883" : "1883"}
+                          data-mqtt-broker-port-input="true"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-input-bg)] px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="text-[11.5px] font-medium text-[var(--text-primary)]">
+                          启用 TLS/SSL 加密连接 (MQTTS)
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">
+                          开启后默认推荐 8883 端口并校验证书与主机名。
+                        </div>
+                      </div>
+                      <Switch
+                        checked={devBrokerTlsInput}
+                        onCheckedChange={(checked) => {
+                          setDevBrokerTlsInput(checked);
+                          if (checked && devBrokerPortInput.trim() === "1883") {
+                            setDevBrokerPortInput("8883");
+                          } else if (!checked && devBrokerPortInput.trim() === "8883") {
+                            setDevBrokerPortInput("1883");
+                          }
+                        }}
+                        aria-label="外部 MQTT Broker 启用 TLS"
+                        data-mqtt-use-tls-switch="true"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          用户名（可选）
+                        </span>
+                        <input
+                          type="text"
+                          maxLength={128}
+                          value={devBrokerUserInput}
+                          onChange={(e) => setDevBrokerUserInput(e.target.value)}
+                          placeholder="留空表示匿名连接"
+                          data-mqtt-username-input="true"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          密码（可选，加密存储）
+                        </span>
+                        <input
+                          type="password"
+                          maxLength={512}
+                          disabled={devClearBrokerPass}
+                          value={devBrokerPassInput}
+                          onChange={(e) => setDevBrokerPassInput(e.target.value)}
+                          placeholder={
+                            deviceModalMode === "edit" && devHasExistingBrokerPass
+                              ? "已配置密码 · 留空保留原值"
+                              : "输入 Broker 认证密码"
+                          }
+                          data-mqtt-password-input="true"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none disabled:opacity-55"
+                        />
+                      </label>
+                    </div>
+
+                    {deviceModalMode === "edit" && devHasExistingBrokerPass && (
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          <span>
+                            {devClearBrokerPass
+                              ? "保存后将清空已存密码"
+                              : "已安全加密保存密码（留空不改动）"}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          data-mqtt-clear-password-btn="true"
+                          onClick={() => {
+                            setDevClearBrokerPass((v) => !v);
+                            setDevBrokerPassInput("");
+                          }}
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
+                            devClearBrokerPass
+                              ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
+                              : "text-[var(--text-muted)] hover:text-rose-500",
+                          )}
+                        >
+                          {devClearBrokerPass ? "撤销清空" : "显式清空密码"}
+                        </button>
+                      </div>
+                    )}
+
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        订阅 MQTT Topic（留空自动生成，同步订阅对应 /status 主题）
+                      </span>
+                      <input
+                        type="text"
+                        value={devTopicInput}
+                        onChange={(e) => setDevTopicInput(e.target.value)}
+                        placeholder="factory/line-a/device-01/telemetry"
+                        data-mqtt-custom-topic-input="true"
+                        className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <p className="m-0 text-[11px] text-[var(--text-muted)]">
+                    设备向平台内置或全局配置的 MQTT Broker 发布遥测 JSON，平台自动订阅入库。
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* HTTP Pull Configuration Form */}
+            {devProtocolInput === "http_pull" && (
+              <div
+                data-http-pull-form="true"
+                className="space-y-3 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3.5"
+              >
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_120px]">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      目标设备数据接口 URL *
+                    </span>
+                    <input
+                      type="url"
+                      maxLength={2048}
+                      value={devPullUrlInput}
+                      onChange={(e) => setDevPullUrlInput(e.target.value)}
+                      placeholder="https://gateway.example.com/api/v1/telemetry"
+                      data-http-pull-url-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      拉取间隔 (秒) *
+                    </span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={3600}
+                      value={devPullIntervalInput}
+                      onChange={(e) => setDevPullIntervalInput(e.target.value)}
+                      placeholder="5"
+                      data-http-pull-interval-input="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                {/* Optional Custom Auth/Request Headers */}
+                <div data-http-pull-headers-section="true" className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      自定义认证/请求头（可选）
+                    </span>
+                    <button
+                      type="button"
+                      data-add-pull-header-btn="true"
+                      onClick={handleAddPullHeader}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>添加 Header</span>
+                    </button>
+                  </div>
+
+                  {devPullHeaders.length > 0 && (
+                    <div className="space-y-1.5">
+                      {devPullHeaders.map((row, idx) => (
+                        <div
+                          key={row.id}
+                          data-pull-header-row={idx}
+                          className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_28px] items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            maxLength={64}
+                            value={row.key}
+                            onChange={(e) =>
+                              handleUpdatePullHeader(row.id, "key", e.target.value)
+                            }
+                            placeholder="Header 名，如 Authorization"
+                            data-pull-header-key-input={idx}
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            maxLength={2048}
+                            value={row.value}
+                            onChange={(e) =>
+                              handleUpdatePullHeader(row.id, "value", e.target.value)
+                            }
+                            placeholder="Header 值，如 Bearer xxx"
+                            data-pull-header-val-input={idx}
+                            className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2 font-mono text-[11.5px] text-[var(--text-primary)] placeholder:font-sans focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="移除请求头"
+                            onClick={() => handleRemovePullHeader(row.id)}
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="m-0 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                    支持扁平 JSON 或 <code className="font-mono">{`{"data": {...}}`}</code> 包装；敏感认证头将加密存储与脱敏展示（编辑态保留未改动掩码），出站严格禁重定向与 64 KiB 流式上限。
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* Simulator Toggle */}
             <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5">
               <div className="min-w-0">
                 <div className="text-xs font-medium text-[var(--text-primary)]">
                   内置协议模拟器自动发数
                 </div>
-                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                  对接真实外部传感器或手动 HTTP/MQTT 推送时建议关闭此开关。
+                <div
+                  data-pull-sim-disabled-note={
+                    devProtocolInput === "http_pull" ? "true" : undefined
+                  }
+                  className="mt-0.5 text-[11px] text-[var(--text-muted)]"
+                >
+                  {devProtocolInput === "http_pull"
+                    ? "HTTP Pull 主动拉取模式由平台定时请求外部接口，不适用内置协议模拟器，已自动关闭。"
+                    : "对接真实外部传感器或手动 HTTP/MQTT 推送时建议关闭此开关。"}
                 </div>
               </div>
               <Switch
-                checked={devSimInput}
-                onCheckedChange={setDevSimInput}
+                checked={devProtocolInput === "http_pull" ? false : devSimInput}
+                disabled={devProtocolInput === "http_pull"}
+                onCheckedChange={(checked) => {
+                  if (devProtocolInput !== "http_pull") setDevSimInput(checked);
+                }}
                 aria-label="是否启用内置协议模拟器自动发数"
                 data-dev-sim-switch="true"
               />
@@ -2423,49 +3200,52 @@ export function AssetIngestView({
               </div>
             </div>
 
-            {/* Collapsible Custom MQTT Topic */}
-            <div className="border-t border-[var(--glass-hairline)] pt-3">
-              <button
-                type="button"
-                onClick={() => setDevAdvancedOpen((v) => !v)}
-                className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <span>自定义 MQTT Topic（可选）</span>
-                <ChevronDown
-                  className={cn(
-                    "h-3.5 w-3.5 transition-transform",
-                    devAdvancedOpen && "rotate-180",
-                  )}
-                />
-              </button>
-
-              <AnimatePresence initial={false}>
-                {devAdvancedOpen && (
-                  <motion.div
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: "auto" }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.16 }}
-                    className="overflow-hidden"
+            {/* Collapsible Custom MQTT Topic (hidden when custom broker already shows it or in HTTP Pull) */}
+            {devProtocolInput !== "http_pull" &&
+              !(devProtocolInput === "mqtt" && devBrokerModeInput === "custom") && (
+                <div className="border-t border-[var(--glass-hairline)] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setDevAdvancedOpen((v) => !v)}
+                    className="flex w-full items-center justify-between text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
-                    <div className="mt-2.5">
-                      <label className="block space-y-1">
-                        <span className="text-[11px] text-[var(--text-muted)]">
-                          MQTT 主题路径（留空自动按产线与设备编号生成）
-                        </span>
-                        <input
-                          type="text"
-                          value={devTopicInput}
-                          onChange={(e) => setDevTopicInput(e.target.value)}
-                          placeholder="factory/line-c/sensor-custom-01/telemetry"
-                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
-                        />
-                      </label>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
+                    <span>自定义 MQTT Topic（可选）</span>
+                    <ChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 transition-transform",
+                        devAdvancedOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+
+                  <AnimatePresence initial={false}>
+                    {devAdvancedOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.16 }}
+                        className="overflow-hidden"
+                      >
+                        <div className="mt-2.5">
+                          <label className="block space-y-1">
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              MQTT 主题路径（留空自动按产线与设备编号生成）
+                            </span>
+                            <input
+                              type="text"
+                              value={devTopicInput}
+                              onChange={(e) => setDevTopicInput(e.target.value)}
+                              placeholder="factory/line-c/sensor-custom-01/telemetry"
+                              className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )}
           </div>
 
           <DialogFooter>
@@ -2514,7 +3294,11 @@ export function AssetIngestView({
         >
           <DialogHeader>
             <DialogTitle className="flex flex-wrap items-center gap-2">
-              <span>接入凭证与协议实测</span>
+              <span>
+                {connData?.protocol === "http_pull"
+                  ? "HTTP Pull 主动拉取详情"
+                  : "接入凭证与协议实测"}
+              </span>
               {connData && (
                 <span className="font-mono text-xs font-normal text-[var(--text-muted)]">
                   {connData.device_id} · {connData.line_id}
@@ -2522,7 +3306,11 @@ export function AssetIngestView({
               )}
             </DialogTitle>
             <DialogDescription>
-              {connDeviceName} — 使用以下凭证通过 HTTP Push 或 MQTT 直接向平台推送真实遥测数据。
+              {connData?.protocol === "http_pull"
+                ? `${connDeviceName} — 平台按周期向目标接口发起 HTTP GET 拉取，可随时手动触发一次拉取验证。`
+                : connData?.protocol === "mqtt" && connData?.mqtt_broker_mode === "custom"
+                  ? `${connDeviceName} — 平台作为 MQTT Client 订阅以下自定义外部 Broker，绝不回传明文密码。`
+                  : `${connDeviceName} — 使用以下凭证通过 HTTP Push 或 MQTT 直接向平台推送真实遥测数据。`}
             </DialogDescription>
           </DialogHeader>
 
@@ -2532,8 +3320,204 @@ export function AssetIngestView({
               <Skeleton className="h-28 rounded-xl" />
               <Skeleton className="h-32 rounded-xl" />
             </div>
+          ) : connData.protocol === "http_pull" ? (
+            <div data-http-pull-detail-panel="true" className="mt-4 space-y-4">
+              <div className="space-y-2.5 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    目标拉取接口 URL
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Badge variant="ok">每 {connData.http_pull_interval_sec} 秒</Badge>
+                    {connData.http_pull_url && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText("pull-url", connData.http_pull_url ?? "", "拉取接口 URL")
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {copiedKey === "pull-url" ? (
+                          <Check className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>复制</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="break-all rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                  GET {connData.http_pull_url || "未配置"}
+                </div>
+
+                {Object.keys(connData.http_pull_headers ?? {}).length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <span className="block text-[11px] font-medium text-[var(--text-muted)]">
+                      自定义请求头（敏感值已脱敏）
+                    </span>
+                    <div className="space-y-1 rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                      {Object.entries(connData.http_pull_headers).map(([k, v]) => (
+                        <div key={k} className="truncate">
+                          <span className="text-[var(--text-primary)]">{k}:</span> {v}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                  <div>
+                    最近拉取：
+                    {connData.http_pull_last_at
+                      ? formatShortTime(connData.http_pull_last_at)
+                      : "尚未拉取"}
+                  </div>
+                  <div>
+                    状态码：
+                    {connData.http_pull_last_status_code !== null &&
+                    connData.http_pull_last_status_code !== undefined
+                      ? `HTTP ${connData.http_pull_last_status_code}`
+                      : "—"}
+                  </div>
+                  <div>
+                    耗时：
+                    {connData.http_pull_last_latency_ms !== null &&
+                    connData.http_pull_last_latency_ms !== undefined
+                      ? `${connData.http_pull_last_latency_ms.toFixed(0)} ms`
+                      : "—"}
+                  </div>
+                </div>
+
+                {connData.http_pull_last_error && (
+                  <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                    最近异常：{connData.http_pull_last_error}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <RippleButton
+                  variant="apple"
+                  size="sm"
+                  disabled={Boolean(pullingDeviceIds[connData.device_id])}
+                  data-conn-pull-now-btn="true"
+                  onClick={() => {
+                    const matched = devices.find((d) => d.device_id === connData.device_id);
+                    if (matched) void handlePullDeviceNow(matched, true);
+                  }}
+                >
+                  {pullingDeviceIds[connData.device_id] ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>正在拉取…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5" />
+                      <span>立即手动拉取一次</span>
+                    </>
+                  )}
+                </RippleButton>
+
+                <RippleButton
+                  variant="glass"
+                  size="sm"
+                  onClick={() => {
+                    const targetLine = connData.line_id;
+                    const targetDev = connData.device_id;
+                    closeConnectionModal();
+                    onJumpToMonitor(targetLine, targetDev);
+                  }}
+                >
+                  <span>去设备监控看曲线</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </RippleButton>
+              </div>
+
+              {connPullReceipt && (
+                <div
+                  data-http-pull-receipt="true"
+                  className={cn(
+                    "space-y-2 rounded-xl border p-3.5 text-xs",
+                    connPullReceipt.ok
+                      ? "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)]"
+                      : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)]",
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-[var(--text-primary)]">
+                      {connPullReceipt.ok
+                        ? `拉取成功 · Telemetry #${connPullReceipt.telemetry_record_id ?? "—"}`
+                        : "拉取失败"}
+                    </span>
+                    <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                      {connPullReceipt.status_code ? `HTTP ${connPullReceipt.status_code} · ` : ""}
+                      {connPullReceipt.latency_ms.toFixed(0)} ms
+                    </span>
+                  </div>
+                  {connPullReceipt.ok ? (
+                    <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                      <div>
+                        健康分：
+                        {connPullReceipt.health_score !== null &&
+                        connPullReceipt.health_score !== undefined
+                          ? connPullReceipt.health_score.toFixed(1)
+                          : "—"}
+                      </div>
+                      <div>设备状态：{connPullReceipt.device_status}</div>
+                      <div>
+                        告警变更：+{connPullReceipt.alerts_created.length} / ~
+                        {connPullReceipt.alerts_updated.length}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="text-rose-700 dark:text-rose-200">
+                      {connPullReceipt.error || "目标接口不可达或载荷校验失败"}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           ) : (
             <div className="mt-4 space-y-5">
+              {/* Custom External MQTT Broker Banner */}
+              {connData.protocol === "mqtt" && connData.mqtt_broker_mode === "custom" && (
+                <div
+                  data-conn-custom-mqtt-banner="true"
+                  className="space-y-1.5 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-sky-800 dark:text-sky-200">
+                      自定义外部 MQTT Broker ·{" "}
+                      <code className="font-mono">
+                        {connData.mqtt_use_tls ? "mqtts://" : "mqtt://"}
+                        {connData.mqtt_host}:{connData.mqtt_port}
+                      </code>
+                    </span>
+                    {connData.external_mqtt_status && (
+                      <Badge
+                        variant={
+                          EXTERNAL_MQTT_STATUS_META[connData.external_mqtt_status].badge
+                        }
+                      >
+                        {EXTERNAL_MQTT_STATUS_META[connData.external_mqtt_status].label}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+                    <span>TLS：{connData.mqtt_use_tls ? "已开启" : "未开启"}</span>
+                    <span>用户名：{connData.mqtt_username || "匿名"}</span>
+                    <span>密码：{connData.has_mqtt_password ? "已加密保存（不回传明文）" : "未设置"}</span>
+                  </div>
+                  {connData.external_mqtt_error && (
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                      连接状态：{connData.external_mqtt_error}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Credentials Grid */}
               <div className="space-y-2.5 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3022,6 +4006,210 @@ export function AssetIngestView({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* Dialog 7: Platform Public Ingest Endpoints Settings */}
+      <Dialog
+        open={publicEndpointsModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !savingPublicEndpoints) setPublicEndpointsModalOpen(false);
+        }}
+      >
+        <DialogContent
+          data-public-endpoints-modal="true"
+          className="max-h-[90vh] max-w-[520px] overflow-y-auto"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-[var(--text-secondary)]" />
+              <span>平台公网接入地址设置</span>
+              {!canEditPublicEndpoints && (
+                <Badge variant="neutral">仅管理员可编辑</Badge>
+              )}
+            </DialogTitle>
+            <DialogDescription>
+              配置外部设备访问本平台时使用的公网 HTTP 基址与公网 MQTT Broker 地址；留空将自动回落到 .env 或当前请求推导地址。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="mt-4 space-y-3.5">
+            {/* Effective Endpoints Preview */}
+            {publicEndpoints && (
+              <div
+                data-pub-endpoints-effective-preview="true"
+                className="space-y-1.5 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] p-3 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    当前生效地址预览
+                  </span>
+                  <Badge
+                    variant={
+                      publicEndpoints.source === "custom"
+                        ? "ok"
+                        : publicEndpoints.source === "env"
+                          ? "info"
+                          : "neutral"
+                    }
+                  >
+                    {publicEndpoints.source === "custom"
+                      ? "页面自定义覆盖"
+                      : publicEndpoints.source === "env"
+                        ? ".env 环境变量"
+                        : "默认自动推导"}
+                  </Badge>
+                </div>
+                <div className="font-mono text-[var(--text-primary)] truncate">
+                  HTTP: {publicEndpoints.effective_http_base_url}
+                </div>
+                <div className="font-mono text-[var(--text-secondary)] truncate">
+                  MQTT: {publicEndpoints.effective_mqtt_use_tls ? "mqtts://" : "mqtt://"}
+                  {publicEndpoints.effective_mqtt_host}:{publicEndpoints.effective_mqtt_port}
+                </div>
+              </div>
+            )}
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[var(--text-secondary)]">
+                对外 HTTP 接入基址（可选）
+              </span>
+              <input
+                type="url"
+                maxLength={2048}
+                disabled={!canEditPublicEndpoints}
+                readOnly={!canEditPublicEndpoints}
+                value={pubHttpBaseInput}
+                onChange={(e) => setPubHttpBaseInput(e.target.value)}
+                placeholder="例如 https://mas.aisort.cc.cd（留空回落默认）"
+                data-pub-http-url-input="true"
+                className={cn(
+                  "h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                  !canEditPublicEndpoints && "cursor-not-allowed opacity-70",
+                )}
+              />
+              <span className="block text-[10.5px] text-[var(--text-muted)]">
+                仅允许 http:// 或 https://，禁止携带查询参数、锚点或内嵌凭据。
+              </span>
+            </label>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_130px]">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  公网 MQTT Broker 主机（可选）
+                </span>
+                <input
+                  type="text"
+                  maxLength={255}
+                  disabled={!canEditPublicEndpoints}
+                  readOnly={!canEditPublicEndpoints}
+                  value={pubMqttHostInput}
+                  onChange={(e) => setPubMqttHostInput(e.target.value)}
+                  placeholder="例如 mqtt.aisort.cc.cd"
+                  data-pub-mqtt-host-input="true"
+                  className={cn(
+                    "h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                    !canEditPublicEndpoints && "cursor-not-allowed opacity-70",
+                  )}
+                />
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  公网 MQTT 端口
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  disabled={!canEditPublicEndpoints}
+                  readOnly={!canEditPublicEndpoints}
+                  value={pubMqttPortInput}
+                  onChange={(e) => setPubMqttPortInput(e.target.value)}
+                  placeholder={pubMqttTlsInput ? "8883" : "1883"}
+                  data-pub-mqtt-port-input="true"
+                  className={cn(
+                    "h-9 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none",
+                    !canEditPublicEndpoints && "cursor-not-allowed opacity-70",
+                  )}
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  公网 MQTT 启用 TLS (MQTTS)
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                  用于对外示例命令与端口推导，不影响配置了自定义外部 Broker 的设备。
+                </div>
+              </div>
+              <Switch
+                checked={pubMqttTlsInput}
+                disabled={!canEditPublicEndpoints}
+                onCheckedChange={(checked) => {
+                  if (canEditPublicEndpoints) setPubMqttTlsInput(checked);
+                }}
+                aria-label="公网 MQTT 启用 TLS"
+                data-pub-mqtt-tls-switch="true"
+              />
+            </div>
+
+            {!canEditPublicEndpoints && (
+              <p
+                data-pub-endpoints-readonly-note="true"
+                className="m-0 flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span>当前账号为只读查看视角，修改平台公网接入地址需管理员权限（变更写入只追加审计日志）。</span>
+              </p>
+            )}
+          </div>
+
+          <DialogFooter>
+            {canEditPublicEndpoints && (
+              <button
+                type="button"
+                disabled={savingPublicEndpoints}
+                onClick={() => {
+                  setPubHttpBaseInput("");
+                  setPubMqttHostInput("");
+                  setPubMqttPortInput("");
+                  setPubMqttTlsInput(false);
+                }}
+                className="mr-auto text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-45"
+              >
+                清空回落默认
+              </button>
+            )}
+            <RippleButton
+              variant="glass"
+              size="sm"
+              disabled={savingPublicEndpoints}
+              onClick={() => setPublicEndpointsModalOpen(false)}
+            >
+              {canEditPublicEndpoints ? "取消" : "关闭"}
+            </RippleButton>
+            {canEditPublicEndpoints && (
+              <RippleButton
+                variant="apple"
+                size="sm"
+                disabled={savingPublicEndpoints}
+                data-pub-endpoints-save-btn="true"
+                onClick={() => void handleSavePublicEndpoints()}
+              >
+                {savingPublicEndpoints ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>保存中…</span>
+                  </>
+                ) : (
+                  <span>保存配置</span>
+                )}
+              </RippleButton>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Dialog 6: Dual-Track Device Thing-Model Metrics Configuration Sheet */}
       <ThingModelModal
         open={metricsModalDevice !== null}

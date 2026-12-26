@@ -1592,7 +1592,13 @@ export function DashboardView({
                     <span className="opacity-45">·</span>
                     <span className="font-mono">{selectedDevice.device_id}</span>
                     <span className="opacity-45">·</span>
-                    <span className="font-mono uppercase">{selectedDevice.protocol}</span>
+                    <span className="font-mono uppercase">
+                      {selectedDevice.protocol === "http_pull"
+                        ? "HTTP PULL"
+                        : selectedDevice.protocol === "http"
+                          ? "HTTP PUSH"
+                          : "MQTT"}
+                    </span>
                     {!selectedDevice.simulator_enabled && (
                       <>
                         <span className="opacity-45">·</span>
