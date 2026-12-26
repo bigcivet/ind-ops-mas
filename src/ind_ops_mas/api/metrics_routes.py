@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, Path, Request, status
+from fastapi import APIRouter, Path, Query, Request, status
 from sqlalchemy import desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -16,12 +17,17 @@ from sqlalchemy.orm import Session
 from ind_ops_mas.api.auth import resolve_auth_context
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.api import (
+    CommonMetricPresetItem,
     DeviceMetricCreateRequest,
     DeviceMetricDeleteResponse,
     DeviceMetricItem,
     DeviceMetricListResponse,
+    DeviceMetricRuleItem,
     DeviceMetricUpdateRequest,
+    DeviceTypeMetricTemplateItem,
+    DeviceTypeTemplateListResponse,
     MetricSource,
+    RuleSeverity,
 )
 from ind_ops_mas.contracts.common import DEVICE_ID_PATTERN, utc_now
 from ind_ops_mas.db.models import AuditLog, Device, DeviceMetric, TelemetryRecord
@@ -30,7 +36,11 @@ from ind_ops_mas.security import UserRole
 from ind_ops_mas.thing_model import (
     BUILTIN_METRIC_SPEC_BY_KEY,
     BUILTIN_METRIC_SPECS,
+    COMMON_CUSTOM_METRIC_PRESETS,
+    DEVICE_TYPE_TEMPLATES,
     MAX_CUSTOM_METRICS_PER_DEVICE,
+    DeviceTypeTemplateSpec,
+    resolve_device_type_template,
     validate_metric_key,
 )
 
@@ -44,8 +54,111 @@ _BUILTIN_MAX_LIMITS: Final[dict[str, float]] = {
     "rpm": 30000.0,
 }
 _DISCOVERED_UPGRADE_FIELDS: Final[frozenset[str]] = frozenset(
-    {"display_name", "unit", "min_threshold", "max_threshold", "precision"}
+    {"display_name", "unit", "min_threshold", "max_threshold", "precision", "severity", "enabled"}
 )
+
+
+def _normalize_rule_severity(raw: str | None) -> RuleSeverity:
+    return "critical" if (raw or "").strip().lower() == "critical" else "warning"
+
+
+def _template_spec_to_item(
+    spec: DeviceTypeTemplateSpec,
+    *,
+    requested_device_type: str | None = None,
+    is_fallback: bool = False,
+) -> DeviceTypeMetricTemplateItem:
+    return DeviceTypeMetricTemplateItem(
+        device_type=(requested_device_type or spec.device_type).strip() or spec.device_type,
+        label=spec.label,
+        description=spec.description,
+        matched_preset=spec.device_type,
+        is_fallback=is_fallback,
+        rules=[
+            DeviceMetricRuleItem(
+                metric_key=rule.metric_key,
+                label=rule.label,
+                unit=rule.unit,
+                min_threshold=rule.min_threshold,
+                max_threshold=rule.max_threshold,
+                severity=_normalize_rule_severity(rule.severity),
+                enabled=bool(rule.enabled),
+                is_builtin=bool(rule.is_builtin),
+                precision=int(rule.precision),
+                visible=bool(rule.enabled),
+                source="builtin" if rule.is_builtin else "custom",
+                sort_order=int(rule.sort_order),
+            )
+            for rule in spec.rules
+        ],
+    )
+
+
+def build_device_metric_rules(
+    device: Device,
+    metric_rows: Sequence[DeviceMetric] | None = None,
+) -> list[DeviceMetricRuleItem]:
+    """Serialize merged built-in and extension dynamic threshold rules for a device."""
+    rows = list(metric_rows) if metric_rows is not None else []
+    overrides_by_key = {
+        row.metric_key: row for row in rows if row.metric_key in BUILTIN_METRIC_SPEC_BY_KEY
+    }
+    extension_rows = [
+        row for row in rows if row.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY
+    ]
+
+    rules: list[DeviceMetricRuleItem] = []
+    for spec in BUILTIN_METRIC_SPECS:
+        override = overrides_by_key.get(spec.metric_key)
+        dev_min, dev_max = _builtin_thresholds_from_device(device, spec.metric_key)
+        effective_min = (
+            dev_min
+            if spec.metric_key == "rpm"
+            else (override.min_threshold if override is not None else None)
+        )
+        rules.append(
+            DeviceMetricRuleItem(
+                metric_key=spec.metric_key,
+                label=override.display_name if override is not None else spec.display_name,
+                unit=override.unit if override is not None else spec.unit,
+                min_threshold=effective_min,
+                max_threshold=dev_max,
+                severity=_normalize_rule_severity(
+                    override.severity if override is not None else "warning"
+                ),
+                enabled=bool(override.enabled) if override is not None else True,
+                is_builtin=True,
+                precision=int(override.precision) if override is not None else spec.precision,
+                visible=bool(override.visible) if override is not None else True,
+                source="builtin",
+                sort_order=int(override.sort_order) if override is not None else spec.sort_order,
+            )
+        )
+
+    for row in extension_rows:
+        src = cast(
+            MetricSource,
+            row.source if row.source in ("builtin", "custom", "discovered") else "custom",
+        )
+        rules.append(
+            DeviceMetricRuleItem(
+                metric_key=row.metric_key,
+                label=row.display_name,
+                unit=row.unit or "",
+                min_threshold=row.min_threshold,
+                max_threshold=row.max_threshold,
+                severity=_normalize_rule_severity(row.severity),
+                enabled=bool(row.enabled),
+                is_builtin=False,
+                precision=int(row.precision),
+                visible=bool(row.visible),
+                source=src,
+                sort_order=int(row.sort_order),
+            )
+        )
+
+    rules.sort(key=lambda item: (item.sort_order, item.metric_key))
+    return rules
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -113,9 +226,12 @@ def _build_builtin_item(
         last_val = override.last_value
         last_ts = override.last_seen_at
 
-    # Device threshold columns remain the single source of truth for core 4 metrics.
-    # Core temperature/vibration/current only support upper-bound thresholds.
-    effective_min = dev_min if metric_key == "rpm" else None
+    # Device threshold columns remain the single source of truth for core 4 upper/rpm thresholds.
+    effective_min = (
+        dev_min
+        if metric_key == "rpm"
+        else (override.min_threshold if override is not None else None)
+    )
     effective_max = dev_max
 
     return DeviceMetricItem(
@@ -124,6 +240,10 @@ def _build_builtin_item(
         unit=override.unit if override is not None else spec.unit,
         min_threshold=effective_min,
         max_threshold=effective_max,
+        severity=_normalize_rule_severity(
+            override.severity if override is not None else "warning"
+        ),
+        enabled=bool(override.enabled) if override is not None else True,
         precision=override.precision if override is not None else spec.precision,
         visible=bool(override.visible) if override is not None else True,
         source="builtin",
@@ -145,6 +265,8 @@ def _row_to_metric_item(row: DeviceMetric) -> DeviceMetricItem:
         unit=row.unit or "",
         min_threshold=row.min_threshold,
         max_threshold=row.max_threshold,
+        severity=_normalize_rule_severity(row.severity),
+        enabled=bool(row.enabled),
         precision=int(row.precision),
         visible=bool(row.visible),
         source=src,
@@ -162,6 +284,8 @@ def _snapshot_item(item: DeviceMetricItem) -> dict[str, Any]:
         "unit": item.unit,
         "min_threshold": item.min_threshold,
         "max_threshold": item.max_threshold,
+        "severity": item.severity,
+        "enabled": item.enabled,
         "precision": item.precision,
         "visible": item.visible,
         "source": item.source,
@@ -191,6 +315,61 @@ def _append_metric_audit(
             created_at=created_at,
         )
     )
+
+
+def _build_metric_templates_response(
+    device_type: str | None = None,
+) -> DeviceTypeTemplateListResponse:
+    templates = [_template_spec_to_item(spec) for spec in DEVICE_TYPE_TEMPLATES.values()]
+    common_presets = [
+        CommonMetricPresetItem(
+            metric_key=p.metric_key,
+            label=p.label,
+            unit=p.unit,
+            min_threshold=p.min_threshold,
+            max_threshold=p.max_threshold,
+            severity=_normalize_rule_severity(p.severity),
+            precision=int(p.precision),
+        )
+        for p in COMMON_CUSTOM_METRIC_PRESETS
+    ]
+    resolved_spec, is_fallback = resolve_device_type_template(device_type)
+    resolved_item = _template_spec_to_item(
+        resolved_spec,
+        requested_device_type=device_type if device_type and device_type.strip() else None,
+        is_fallback=bool(device_type and device_type.strip() and is_fallback),
+    )
+    return DeviceTypeTemplateListResponse(
+        templates=templates,
+        common_custom_metrics=common_presets,
+        resolved_template=resolved_item,
+    )
+
+
+@metrics_router.get(
+    "/api/ingest/metric-templates",
+    response_model=DeviceTypeTemplateListResponse,
+)
+def get_ingest_metric_templates(
+    request: Request,
+    device_type: Annotated[str | None, Query(max_length=64)] = None,
+) -> DeviceTypeTemplateListResponse:
+    """Return recommended metric threshold templates per device type and common extension presets."""
+    resolve_auth_context(request)
+    return _build_metric_templates_response(device_type)
+
+
+@metrics_router.get(
+    "/api/device-types",
+    response_model=DeviceTypeTemplateListResponse,
+)
+def list_device_type_templates(
+    request: Request,
+    device_type: Annotated[str | None, Query(max_length=64)] = None,
+) -> DeviceTypeTemplateListResponse:
+    """Alias for ``GET /api/ingest/metric-templates`` listing device types & recommended templates."""
+    resolve_auth_context(request)
+    return _build_metric_templates_response(device_type)
 
 
 @metrics_router.get(
@@ -322,6 +501,8 @@ def create_device_metric(
             unit=payload.unit,
             min_threshold=payload.min_threshold,
             max_threshold=payload.max_threshold,
+            severity=payload.severity,
+            enabled=payload.enabled,
             precision=payload.precision,
             visible=payload.visible,
             source="custom",
@@ -515,6 +696,8 @@ def update_device_metric(
                     unit=payload.unit if payload.unit is not None else spec.unit,
                     min_threshold=next_min,
                     max_threshold=next_max,
+                    severity=payload.severity if payload.severity is not None else "warning",
+                    enabled=payload.enabled if payload.enabled is not None else True,
                     precision=payload.precision if payload.precision is not None else spec.precision,
                     visible=payload.visible if payload.visible is not None else True,
                     source="builtin",
@@ -546,6 +729,10 @@ def update_device_metric(
                         override.unit = payload.unit
                     override.min_threshold = next_min
                     override.max_threshold = next_max
+                    if payload.severity is not None:
+                        override.severity = payload.severity
+                    if payload.enabled is not None:
+                        override.enabled = payload.enabled
                     if payload.precision is not None:
                         override.precision = payload.precision
                     if payload.visible is not None:
@@ -560,6 +747,10 @@ def update_device_metric(
                     override.unit = payload.unit
                 override.min_threshold = next_min
                 override.max_threshold = next_max
+                if payload.severity is not None:
+                    override.severity = payload.severity
+                if payload.enabled is not None:
+                    override.enabled = payload.enabled
                 if payload.precision is not None:
                     override.precision = payload.precision
                 if payload.visible is not None:
@@ -626,6 +817,10 @@ def update_device_metric(
             row.min_threshold = next_min
         if "max_threshold" in fields_set:
             row.max_threshold = next_max
+        if payload.severity is not None:
+            row.severity = payload.severity
+        if payload.enabled is not None:
+            row.enabled = payload.enabled
         if payload.precision is not None:
             row.precision = payload.precision
         if payload.visible is not None:
@@ -726,4 +921,4 @@ def delete_device_metric(
     )
 
 
-__all__ = ["metrics_router"]
+__all__ = ["build_device_metric_rules", "metrics_router"]

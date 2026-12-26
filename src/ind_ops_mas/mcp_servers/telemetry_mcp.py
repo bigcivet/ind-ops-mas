@@ -34,6 +34,7 @@ from ind_ops_mas.contracts.mcp_tools import (
 from ind_ops_mas.db.models import Alert, Device, DeviceMetric, TelemetryRecord
 from ind_ops_mas.mqtt.ingestor import (
     DEFAULT_NOMINAL_RPM_BY_TYPE,
+    BuiltinMetricRuleConfig,
     CustomMetricReading,
     compute_health_and_anomaly,
 )
@@ -380,8 +381,13 @@ class TelemetryMcpService:
         custom_readings: list[CustomMetricReading] = []
         custom_metric_meta: dict[str, DeviceMetric] = {}
         for cm_row in custom_metric_rows:
-            if cm_row.metric_key in latest_extra:
+            if cm_row.metric_key in latest_extra and bool(cm_row.enabled):
                 custom_metric_meta[cm_row.metric_key] = cm_row
+                cm_sev = (
+                    AlertSeverity.CRITICAL
+                    if str(cm_row.severity or "").lower() == AlertSeverity.CRITICAL.value
+                    else AlertSeverity.WARNING
+                )
                 custom_readings.append(
                     CustomMetricReading(
                         metric_key=cm_row.metric_key,
@@ -391,8 +397,25 @@ class TelemetryMcpService:
                         min_threshold=cm_row.min_threshold,
                         max_threshold=cm_row.max_threshold,
                         precision=cm_row.precision,
+                        severity=cm_sev,
                     )
                 )
+
+        builtin_rules: dict[str, BuiltinMetricRuleConfig] = {}
+        for core_key, override in builtin_overrides.items():
+            b_sev = (
+                AlertSeverity.CRITICAL
+                if str(override.severity or "").lower() == AlertSeverity.CRITICAL.value
+                else AlertSeverity.WARNING
+            )
+            builtin_rules[core_key] = BuiltinMetricRuleConfig(
+                display_name=override.display_name,
+                unit=override.unit,
+                min_threshold=override.min_threshold,
+                max_threshold=override.max_threshold,
+                severity=b_sev,
+                enabled=bool(override.enabled),
+            )
 
         is_pure_custom_frame = (
             len(latest_extra) > 0
@@ -407,10 +430,9 @@ class TelemetryMcpService:
             active_core = set(BUILTIN_METRIC_KEYS)
             for core_key in BUILTIN_METRIC_KEYS:
                 override = builtin_overrides.get(core_key)
-                if (
-                    override is not None
-                    and not override.visible
-                    and getattr(latest, core_key, None) == 0.0
+                if override is not None and (
+                    not bool(override.enabled)
+                    or (not override.visible and getattr(latest, core_key, None) == 0.0)
                 ):
                     active_core.discard(core_key)
             evaluated_core_metrics = frozenset(active_core)
@@ -429,43 +451,53 @@ class TelemetryMcpService:
             device_status=device.status,
             custom_metrics=custom_readings,
             evaluated_core_metrics=evaluated_core_metrics,
+            builtin_rules=builtin_rules,
         )
         iso_score, stat_deviations = (
-            (0.0, []) if is_pure_custom_frame else _compute_isolation_anomaly_score(rows)
+            (0.0, [])
+            if (is_pure_custom_frame or not evaluated_core_metrics)
+            else _compute_isolation_anomaly_score(rows)
         )
 
-        rpm_breached = any(b.metric_name == "rpm" for b in assessment.breaches)
+        breach_by_metric = {b.metric_name: b for b in assessment.breaches}
+        rpm_breached = "rpm" in breach_by_metric
         findings = [
             AnomalyMetricFinding(
                 metric="temperature",
                 current_value=round(latest.temperature, 2),
-                threshold=round(device.temp_threshold, 2),
-                exceeded=(
-                    "temperature" in evaluated_core_metrics
-                    and latest.temperature > device.temp_threshold
+                threshold=round(
+                    breach_by_metric["temperature"].threshold_value
+                    if "temperature" in breach_by_metric
+                    else device.temp_threshold,
+                    2,
                 ),
+                exceeded="temperature" in breach_by_metric,
                 display_name="温度",
                 unit="°C",
             ),
             AnomalyMetricFinding(
                 metric="vibration",
                 current_value=round(latest.vibration, 3),
-                threshold=round(device.vibration_threshold, 3),
-                exceeded=(
-                    "vibration" in evaluated_core_metrics
-                    and latest.vibration > device.vibration_threshold
+                threshold=round(
+                    breach_by_metric["vibration"].threshold_value
+                    if "vibration" in breach_by_metric
+                    else device.vibration_threshold,
+                    3,
                 ),
+                exceeded="vibration" in breach_by_metric,
                 display_name="振动",
                 unit="mm/s",
             ),
             AnomalyMetricFinding(
                 metric="current",
                 current_value=round(latest.current, 2),
-                threshold=round(device.current_threshold, 2),
-                exceeded=(
-                    "current" in evaluated_core_metrics
-                    and latest.current > device.current_threshold
+                threshold=round(
+                    breach_by_metric["current"].threshold_value
+                    if "current" in breach_by_metric
+                    else device.current_threshold,
+                    2,
                 ),
+                exceeded="current" in breach_by_metric,
                 display_name="电流",
                 unit="A",
             ),
@@ -479,7 +511,6 @@ class TelemetryMcpService:
             ),
         ]
 
-        breach_by_metric = {b.metric_name: b for b in assessment.breaches}
         for cm in custom_readings:
             if cm.min_threshold is None and cm.max_threshold is None:
                 continue

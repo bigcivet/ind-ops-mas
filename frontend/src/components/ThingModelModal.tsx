@@ -29,6 +29,7 @@ import type {
   DeviceMetricItem,
   DeviceMetricListResponse,
   DeviceMetricUpdateRequest,
+  RuleSeverity,
   UserRole,
 } from "../types/api";
 import { RippleButton } from "./fx/RippleButton";
@@ -85,6 +86,7 @@ export function ThingModelModal({
   const [newPrecision, setNewPrecision] = useState<string>("1");
   const [newMin, setNewMin] = useState<string>("");
   const [newMax, setNewMax] = useState<string>("");
+  const [newSeverity, setNewSeverity] = useState<RuleSeverity>("warning");
   const [newVisible, setNewVisible] = useState<boolean>(true);
   const [creating, setCreating] = useState<boolean>(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -96,6 +98,8 @@ export function ThingModelModal({
   const [editPrecision, setEditPrecision] = useState<string>("1");
   const [editMin, setEditMin] = useState<string>("");
   const [editMax, setEditMax] = useState<string>("");
+  const [editSeverity, setEditSeverity] = useState<RuleSeverity>("warning");
+  const [editEnabled, setEditEnabled] = useState<boolean>(true);
   const [editSortOrder, setEditSortOrder] = useState<string>("100");
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEditKey, setSavingEditKey] = useState<string | null>(null);
@@ -142,6 +146,7 @@ export function ThingModelModal({
     setNewPrecision("1");
     setNewMin("");
     setNewMax("");
+    setNewSeverity("warning");
     setNewVisible(true);
     setCreating(false);
     setCreateError(null);
@@ -255,6 +260,8 @@ export function ThingModelModal({
     setEditPrecision(String(clampPrecision(item.precision)));
     setEditMin(item.min_threshold !== null ? String(item.min_threshold) : "");
     setEditMax(item.max_threshold !== null ? String(item.max_threshold) : "");
+    setEditSeverity(item.severity === "critical" ? "critical" : "warning");
+    setEditEnabled(item.enabled !== false);
     setEditSortOrder(String(item.sort_order));
     setEditError(null);
   };
@@ -386,6 +393,8 @@ export function ThingModelModal({
       unit: cleanUnit,
       precision: precisionNum,
       sort_order: sortOrderNum,
+      severity: editSeverity,
+      enabled: editEnabled,
       max_threshold: parsedMax,
       ...(isUpperOnlyBuiltin ? {} : { min_threshold: parsedMin }),
     };
@@ -489,6 +498,8 @@ export function ThingModelModal({
           unit: cleanUnit,
           min_threshold: parsedMin,
           max_threshold: parsedMax,
+          severity: newSeverity,
+          enabled: true,
           precision: precisionNum,
           visible: newVisible,
           sort_order: 100 + extensionCount * 10,
@@ -634,6 +645,16 @@ export function ThingModelModal({
               {!item.visible && (
                 <span className="inline-flex items-center rounded-full border border-[var(--glass-hairline)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                   已隐藏
+                </span>
+              )}
+              {item.enabled === false && (
+                <span className="inline-flex items-center rounded-full border border-[var(--glass-hairline)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                  告警已禁用
+                </span>
+              )}
+              {item.enabled !== false && item.severity === "critical" && (
+                <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                  严重
                 </span>
               )}
             </div>
@@ -885,6 +906,35 @@ export function ThingModelModal({
                       className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
                     />
                   </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">告警级别</span>
+                    <select
+                      value={editSeverity}
+                      onChange={(e) => setEditSeverity(e.target.value as RuleSeverity)}
+                      data-edit-metric-severity="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    >
+                      <option value="warning">告警 (Warning)</option>
+                      <option value="critical">严重 (Critical)</option>
+                    </select>
+                  </label>
+                  <div className="flex flex-col justify-between space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">告警评估开关</span>
+                    <div className="flex h-8 items-center gap-2">
+                      <Switch
+                        checked={editEnabled}
+                        onCheckedChange={setEditEnabled}
+                        aria-label="是否启用此指标告警评估"
+                        data-edit-metric-enabled="true"
+                      />
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        {editEnabled ? "启用告警检测" : "已禁用告警检测"}
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
                 {editError && (
@@ -1147,6 +1197,20 @@ export function ThingModelModal({
                           data-new-metric-max="true"
                           className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
                         />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[11px] text-[var(--text-muted)]">
+                          告警级别
+                        </span>
+                        <select
+                          value={newSeverity}
+                          onChange={(e) => setNewSeverity(e.target.value as RuleSeverity)}
+                          data-new-metric-severity="true"
+                          className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--surface-input)] px-2.5 text-xs text-[var(--text-primary)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                        >
+                          <option value="warning">告警 (Warning)</option>
+                          <option value="critical">严重 (Critical)</option>
+                        </select>
                       </label>
                       <label className="block space-y-1">
                         <span className="text-[11px] text-[var(--text-muted)]">

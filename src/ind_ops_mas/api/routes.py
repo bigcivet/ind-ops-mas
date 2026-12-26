@@ -64,6 +64,7 @@ from ind_ops_mas.db.models import (
     AuditLog,
     CustomMcpServer,
     Device,
+    DeviceMetric,
     TelemetryRecord,
     Workorder,
 )
@@ -196,6 +197,7 @@ def list_devices(
         devices = list(session.scalars(stmt).all())
 
         latest_scores: dict[str, float] = {}
+        metrics_by_device: dict[str, list[DeviceMetric]] = {}
         if devices:
             device_ids = [dev.device_id for dev in devices]
             ranked = (
@@ -217,11 +219,20 @@ def list_devices(
             ).all()
             latest_scores = {row.device_id: float(row.health_score) for row in score_rows}
 
+            all_metric_rows = list(
+                session.scalars(
+                    select(DeviceMetric).where(DeviceMetric.device_id.in_(device_ids))
+                ).all()
+            )
+            for m_row in all_metric_rows:
+                metrics_by_device.setdefault(m_row.device_id, []).append(m_row)
+
         items = [
             device_to_item(
                 dev,
                 runtime=runtime,
                 latest_health_score=latest_scores.get(dev.device_id),
+                metric_rows=metrics_by_device.get(dev.device_id, ()),
             )
             for dev in devices
         ]

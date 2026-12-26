@@ -8,7 +8,8 @@ import re
 import shlex
 import time
 import urllib.parse
-from typing import Annotated, Final, Literal, cast
+from collections.abc import Sequence
+from typing import Annotated, Any, Final, Literal, cast
 from uuid import uuid4
 
 import anyio
@@ -23,6 +24,7 @@ from ind_ops_mas.api.auth import (
     extract_device_token,
     resolve_auth_context,
 )
+from ind_ops_mas.api.metrics_routes import build_device_metric_rules
 from ind_ops_mas.api.runtime import ApiRuntime, ApiServiceError
 from ind_ops_mas.contracts.api import (
     MAX_HTTP_TELEMETRY_BODY_BYTES,
@@ -32,6 +34,8 @@ from ind_ops_mas.contracts.api import (
     DeviceCreateRequest,
     DeviceDeleteResponse,
     DeviceItem,
+    DeviceMetricRuleInput,
+    DeviceMetricRuleItem,
     DeviceProtocol,
     DeviceTokenRotateResponse,
     DeviceUpdateRequest,
@@ -98,7 +102,7 @@ from ind_ops_mas.security import (
     validate_strict_network_hostname,
     verify_password,
 )
-from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS
+from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS, BUILTIN_METRIC_SPEC_BY_KEY
 
 extended_router = APIRouter()
 
@@ -183,11 +187,255 @@ def _load_decrypted_pull_headers(dev: Device, runtime: ApiRuntime) -> dict[str, 
     return decrypt_headers_dict(parsed, master_key=_master_key(runtime))
 
 
+def _snapshot_rule_item(rule: DeviceMetricRuleItem) -> dict[str, Any]:
+    return {
+        "metric_key": rule.metric_key,
+        "label": rule.label,
+        "unit": rule.unit,
+        "min_threshold": rule.min_threshold,
+        "max_threshold": rule.max_threshold,
+        "severity": rule.severity,
+        "enabled": rule.enabled,
+        "is_builtin": rule.is_builtin,
+        "precision": rule.precision,
+        "visible": rule.visible,
+        "source": rule.source,
+    }
+
+
+def _compute_metric_rules_diff(
+    before: Sequence[DeviceMetricRuleItem],
+    after: Sequence[DeviceMetricRuleItem],
+) -> dict[str, Any]:
+    before_map = {r.metric_key: _snapshot_rule_item(r) for r in before}
+    after_map = {r.metric_key: _snapshot_rule_item(r) for r in after}
+    added: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+
+    for key, after_snap in after_map.items():
+        if key not in before_map:
+            added.append(after_snap)
+        elif before_map[key] != after_snap:
+            updated.append({"metric_key": key, "old": before_map[key], "new": after_snap})
+
+    for key, before_snap in before_map.items():
+        if key not in after_map:
+            removed.append(before_snap)
+
+    return {
+        "added": added,
+        "updated": updated,
+        "removed": removed,
+    }
+
+
+def _apply_device_metric_rules(
+    session: Session,
+    device: Device,
+    rules: Sequence[DeviceMetricRuleInput],
+    *,
+    now: Any,
+    explicit_legacy_fields: frozenset[str] = frozenset(),
+) -> list[DeviceMetric]:
+    """Reconcile ``device_metrics`` rows with ``rules`` and sync built-in core columns."""
+    existing_rows = list(
+        session.scalars(
+            select(DeviceMetric).where(DeviceMetric.device_id == device.device_id)
+        ).all()
+    )
+    existing_by_key = {row.metric_key: row for row in existing_rows}
+    submitted_by_key = {rule.metric_key: rule for rule in rules}
+
+    # 1. Upsert all submitted rules & sync built-in columns on `devices`
+    for idx, rule in enumerate(rules):
+        key = rule.metric_key
+        existing = existing_by_key.get(key)
+        is_builtin = key in BUILTIN_METRIC_SPEC_BY_KEY
+
+        if is_builtin:
+            spec = BUILTIN_METRIC_SPEC_BY_KEY[key]
+            if (
+                key == "temperature"
+                and "temp_threshold" not in explicit_legacy_fields
+                and rule.max_threshold is not None
+            ):
+                device.temp_threshold = float(rule.max_threshold)
+            elif (
+                key == "vibration"
+                and "vibration_threshold" not in explicit_legacy_fields
+                and rule.max_threshold is not None
+            ):
+                device.vibration_threshold = float(rule.max_threshold)
+            elif (
+                key == "current"
+                and "current_threshold" not in explicit_legacy_fields
+                and rule.max_threshold is not None
+            ):
+                device.current_threshold = float(rule.max_threshold)
+            elif key == "rpm":
+                if "rpm_min_threshold" not in explicit_legacy_fields:
+                    device.rpm_min_threshold = rule.min_threshold
+                if "rpm_max_threshold" not in explicit_legacy_fields:
+                    device.rpm_max_threshold = rule.max_threshold
+
+            synced_min = (
+                device.rpm_min_threshold if key == "rpm" else rule.min_threshold
+            )
+            synced_max: float | None
+            if key == "temperature":
+                synced_max = float(device.temp_threshold)
+            elif key == "vibration":
+                synced_max = float(device.vibration_threshold)
+            elif key == "current":
+                synced_max = float(device.current_threshold)
+            else:
+                synced_max = device.rpm_max_threshold
+
+            next_visible = (
+                bool(rule.visible)
+                if rule.visible is not None
+                else bool(rule.enabled)
+            )
+            next_sort = (
+                int(rule.sort_order)
+                if rule.sort_order is not None
+                else (int(existing.sort_order) if existing is not None else spec.sort_order)
+            )
+            if existing is None:
+                row = DeviceMetric(
+                    device_id=device.device_id,
+                    metric_key=key,
+                    display_name=rule.label,
+                    unit=rule.unit,
+                    min_threshold=synced_min,
+                    max_threshold=synced_max,
+                    severity=rule.severity,
+                    enabled=bool(rule.enabled),
+                    precision=int(rule.precision),
+                    visible=next_visible,
+                    source="builtin",
+                    sort_order=next_sort,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                existing_by_key[key] = row
+            else:
+                existing.display_name = rule.label
+                existing.unit = rule.unit
+                existing.min_threshold = synced_min
+                existing.max_threshold = synced_max
+                existing.severity = rule.severity
+                existing.enabled = bool(rule.enabled)
+                existing.precision = int(rule.precision)
+                existing.visible = next_visible
+                existing.sort_order = next_sort
+                existing.updated_at = now
+        else:
+            next_visible = (
+                bool(rule.visible)
+                if rule.visible is not None
+                else (bool(existing.visible) if existing is not None else True)
+            )
+            next_sort = (
+                int(rule.sort_order)
+                if rule.sort_order is not None
+                else (int(existing.sort_order) if existing is not None else 100 + idx * 10)
+            )
+            if existing is None:
+                row = DeviceMetric(
+                    device_id=device.device_id,
+                    metric_key=key,
+                    display_name=rule.label,
+                    unit=rule.unit,
+                    min_threshold=rule.min_threshold,
+                    max_threshold=rule.max_threshold,
+                    severity=rule.severity,
+                    enabled=bool(rule.enabled),
+                    precision=int(rule.precision),
+                    visible=next_visible,
+                    source="custom",
+                    sort_order=next_sort,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                existing_by_key[key] = row
+            else:
+                existing.display_name = rule.label
+                existing.unit = rule.unit
+                existing.min_threshold = rule.min_threshold
+                existing.max_threshold = rule.max_threshold
+                existing.severity = rule.severity
+                existing.enabled = bool(rule.enabled)
+                existing.precision = int(rule.precision)
+                existing.visible = next_visible
+                existing.source = "custom"
+                existing.sort_order = next_sort
+                existing.updated_at = now
+
+    # 2. Omitted built-in core metrics -> explicitly mark disabled & hidden (avoid false alarms)
+    for core_key, spec in BUILTIN_METRIC_SPEC_BY_KEY.items():
+        if core_key in submitted_by_key:
+            continue
+        existing = existing_by_key.get(core_key)
+        dev_max: float | None
+        dev_min: float | None = None
+        if core_key == "temperature":
+            dev_max = float(device.temp_threshold)
+        elif core_key == "vibration":
+            dev_max = float(device.vibration_threshold)
+        elif core_key == "current":
+            dev_max = float(device.current_threshold)
+        else:
+            dev_min = device.rpm_min_threshold
+            dev_max = device.rpm_max_threshold
+
+        if existing is None:
+            row = DeviceMetric(
+                device_id=device.device_id,
+                metric_key=core_key,
+                display_name=spec.display_name,
+                unit=spec.unit,
+                min_threshold=dev_min,
+                max_threshold=dev_max,
+                severity="warning",
+                enabled=False,
+                precision=spec.precision,
+                visible=False,
+                source="builtin",
+                sort_order=spec.sort_order,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            existing_by_key[core_key] = row
+        else:
+            existing.enabled = False
+            existing.visible = False
+            existing.updated_at = now
+
+    # 3. Omitted non-builtin rules -> delete cleanly
+    for key, row in list(existing_by_key.items()):
+        if key not in BUILTIN_METRIC_SPEC_BY_KEY and key not in submitted_by_key:
+            session.delete(row)
+            existing_by_key.pop(key, None)
+
+    session.flush()
+    return list(
+        session.scalars(
+            select(DeviceMetric).where(DeviceMetric.device_id == device.device_id)
+        ).all()
+    )
+
+
 def device_to_item(
     dev: Device,
     *,
     runtime: ApiRuntime,
     latest_health_score: float | None = None,
+    metric_rows: Sequence[DeviceMetric] | None = None,
 ) -> DeviceItem:
     proto = _normalize_device_protocol(dev.protocol)
     broker_mode = _normalize_mqtt_broker_mode(dev.mqtt_broker_mode)
@@ -235,6 +483,7 @@ def device_to_item(
         current_threshold=dev.current_threshold,
         rpm_min_threshold=dev.rpm_min_threshold,
         rpm_max_threshold=dev.rpm_max_threshold,
+        metric_rules=build_device_metric_rules(dev, metric_rows),
         latest_health_score=latest_health_score,
         updated_at=dev.updated_at,
     )
@@ -245,8 +494,14 @@ def _device_to_item(
     *,
     runtime: ApiRuntime,
     latest_health_score: float | None = None,
+    metric_rows: Sequence[DeviceMetric] | None = None,
 ) -> DeviceItem:
-    return device_to_item(dev, runtime=runtime, latest_health_score=latest_health_score)
+    return device_to_item(
+        dev,
+        runtime=runtime,
+        latest_health_score=latest_health_score,
+        metric_rows=metric_rows,
+    )
 
 
 _HOSTNAME_LABEL_RE: Final[re.Pattern[str]] = re.compile(
@@ -1024,11 +1279,16 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
         for field_name in _THRESHOLD_FIELDS
         if getattr(payload, field_name) is not None
     }
+    has_metric_rules = payload.metric_rules is not None
     if (
-        provided_thresholds
+        (provided_thresholds or has_metric_rules)
         and auth_ctx.user is not None
         and UserRole(auth_ctx.user.role) != UserRole.ADMIN
     ):
+        restricted_fields = sorted(
+            set(provided_thresholds.keys())
+            | ({"metric_rules"} if has_metric_rules else set())
+        )
         raise ApiServiceError(
             403,
             "FORBIDDEN",
@@ -1037,7 +1297,7 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
                 "device_id": payload.device_id,
                 "role": auth_ctx.user.role,
                 "required_roles": [UserRole.ADMIN.value],
-                "restricted_fields": sorted(provided_thresholds.keys()),
+                "restricted_fields": restricted_fields,
             },
         )
 
@@ -1192,8 +1452,23 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
             updated_at=now,
         )
         session.add(device)
+        session.flush()
 
-        if provided_thresholds:
+        metric_rows: list[DeviceMetric] = []
+        rules_diff: dict[str, Any] | None = None
+        if payload.metric_rules is not None:
+            before_default_rules = build_device_metric_rules(device, ())
+            metric_rows = _apply_device_metric_rules(
+                session,
+                device,
+                payload.metric_rules,
+                now=now,
+                explicit_legacy_fields=frozenset(provided_thresholds.keys()),
+            )
+            after_rules = build_device_metric_rules(device, metric_rows)
+            rules_diff = _compute_metric_rules_diff(before_default_rules, after_rules)
+
+        if provided_thresholds or payload.metric_rules is not None:
             actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
             default_map: dict[str, float | None] = {
                 "temp_threshold": default_temp,
@@ -1206,21 +1481,26 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
                 field_name: {"old": default_map[field_name], "new": new_val}
                 for field_name, new_val in provided_thresholds.items()
             }
+            if payload.metric_rules is not None:
+                for field_name, default_val in default_map.items():
+                    current_val = getattr(device, field_name)
+                    if field_name not in threshold_changes and current_val != default_val:
+                        threshold_changes[field_name] = {"old": default_val, "new": current_val}
+            audit_payload: dict[str, Any] = {
+                "device_id": device.device_id,
+                "changed_by": actor,
+                "action": "create_device",
+                "changes": threshold_changes,
+            }
+            if rules_diff is not None:
+                audit_payload["metric_rules_diff"] = rules_diff
             session.add(
                 AuditLog(
                     trace_id=f"trace-thresh-{uuid4().hex[:12]}",
                     server_name="asset-api",
                     caller_agent=actor,
                     tool_name="update_device_thresholds",
-                    arguments_json=json.dumps(
-                        {
-                            "device_id": device.device_id,
-                            "changed_by": actor,
-                            "action": "create_device",
-                            "changes": threshold_changes,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    arguments_json=json.dumps(audit_payload, ensure_ascii=False),
                     ok=True,
                     error_message=None,
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1235,7 +1515,12 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
         if device.protocol == "http_pull":
             runtime.http_pull_poller.sync_device(device.device_id)
 
-        item = _device_to_item(device, runtime=runtime, latest_health_score=None)
+        item = _device_to_item(
+            device,
+            runtime=runtime,
+            latest_health_score=None,
+            metric_rows=metric_rows,
+        )
         conn = _build_device_connection(request, runtime, device, session=session)
         return DeviceCreatedResponse(device=item, ingest_token=token, connection=conn)
 
@@ -1281,8 +1566,13 @@ def update_device(
                 if new_val != old_val:
                     threshold_changes[field_name] = {"old": old_val, "new": new_val}
 
+        has_metric_rules_update = (
+            "metric_rules" in fields_set and payload.metric_rules is not None
+        )
         restricted_threshold_fields = sorted(
-            set(threshold_changes.keys()) | set(null_non_nullable_thresholds)
+            set(threshold_changes.keys())
+            | set(null_non_nullable_thresholds)
+            | ({"metric_rules"} if has_metric_rules_update else set())
         )
         if (
             restricted_threshold_fields
@@ -1463,6 +1753,20 @@ def update_device(
                     detail={"field": "http_pull_url", "reason": "ssrf_guardrail"},
                 ) from exc
             device.simulator_enabled = False
+        old_thresholds_snapshot: dict[str, float | None] = {
+            "temp_threshold": float(device.temp_threshold),
+            "vibration_threshold": float(device.vibration_threshold),
+            "current_threshold": float(device.current_threshold),
+            "rpm_min_threshold": device.rpm_min_threshold,
+            "rpm_max_threshold": device.rpm_max_threshold,
+        }
+        before_metric_rows = list(
+            session.scalars(
+                select(DeviceMetric).where(DeviceMetric.device_id == device.device_id)
+            ).all()
+        )
+        before_rules_snapshot = build_device_metric_rules(device, before_metric_rows)
+
         if payload.temp_threshold is not None:
             device.temp_threshold = payload.temp_threshold
         if payload.vibration_threshold is not None:
@@ -1498,15 +1802,45 @@ def update_device(
                 resolved_at=now,
             )
 
-        if threshold_changes:
-            existing_builtin_metrics = list(
-                session.scalars(
-                    select(DeviceMetric).where(
-                        DeviceMetric.device_id == device.device_id,
-                        DeviceMetric.metric_key.in_(BUILTIN_METRIC_KEYS),
-                    )
-                ).all()
+        rules_diff: dict[str, Any] | None = None
+        final_metric_rows = before_metric_rows
+        if has_metric_rules_update and payload.metric_rules is not None:
+            explicit_legacy = frozenset(
+                f for f in _THRESHOLD_FIELDS if f in fields_set and getattr(payload, f) is not None
+            ) | frozenset(
+                f for f in ("rpm_min_threshold", "rpm_max_threshold") if f in fields_set
             )
+            final_metric_rows = _apply_device_metric_rules(
+                session,
+                device,
+                payload.metric_rules,
+                now=now,
+                explicit_legacy_fields=explicit_legacy,
+            )
+            if (
+                device.rpm_min_threshold is not None
+                and device.rpm_max_threshold is not None
+                and device.rpm_min_threshold >= device.rpm_max_threshold
+            ):
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "rpm_min_threshold must be strictly less than rpm_max_threshold.",
+                    detail={
+                        "rpm_min_threshold": device.rpm_min_threshold,
+                        "rpm_max_threshold": device.rpm_max_threshold,
+                    },
+                )
+            for field_name, old_val in old_thresholds_snapshot.items():
+                new_val = getattr(device, field_name)
+                if new_val != old_val:
+                    threshold_changes[field_name] = {"old": old_val, "new": new_val}
+            after_rules_snapshot = build_device_metric_rules(device, final_metric_rows)
+            rules_diff = _compute_metric_rules_diff(before_rules_snapshot, after_rules_snapshot)
+        elif threshold_changes:
+            existing_builtin_metrics = [
+                row for row in before_metric_rows if row.metric_key in BUILTIN_METRIC_KEYS
+            ]
             for metric_row in existing_builtin_metrics:
                 if metric_row.metric_key == "temperature":
                     metric_row.min_threshold = None
@@ -1525,22 +1859,27 @@ def update_device(
                     metric_row.max_threshold = device.rpm_max_threshold
                     metric_row.updated_at = now
 
+        has_rules_diff = bool(
+            rules_diff
+            and (rules_diff["added"] or rules_diff["updated"] or rules_diff["removed"])
+        )
+        if threshold_changes or has_rules_diff:
             actor = auth_ctx.user.username if auth_ctx.user is not None else "system"
+            audit_payload: dict[str, Any] = {
+                "device_id": device.device_id,
+                "changed_by": actor,
+                "action": "update_device",
+                "changes": threshold_changes,
+            }
+            if has_rules_diff:
+                audit_payload["metric_rules_diff"] = rules_diff
             session.add(
                 AuditLog(
                     trace_id=f"trace-thresh-{uuid4().hex[:12]}",
                     server_name="asset-api",
                     caller_agent=actor,
                     tool_name="update_device_thresholds",
-                    arguments_json=json.dumps(
-                        {
-                            "device_id": device.device_id,
-                            "changed_by": actor,
-                            "action": "update_device",
-                            "changes": threshold_changes,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    arguments_json=json.dumps(audit_payload, ensure_ascii=False),
                     ok=True,
                     error_message=None,
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1566,6 +1905,7 @@ def update_device(
             device,
             runtime=runtime,
             latest_health_score=float(latest_score) if latest_score is not None else None,
+            metric_rows=final_metric_rows,
         )
 
 

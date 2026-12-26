@@ -242,6 +242,10 @@ class DeviceMetric(Base):
             name="ck_device_metrics_source",
         ),
         CheckConstraint(
+            "severity IN ('warning', 'critical')",
+            name="ck_device_metrics_severity",
+        ),
+        CheckConstraint(
             "precision >= 0 AND precision <= 3",
             name="ck_device_metrics_precision",
         ),
@@ -267,6 +271,18 @@ class DeviceMetric(Base):
     unit: Mapped[str] = mapped_column(String(24), nullable=False, default="", server_default="")
     min_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     max_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    severity: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="warning",
+        server_default="warning",
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
     precision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     visible: Mapped[bool] = mapped_column(
         Boolean,
