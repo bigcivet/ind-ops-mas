@@ -14,10 +14,15 @@ import {
   ArrowRight,
   Bell,
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
+  LayoutGrid,
+  List,
   Lock,
   MoreHorizontal,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -29,6 +34,17 @@ import {
   isTriggerOutsideViewport,
   type FloatingCoords,
 } from "../lib/floating";
+import {
+  MONITOR_PAGE_SIZE,
+  buildLineSummaries,
+  filterDevices,
+  getLineTotalStats,
+  paginateItems,
+  reconcileSelectedLineFilter,
+  resolveMonitorTargetNavigation,
+  type DeviceStatusFilter,
+  type MonitorDensity,
+} from "../lib/lineDeviceLayout";
 import {
   APPLE_EASE,
   APPLE_POPOVER_TRANSITION,
@@ -51,6 +67,7 @@ import { AppleSurface } from "./fx/AppleSurface";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Skeleton } from "./ui/skeleton";
+import { SmartLineSelector } from "./ui/SmartLineSelector";
 
 interface DashboardViewProps {
   userRole: UserRole;
@@ -241,6 +258,10 @@ export function DashboardView({
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [lineFilter, setLineFilter] = useState<string>(initialLineFilter || "all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
+  const [density, setDensity] = useState<MonitorDensity>("standard");
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
     initialDeviceId ?? null,
   );
@@ -262,6 +283,22 @@ export function DashboardView({
   );
 
   const selectedDeviceIdRef = useRef<string | null>(null);
+  const visibleDevicesRef = useRef<DeviceItem[]>([]);
+  const sparklinesByDeviceRef = useRef<Record<string, TelemetryPoint[]>>(sparklinesByDevice);
+  const pendingTargetRef = useRef<{
+    lineId: string | null;
+    deviceId: string | null;
+    seq: number;
+  } | null>(
+    initialDeviceId || initialLineFilter
+      ? {
+          lineId: initialLineFilter ?? null,
+          deviceId: initialDeviceId ?? null,
+          seq: initialSelectSeq ?? 0,
+        }
+      : null,
+  );
+  const lastHandledTargetSeqRef = useRef<number>(-1);
   const overviewAbortRef = useRef<AbortController | null>(null);
   const sparklinesAbortRef = useRef<AbortController | null>(null);
   const silentInFlightRef = useRef<boolean>(false);
@@ -278,6 +315,10 @@ export function DashboardView({
   }, [selectedDeviceId]);
 
   useEffect(() => {
+    sparklinesByDeviceRef.current = sparklinesByDevice;
+  }, [sparklinesByDevice]);
+
+  useEffect(() => {
     return () => {
       if (moreFocusRafRef.current !== null) {
         cancelAnimationFrame(moreFocusRafRef.current);
@@ -286,12 +327,21 @@ export function DashboardView({
     };
   }, []);
 
+  // Capture incoming cross-page monitorTarget jumps
   useEffect(() => {
-    if (initialLineFilter) {
-      setLineFilter(initialLineFilter);
-    }
+    const seq = initialSelectSeq ?? 0;
+    if (!initialDeviceId && !initialLineFilter) return;
+    if (lastHandledTargetSeqRef.current === seq) return;
+    pendingTargetRef.current = {
+      lineId: initialLineFilter ?? null,
+      deviceId: initialDeviceId ?? null,
+      seq,
+    };
     if (initialDeviceId) {
       setSelectedDeviceId(initialDeviceId);
+    } else if (initialLineFilter) {
+      setLineFilter(initialLineFilter);
+      setCurrentPage(1);
     }
   }, [initialDeviceId, initialLineFilter, initialSelectSeq]);
 
@@ -500,8 +550,12 @@ export function DashboardView({
           return prioritized ? prioritized.device_id : null;
         });
 
+        const sparklineTargets =
+          visibleDevicesRef.current.length > 0
+            ? visibleDevicesRef.current
+            : devRes.devices.slice(0, MONITOR_PAGE_SIZE);
         void fetchSparklinesForDevices(
-          devRes.devices,
+          sparklineTargets,
           signal,
           telRes ? targetDeviceId : null,
         );
@@ -684,8 +738,12 @@ export function DashboardView({
         });
 
         if (shouldSyncAllSparklines) {
+          const sparklineTargets =
+            visibleDevicesRef.current.length > 0
+              ? visibleDevicesRef.current
+              : devRes.devices.slice(0, MONITOR_PAGE_SIZE);
           await fetchSparklinesForDevices(
-            devRes.devices,
+            sparklineTargets,
             controller.signal,
             targetDeviceId,
           );
@@ -740,46 +798,6 @@ export function DashboardView({
     };
   }, [fetchSparklinesForDevices, liveEnabled]);
 
-  const lineOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const line of productionLines) {
-      map.set(line.line_id, line.name);
-    }
-    for (const dev of devices) {
-      if (!map.has(dev.line_id)) {
-        map.set(dev.line_id, dev.line_id);
-      }
-    }
-    return Array.from(map.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([lineId, name]) => ({ lineId, name }));
-  }, [devices, productionLines]);
-
-  const deviceNameById = useMemo(() => {
-    const map: Record<string, string> = Object.create(null);
-    for (const d of devices) {
-      map[d.device_id] = d.name;
-    }
-    return map;
-  }, [devices]);
-
-  const filteredDevices = useMemo(() => {
-    if (lineFilter === "all") return devices;
-    return devices.filter((d) => d.line_id === lineFilter);
-  }, [devices, lineFilter]);
-
-  useEffect(() => {
-    if (filteredDevices.length === 0) return;
-    if (!selectedDeviceId || !filteredDevices.some((d) => d.device_id === selectedDeviceId)) {
-      setSelectedDeviceId(filteredDevices[0].device_id);
-    }
-  }, [filteredDevices, selectedDeviceId]);
-
-  const selectedDevice = useMemo(
-    () => devices.find((d) => d.device_id === selectedDeviceId) ?? null,
-    [devices, selectedDeviceId],
-  );
-
   const activeAlerts = useMemo(() => {
     return alerts
       .filter((a) => a.status !== "resolved")
@@ -791,6 +809,205 @@ export function DashboardView({
         return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       });
   }, [alerts]);
+
+  const activeAlertDeviceIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const alert of activeAlerts) {
+      set.add(alert.device_id);
+    }
+    return set;
+  }, [activeAlerts]);
+
+  const activeAlertCountByDevice = useMemo(() => {
+    const counts: Record<string, number> = Object.create(null);
+    for (const alert of activeAlerts) {
+      counts[alert.device_id] = (counts[alert.device_id] ?? 0) + 1;
+    }
+    return counts;
+  }, [activeAlerts]);
+
+  const lineSummaries = useMemo(
+    () => buildLineSummaries(productionLines, devices, activeAlerts),
+    [activeAlerts, devices, productionLines],
+  );
+
+  const lineTotals = useMemo(
+    () => getLineTotalStats(lineSummaries, devices, activeAlerts),
+    [activeAlerts, devices, lineSummaries],
+  );
+
+  const lineNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const line of lineSummaries) {
+      map.set(line.line_id, line.name);
+    }
+    return map;
+  }, [lineSummaries]);
+
+  const deviceNameById = useMemo(() => {
+    const map: Record<string, string> = Object.create(null);
+    for (const d of devices) {
+      map[d.device_id] = d.name;
+    }
+    return map;
+  }, [devices]);
+
+  // Reconcile lineFilter if selected line disappears after refresh
+  useEffect(() => {
+    if (lineSummaries.length === 0) return;
+    setLineFilter((prev) => reconcileSelectedLineFilter(prev, lineSummaries));
+  }, [lineSummaries]);
+
+  // Resolve pending monitorTarget once devices arrive (clears blocking filters & jumps to target page)
+  useEffect(() => {
+    const pending = pendingTargetRef.current;
+    if (!pending) return;
+    if (devices.length === 0) return;
+
+    const resolution = resolveMonitorTargetNavigation({
+      targetDeviceId: pending.deviceId,
+      targetLineId: pending.lineId,
+      devices,
+      currentLineFilter: lineFilter,
+      currentSearchQuery: searchQuery,
+      currentStatusFilter: statusFilter,
+      pageSize: MONITOR_PAGE_SIZE,
+      activeAlertDeviceIds,
+      lineNameById,
+    });
+
+    pendingTargetRef.current = null;
+    lastHandledTargetSeqRef.current = pending.seq;
+
+    if (resolution.nextLineFilter !== lineFilter) {
+      setLineFilter(resolution.nextLineFilter);
+    }
+    if (resolution.nextSearchQuery !== searchQuery) {
+      setSearchQuery(resolution.nextSearchQuery);
+    }
+    if (resolution.nextStatusFilter !== statusFilter) {
+      setStatusFilter(resolution.nextStatusFilter);
+    }
+    setCurrentPage(resolution.nextPage);
+    if (resolution.resolvedDeviceId) {
+      setSelectedDeviceId(resolution.resolvedDeviceId);
+    }
+  }, [
+    activeAlertDeviceIds,
+    devices,
+    lineFilter,
+    lineNameById,
+    searchQuery,
+    statusFilter,
+  ]);
+
+  const lineScopedDevices = useMemo(() => {
+    if (lineFilter === "all") return devices;
+    return devices.filter((d) => d.line_id === lineFilter);
+  }, [devices, lineFilter]);
+
+  const statusCounts = useMemo(() => {
+    let alertCount = 0;
+    let onlineCount = 0;
+    let offlineCount = 0;
+    for (const dev of lineScopedDevices) {
+      if (dev.status === "offline") offlineCount += 1;
+      else onlineCount += 1;
+      if (
+        dev.status === "warning" ||
+        dev.status === "fault" ||
+        activeAlertDeviceIds.has(dev.device_id)
+      ) {
+        alertCount += 1;
+      }
+    }
+    return {
+      all: lineScopedDevices.length,
+      alert: alertCount,
+      online: onlineCount,
+      offline: offlineCount,
+    };
+  }, [activeAlertDeviceIds, lineScopedDevices]);
+
+  const filteredDevices = useMemo(
+    () =>
+      filterDevices({
+        devices,
+        lineFilter,
+        statusFilter,
+        query: searchQuery,
+        activeAlertDeviceIds,
+        lineNameById,
+      }),
+    [activeAlertDeviceIds, devices, lineFilter, lineNameById, searchQuery, statusFilter],
+  );
+
+  const paginatedDevices = useMemo(
+    () => paginateItems(filteredDevices, currentPage, MONITOR_PAGE_SIZE),
+    [currentPage, filteredDevices],
+  );
+
+  // Clamp page automatically when filtered total shrinks
+  useEffect(() => {
+    if (paginatedDevices.page !== currentPage) {
+      setCurrentPage(paginatedDevices.page);
+    }
+  }, [currentPage, paginatedDevices.page]);
+
+  // Keep visible page devices synced for bounded sparkline fetches
+  useEffect(() => {
+    visibleDevicesRef.current = paginatedDevices.items;
+    if (density !== "standard" || paginatedDevices.items.length === 0) return;
+    const missing = paginatedDevices.items.filter(
+      (dev) =>
+        dev.device_id !== selectedDeviceIdRef.current &&
+        !getOwn(sparklinesByDeviceRef.current, dev.device_id),
+    );
+    if (missing.length > 0) {
+      void fetchSparklinesForDevices(missing, undefined, selectedDeviceIdRef.current);
+    }
+  }, [density, fetchSparklinesForDevices, paginatedDevices.items]);
+
+  // Keep a valid device selected when filters narrow the list (without overriding pending monitorTarget)
+  useEffect(() => {
+    if (pendingTargetRef.current) return;
+    if (filteredDevices.length === 0) return;
+    if (!selectedDeviceId || !filteredDevices.some((d) => d.device_id === selectedDeviceId)) {
+      setSelectedDeviceId(filteredDevices[0].device_id);
+    }
+  }, [filteredDevices, selectedDeviceId]);
+
+  const navigateToMonitorDevice = useCallback(
+    (deviceId: string, preferredLineId?: string | null) => {
+      const resolution = resolveMonitorTargetNavigation({
+        targetDeviceId: deviceId,
+        targetLineId: preferredLineId ?? null,
+        devices,
+        currentLineFilter: lineFilter,
+        currentSearchQuery: searchQuery,
+        currentStatusFilter: statusFilter,
+        pageSize: MONITOR_PAGE_SIZE,
+        activeAlertDeviceIds,
+        lineNameById,
+      });
+      setLineFilter(resolution.nextLineFilter);
+      setSearchQuery(resolution.nextSearchQuery);
+      setStatusFilter(resolution.nextStatusFilter);
+      setCurrentPage(resolution.nextPage);
+      if (resolution.resolvedDeviceId) {
+        setSelectedDeviceId(resolution.resolvedDeviceId);
+      }
+    },
+    [activeAlertDeviceIds, devices, lineFilter, lineNameById, searchQuery, statusFilter],
+  );
+
+  const selectedDevice = useMemo(
+    () => devices.find((d) => d.device_id === selectedDeviceId) ?? null,
+    [devices, selectedDeviceId],
+  );
+
+  const hasActiveFilters =
+    lineFilter !== "all" || statusFilter !== "all" || searchQuery.trim().length > 0;
 
   const selectedDeviceAlerts = useMemo(
     () => activeAlerts.filter((a) => a.device_id === selectedDeviceId),
@@ -845,62 +1062,62 @@ export function DashboardView({
 
       {/* Apple Stocks / macOS Sonoma Frameless Master-Detail Layout */}
       <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 items-start">
-        {/* LEFT FRAMELESS SIDEBAR (4 Cols): Quiet Watchlist + Unified Monochrome Sparklines */}
-        <aside className="lg:col-span-4 lg:border-r lg:border-[var(--glass-hairline)] lg:pr-6 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5">
-              <button
-                type="button"
-                data-monitor-line-tab="all"
-                onClick={() => setLineFilter("all")}
-                className={cn(
-                  "relative rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                  lineFilter === "all"
-                    ? "text-[var(--text-primary)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                )}
-              >
-                {lineFilter === "all" && (
-                  <motion.span
-                    layoutId="monitor-line-filter-pill"
-                    transition={APPLE_SPRING}
-                    aria-hidden="true"
-                    className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                  />
-                )}
-                <span className="relative z-10">全部</span>
-              </button>
-              {lineOptions.map((line) => {
-                const active = lineFilter === line.lineId;
-                return (
-                  <button
-                    key={line.lineId}
-                    type="button"
-                    title={line.name}
-                    data-monitor-line-tab={line.lineId}
-                    onClick={() => setLineFilter(line.lineId)}
-                    className={cn(
-                      "relative rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                      active
-                        ? "text-[var(--text-primary)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
-                    )}
-                  >
-                    {active && (
-                      <motion.span
-                        layoutId="monitor-line-filter-pill"
-                        transition={APPLE_SPRING}
-                        aria-hidden="true"
-                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                      />
-                    )}
-                    <span className="relative z-10">{line.lineId}</span>
-                  </button>
-                );
-              })}
+        {/* LEFT FRAMELESS SIDEBAR (4 Cols): Smart Line Filter + Watchlist Toolbar + Paginated List */}
+        <aside className="lg:col-span-4 lg:border-r lg:border-[var(--glass-hairline)] lg:pr-6 space-y-3 min-w-0">
+          {/* Row 1: Watchlist Summary + View Density + Live Controls */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-xs">
+              <span className="font-semibold text-[var(--text-primary)]">设备监控</span>
+              <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                {filteredDevices.length === devices.length
+                  ? `${devices.length}`
+                  : `${filteredDevices.length}/${devices.length}`}
+              </span>
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
+              {/* View Density Toggle (Standard Card / Compact List) */}
+              <div
+                role="group"
+                aria-label="设备列表视图密度"
+                data-monitor-density-toggle="true"
+                data-density={density}
+                className="inline-flex items-center rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={density === "standard"}
+                  title="标准卡片视图"
+                  data-monitor-density-btn="standard"
+                  onClick={() => setDensity("standard")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    density === "standard"
+                      ? "liquid-pill-active text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  <LayoutGrid className="h-3 w-3" />
+                  <span className="hidden sm:inline">标准</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={density === "compact"}
+                  title="紧凑列表视图"
+                  data-monitor-density-btn="compact"
+                  onClick={() => setDensity("compact")}
+                  className={cn(
+                    "inline-flex h-6 items-center gap-1 rounded-full px-2 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    density === "compact"
+                      ? "liquid-pill-active text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  )}
+                >
+                  <List className="h-3 w-3" />
+                  <span className="hidden sm:inline">紧凑</span>
+                </button>
+              </div>
+
               <button
                 type="button"
                 role="switch"
@@ -914,7 +1131,7 @@ export function DashboardView({
                 data-live-toggle="true"
                 onClick={() => setLiveEnabled((v) => !v)}
                 className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
                   liveEnabled
                     ? "text-[var(--text-secondary)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)]",
@@ -946,6 +1163,116 @@ export function DashboardView({
             </div>
           </div>
 
+          {/* Row 2: Single-Line Smart Production Line Filter (<=4 segmented pills / >4 searchable combobox) */}
+          <div data-monitor-line-bar="true" className="min-w-0">
+            <SmartLineSelector
+              lines={lineSummaries}
+              value={lineFilter}
+              onChange={(nextLine) => {
+                setLineFilter(nextLine);
+                setCurrentPage(1);
+              }}
+              totalDevices={lineTotals.deviceCount}
+              totalOnline={lineTotals.onlineCount}
+              totalAlerts={lineTotals.alertCount}
+              mode="auto"
+              pillLayoutId="monitor-line-filter-pill"
+              testScope="monitor"
+            />
+          </div>
+
+          {/* Row 3: Lightweight Device Search & Status Filter Toolbar */}
+          <div data-monitor-filter-toolbar="true" className="space-y-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="搜索设备名 / ID / 类型 / 产线…"
+                aria-label="搜索监控设备"
+                data-monitor-device-search="true"
+                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清空设备搜索"
+                  data-monitor-search-clear="true"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setCurrentPage(1);
+                  }}
+                  className="absolute right-2 top-2 flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <div
+              role="tablist"
+              aria-label="设备状态筛选"
+              data-monitor-status-filter="true"
+              className="grid grid-cols-4 gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+            >
+              {(
+                [
+                  { id: "all", label: "全部", count: statusCounts.all },
+                  { id: "alert", label: "告警", count: statusCounts.alert },
+                  { id: "online", label: "在线", count: statusCounts.online },
+                  { id: "offline", label: "离线", count: statusCounts.offline },
+                ] as const
+              ).map((opt) => {
+                const active = statusFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-monitor-status-tab={opt.id}
+                    onClick={() => {
+                      setStatusFilter(opt.id);
+                      setCurrentPage(1);
+                    }}
+                    className={cn(
+                      "relative inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full px-1.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      active
+                        ? "text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="monitor-status-filter-pill"
+                        transition={APPLE_SPRING}
+                        aria-hidden="true"
+                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
+                    {opt.id === "alert" && opt.count > 0 && (
+                      <span
+                        className={cn(
+                          "relative z-10 font-mono text-[10px] tabular-nums",
+                          active
+                            ? "text-amber-600 dark:text-amber-300"
+                            : "text-amber-600/90 dark:text-amber-400/90",
+                        )}
+                      >
+                        {opt.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Frameless Device Watchlist */}
           <div>
             {loadingDevices && devices.length === 0 ? (
@@ -955,12 +1282,35 @@ export function DashboardView({
                 ))}
               </div>
             ) : filteredDevices.length === 0 ? (
-              <div className="py-12 text-center text-xs text-[var(--text-muted)]">
-                当前产线筛选下暂无设备。
+              <div
+                data-monitor-empty-list="true"
+                className="space-y-2.5 rounded-2xl border border-dashed border-[var(--glass-border)] py-10 text-center text-xs text-[var(--text-muted)]"
+              >
+                <div>当前筛选条件下暂无匹配设备。</div>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    data-monitor-reset-filters="true"
+                    onClick={() => {
+                      setLineFilter("all");
+                      setSearchQuery("");
+                      setStatusFilter("all");
+                      setCurrentPage(1);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>清除全部筛选</span>
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="space-y-1">
-                {filteredDevices.map((dev, idx) => {
+              <div
+                data-monitor-device-list="true"
+                data-density={density}
+                className={cn(density === "compact" ? "space-y-0.5" : "space-y-1")}
+              >
+                {paginatedDevices.items.map((dev, idx) => {
                   const isSelected = dev.device_id === selectedDeviceId;
                   const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
                   const score = dev.latest_health_score;
@@ -973,6 +1323,91 @@ export function DashboardView({
                     latestPoint && Number.isFinite(latestPoint.temperature)
                       ? latestPoint.temperature
                       : null;
+                  const devAlertCount = getOwn(activeAlertCountByDevice, dev.device_id) ?? 0;
+
+                  if (density === "compact") {
+                    return (
+                      <motion.div
+                        key={dev.device_id}
+                        role="button"
+                        tabIndex={0}
+                        initial={prefersReduced ? false : { opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{
+                          duration: 0.16,
+                          delay: appleStaggerDelay(idx, 0.015),
+                          ease: APPLE_EASE,
+                        }}
+                        data-monitor-device-item={dev.device_id}
+                        data-monitor-row-density="compact"
+                        data-selected={isSelected ? "true" : undefined}
+                        onClick={() => setSelectedDeviceId(dev.device_id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedDeviceId(dev.device_id);
+                          }
+                        }}
+                        className={cn(
+                          "relative flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                          !isSelected &&
+                            "hover:bg-black/[0.028] dark:hover:bg-white/[0.032]",
+                        )}
+                      >
+                        {isSelected && (
+                          <motion.div
+                            layoutId="monitor-device-active"
+                            transition={APPLE_SPRING}
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 rounded-xl bg-white/90 dark:bg-white/[0.075] shadow-[0_2px_10px_-4px_rgba(0,0,0,0.08)] dark:shadow-none ring-1 ring-inset ring-black/[0.05] dark:ring-white/[0.08]"
+                          />
+                        )}
+
+                        <div className="relative z-10 flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            title={st.label}
+                            className={cn("h-[5px] w-[5px] shrink-0 rounded-full", st.dot)}
+                          />
+                          <span
+                            className={cn(
+                              "truncate text-xs tracking-tight",
+                              isSelected
+                                ? "font-medium text-[var(--text-primary)]"
+                                : "text-[var(--text-primary)]/90",
+                            )}
+                          >
+                            {dev.name}
+                          </span>
+                          <span className="hidden sm:inline shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {dev.device_id}
+                          </span>
+                        </div>
+
+                        <div className="relative z-10 flex shrink-0 items-center gap-2">
+                          {devAlertCount > 0 && (
+                            <span className="inline-flex items-center rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-amber-700 dark:text-amber-300">
+                              {devAlertCount}
+                            </span>
+                          )}
+                          <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                            {dev.line_id}
+                          </span>
+                          <span
+                            className={cn(
+                              "min-w-[32px] text-right font-mono text-[11.5px] tabular-nums",
+                              isSelected
+                                ? "font-medium text-[var(--text-primary)]"
+                                : "text-[var(--text-muted)]",
+                            )}
+                          >
+                            {score !== null && Number.isFinite(score)
+                              ? score.toFixed(1)
+                              : "—"}
+                          </span>
+                        </div>
+                      </motion.div>
+                    );
+                  }
 
                   return (
                     <motion.div
@@ -987,6 +1422,7 @@ export function DashboardView({
                         ease: APPLE_EASE,
                       }}
                       data-monitor-device-item={dev.device_id}
+                      data-monitor-row-density="standard"
                       data-selected={isSelected ? "true" : undefined}
                       onClick={() => setSelectedDeviceId(dev.device_id)}
                       onKeyDown={(e) => {
@@ -1016,15 +1452,25 @@ export function DashboardView({
                           className={cn("h-[5px] w-[5px] shrink-0 rounded-full", st.dot)}
                         />
                         <div className="min-w-0 flex-1">
-                          <div
-                            className={cn(
-                              "truncate text-[13.5px] leading-snug tracking-tight transition-colors",
-                              isSelected
-                                ? "font-medium text-[var(--text-primary)]"
-                                : "font-normal text-[var(--text-primary)]/90",
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "truncate text-[13.5px] leading-snug tracking-tight transition-colors",
+                                isSelected
+                                  ? "font-medium text-[var(--text-primary)]"
+                                  : "font-normal text-[var(--text-primary)]/90",
+                              )}
+                            >
+                              {dev.name}
+                            </span>
+                            {devAlertCount > 0 && (
+                              <span
+                                title={`${devAlertCount} 条活跃告警`}
+                                className="inline-flex shrink-0 items-center rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums text-amber-700 dark:text-amber-300"
+                              >
+                                {devAlertCount}
+                              </span>
                             )}
-                          >
-                            {dev.name}
                           </div>
                           <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
                             <span className="truncate">{dev.device_id}</span>
@@ -1069,6 +1515,46 @@ export function DashboardView({
                     </motion.div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Watchlist Pagination Footer (> 12 devices) */}
+            {paginatedDevices.hasPagination && (
+              <div
+                data-monitor-pagination="true"
+                className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--glass-hairline)] pt-2.5 text-[11px] text-[var(--text-muted)]"
+              >
+                <span className="font-mono tabular-nums">
+                  {paginatedDevices.startIndex + 1}–{paginatedDevices.endIndex} /{" "}
+                  {paginatedDevices.totalItems} · 第 {paginatedDevices.page}/
+                  {paginatedDevices.totalPages} 页
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="上一页设备"
+                    data-monitor-page-prev="true"
+                    disabled={paginatedDevices.page <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="下一页设备"
+                    data-monitor-page-next="true"
+                    disabled={paginatedDevices.page >= paginatedDevices.totalPages}
+                    onClick={() =>
+                      setCurrentPage((p) =>
+                        Math.min(paginatedDevices.totalPages, p + 1),
+                      )
+                    }
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1313,7 +1799,7 @@ export function DashboardView({
                               key={alert.alert_id}
                               type="button"
                               onClick={() => {
-                                setSelectedDeviceId(alert.device_id);
+                                navigateToMonitorDevice(alert.device_id);
                                 setOtherAlertsOpen(false);
                               }}
                               className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
