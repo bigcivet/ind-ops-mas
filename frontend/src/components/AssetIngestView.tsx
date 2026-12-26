@@ -749,7 +749,7 @@ export function AssetIngestView({
     try {
       const res = await apiClient.pullDeviceNow(device.device_id);
       if (!mountedRef.current) return;
-      if (fromConnModal) {
+      if (fromConnModal && connActiveDeviceIdRef.current === device.device_id) {
         setConnPullReceipt(res);
       }
       if (res.ok) {
@@ -1165,6 +1165,7 @@ export function AssetIngestView({
     setConnModalOpen(false);
     setShowToken(false);
     setConnData(null);
+    setConnPullReceipt(null);
     setConnLoading(false);
   }, []);
 
@@ -3435,7 +3436,7 @@ export function AssetIngestView({
                 </RippleButton>
               </div>
 
-              {connPullReceipt && (
+              {connPullReceipt && connPullReceipt.device_id === connData.device_id && (
                 <div
                   data-http-pull-receipt="true"
                   className={cn(

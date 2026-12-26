@@ -114,12 +114,15 @@ _BLOCKED_IPV4_NETWORKS: Final[tuple[ipaddress.IPv4Network, ...]] = (
     ipaddress.IPv4Network("224.0.0.0/4"),
     ipaddress.IPv4Network("240.0.0.0/4"),
 )
+_CGNAT_IPV4_NETWORK: Final[ipaddress.IPv4Network] = ipaddress.IPv4Network("100.64.0.0/10")
 _BLOCKED_IPV6_NETWORKS: Final[tuple[ipaddress.IPv6Network, ...]] = (
     ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("100::/64"),
     ipaddress.IPv6Network("fe80::/10"),
     ipaddress.IPv6Network("ff00::/8"),
     ipaddress.IPv6Network("fd00:ec2::254/128"),
 )
+_PRIVATE_IPV6_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fc00::/7")
 _IPV4_OBFUSCATED_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)){0,3}$",
     flags=re.IGNORECASE,
@@ -581,15 +584,17 @@ def encrypt_headers_dict(
     *,
     master_key: bytes,
 ) -> dict[str, str]:
-    """Encrypt sensitive header values before JSON persistence."""
+    """Uniformly encrypt all HTTP header values before JSON persistence.
+
+    Encrypting every value (rather than only sensitive keys) eliminates plaintext/ciphertext
+    mixing and guarantees literal values starting with ``enc:v1:`` never collide with the
+    storage format prefix.
+    """
     if not headers:
         return {}
     out: dict[str, str] = {}
     for name, val in headers.items():
-        if is_sensitive_header_name(name) and val:
-            out[name] = encrypt_secret(val, master_key=master_key)
-        else:
-            out[name] = val
+        out[name] = encrypt_secret(val, master_key=master_key) if val else ""
     return out
 
 
@@ -598,7 +603,7 @@ def decrypt_headers_dict(
     *,
     master_key: bytes,
 ) -> dict[str, str]:
-    """Decrypt sensitive header values previously persisted by ``encrypt_headers_dict``."""
+    """Decrypt header values previously persisted by ``encrypt_headers_dict``."""
     if not stored:
         return {}
     out: dict[str, str] = {}
@@ -668,12 +673,30 @@ def _validate_ip_address(
     *,
     allow_private_and_loopback: bool,
 ) -> None:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        _validate_ip_address(
-            ip_obj.ipv4_mapped,
-            allow_private_and_loopback=allow_private_and_loopback,
-        )
-        return
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            _validate_ip_address(
+                ip_obj.ipv4_mapped,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
+        if ip_obj.sixtofour is not None:
+            _validate_ip_address(
+                ip_obj.sixtofour,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            _validate_ip_address(
+                server_ip,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            _validate_ip_address(
+                client_ip,
+                allow_private_and_loopback=allow_private_and_loopback,
+            )
+            return
 
     if isinstance(ip_obj, ipaddress.IPv4Address):
         for net in _BLOCKED_IPV4_NETWORKS:
@@ -685,30 +708,41 @@ def _validate_ip_address(
             raise SsrfValidationError(
                 f"目标 IP 地址 {ip_obj} 属于受禁保留地址，已被 SSRF 防护拦截。"
             )
-        if not allow_private_and_loopback and (ip_obj.is_loopback or ip_obj.is_private):
+        if not allow_private_and_loopback and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj in _CGNAT_IPV4_NETWORK
+            or not ip_obj.is_global
+        ):
             raise SsrfValidationError(
-                f"目标 IP 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+                f"目标 IP 地址 {ip_obj} 属于内网、CGNAT 或非公网地址，当前策略禁止访问。"
             )
         return
 
-    # IPv6
+    # IPv6: block cloud metadata, unspecified, link-local, and multicast unconditionally
     for net in _BLOCKED_IPV6_NETWORKS:
         if ip_obj in net:
             raise SsrfValidationError(
                 f"目标 IPv6 地址 {ip_obj} 属于受禁网段（云元数据/链路本地/未指定地址），已被 SSRF 防护拦截。"
             )
-    if (
-        ip_obj.is_unspecified
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-    ):
+    if ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast:
         raise SsrfValidationError(
             f"目标 IPv6 地址 {ip_obj} 属于受禁地址，已被 SSRF 防护拦截。"
         )
-    if not allow_private_and_loopback and (ip_obj.is_loopback or ip_obj.is_private):
+    # Check loopback/ULA private BEFORE is_reserved (Python 3.12 marks ::1 as both loopback and reserved)
+    if ip_obj.is_loopback or ip_obj in _PRIVATE_IPV6_NETWORK:
+        if not allow_private_and_loopback:
+            raise SsrfValidationError(
+                f"目标 IPv6 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+            )
+        return
+    if ip_obj.is_reserved or ip_obj.is_private:
         raise SsrfValidationError(
-            f"目标 IPv6 地址 {ip_obj} 属于内网或本地环回地址，当前策略禁止访问。"
+            f"目标 IPv6 地址 {ip_obj} 属于受禁保留地址，已被 SSRF 防护拦截。"
+        )
+    if not allow_private_and_loopback and not ip_obj.is_global:
+        raise SsrfValidationError(
+            f"目标 IPv6 地址 {ip_obj} 属于非公网地址，当前策略禁止访问。"
         )
 
 

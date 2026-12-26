@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,8 @@ from ind_ops_mas.contracts import (
     HttpPullNowResponse,
     LoginResponse,
     PublicIngestEndpointsResponse,
+    SqlGuardrailError,
+    validate_readonly_sql,
 )
 from ind_ops_mas.db import (
     Alert,
@@ -35,8 +38,13 @@ from ind_ops_mas.db import (
     get_session_factory,
     init_db,
 )
+from ind_ops_mas.mcp_servers.telemetry_mcp import (
+    execute_readonly_sql,
+    open_readonly_sqlite_connection,
+)
 from ind_ops_mas.mqtt import (
     ExternalMqttManager,
+    HttpPullPoller,
     SimpleMqttClient,
     ThreadedMqttBroker,
     safe_http_pull_get,
@@ -46,6 +54,8 @@ from ind_ops_mas.security import (
     is_sensitive_header_name,
     mask_header_value,
     sanitize_headers_for_log,
+    validate_safe_http_url,
+    validate_safe_network_target,
 )
 
 
@@ -1079,3 +1089,461 @@ def test_http_pull_e2e_ingest_alerts_headers_no_redirect_truncation_and_lifecycl
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Security Review Regression Suite (P1-1..P1-4 & P2-2)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_ssrf_blocks_cgnat_ipv4_mapped_sixtofour_and_teredo(tmp_path: Path) -> None:
+    # Teredo address 2001:0:4136:e378:8000:63bf:5601:5601 embeds client IPv4 169.254.169.254
+    teredo_metadata = "2001:0:4136:e378:8000:63bf:5601:5601"
+    # Teredo address 2001:0:4136:e378:8000:63bf:9bbf:fffe embeds client IPv4 100.64.0.1
+    teredo_cgnat = "2001:0:4136:e378:8000:63bf:9bbf:fffe"
+
+    # Default policy (allow_private_and_loopback=False): block CGNAT, mapped, 6to4, Teredo
+    blocked_default_hosts = (
+        "100.64.0.1",
+        "100.127.255.254",
+        "100.100.100.200",
+        "::ffff:100.64.0.1",
+        "2002:a9fe:a9fe::1",
+        "2002:6440:0001::1",
+        teredo_metadata,
+        teredo_cgnat,
+    )
+    for host in blocked_default_hosts:
+        url_host = f"[{host}]" if ":" in host else host
+        with pytest.raises(SsrfValidationError):
+            validate_safe_http_url(
+                f"http://{url_host}/metrics",
+                allow_private_and_loopback=False,
+                resolve_dns=False,
+            )
+        with pytest.raises(SsrfValidationError):
+            validate_safe_network_target(
+                host,
+                1883,
+                allow_private_and_loopback=False,
+                resolve_dns=False,
+            )
+
+    # Even with allow_private_and_loopback=True, cloud metadata & embedded metadata stay ALWAYS blocked
+    for always_blocked in ("100.100.100.200", "2002:a9fe:a9fe::1", teredo_metadata):
+        url_host = f"[{always_blocked}]" if ":" in always_blocked else always_blocked
+        with pytest.raises(SsrfValidationError):
+            validate_safe_http_url(
+                f"http://{url_host}/latest/meta-data/",
+                allow_private_and_loopback=True,
+                resolve_dns=False,
+            )
+        with pytest.raises(SsrfValidationError):
+            validate_safe_network_target(
+                always_blocked,
+                1883,
+                allow_private_and_loopback=True,
+                resolve_dns=False,
+            )
+
+    # API-level 422 enforcement for both HTTP Pull and External MQTT
+    cfg = Settings(
+        _env_file=None,
+        auth_required=False,
+        live_telemetry=False,
+        embedded_mqtt_broker=False,
+        allow_private_pull_targets=False,
+        local_key_path=str(tmp_path / ".local_key"),
+    )
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1-1-ssrf.db"),
+        settings=cfg,
+        mount_frontend=False,
+    )
+    with TestClient(app) as client:
+        for host in ("100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1", "2002:a9fe:a9fe::1"):
+            url_host = f"[{host}]" if ":" in host else host
+            r_pull = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "p1-1-pull",
+                    "name": "CGNAT Pull",
+                    "line_id": "line-a",
+                    "device_type": "vibration_sensor",
+                    "protocol": "http_pull",
+                    "simulator_enabled": False,
+                    "http_pull_url": f"http://{url_host}/telemetry",
+                },
+            )
+            assert r_pull.status_code == 422, f"HTTP Pull must reject {host}"
+
+            r_mqtt = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "p1-1-mqtt",
+                    "name": "CGNAT MQTT",
+                    "line_id": "line-a",
+                    "device_type": "vibration_sensor",
+                    "protocol": "mqtt",
+                    "simulator_enabled": False,
+                    "mqtt_broker_mode": "custom",
+                    "mqtt_broker_host": host,
+                    "mqtt_broker_port": 1883,
+                },
+            )
+            assert r_mqtt.status_code == 422, f"External MQTT must reject {host}"
+
+
+def test_p1_2_ipv6_loopback_and_dual_stack_localhost_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _dual_stack_localhost(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8080, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8080)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _dual_stack_localhost)
+
+    # allow_private_and_loopback=False -> block [::1] and dual-stack localhost
+    with pytest.raises(SsrfValidationError):
+        validate_safe_http_url("http://[::1]:8080/metrics", allow_private_and_loopback=False)
+    with pytest.raises(SsrfValidationError):
+        validate_safe_http_url("http://localhost:8080/metrics", allow_private_and_loopback=False)
+    with pytest.raises(SsrfValidationError):
+        validate_safe_network_target("localhost", 1883, allow_private_and_loopback=False)
+
+    # allow_private_and_loopback=True -> allow [::1] and dual-stack localhost (even on Python 3.12)
+    assert (
+        validate_safe_http_url("http://[::1]:8080/metrics", allow_private_and_loopback=True)
+        == "http://[::1]:8080/metrics"
+    )
+    assert (
+        validate_safe_http_url("http://localhost:8080/metrics", allow_private_and_loopback=True)
+        == "http://localhost:8080/metrics"
+    )
+    ips = validate_safe_network_target("localhost", 1883, allow_private_and_loopback=True)
+    assert "::1" in ips and "127.0.0.1" in ips
+
+    # Unspecified, link-local, cloud metadata, and other reserved IPv6 stay ALWAYS blocked
+    for always_blocked_v6 in ("::", "fe80::1", "fd00:ec2::254", "100::1"):
+        with pytest.raises(SsrfValidationError):
+            validate_safe_http_url(
+                f"http://[{always_blocked_v6}]/x",
+                allow_private_and_loopback=True,
+                resolve_dns=False,
+            )
+
+
+def test_p1_3_telemetry_mcp_blocks_mqtt_password_and_http_pull_headers_both_layers(
+    tmp_path: Path,
+) -> None:
+    # Layer 1: lexical SQL guardrail in contracts/mcp_tools.py
+    blocked_lexical_queries = (
+        "SELECT mqtt_password FROM devices LIMIT 5",
+        "SELECT http_pull_headers_json FROM devices LIMIT 5",
+        'SELECT "mqtt_password" FROM devices LIMIT 5',
+        "SELECT `http_pull_headers_json` FROM devices LIMIT 5",
+        "SELECT [mqtt_password] FROM devices LIMIT 5",
+        "SELECT device_id FROM devices WHERE mqtt_password IS NOT NULL LIMIT 5",
+    )
+    for sql in blocked_lexical_queries:
+        with pytest.raises(SqlGuardrailError):
+            validate_readonly_sql(sql)
+
+    # Layer 2: SQLite runtime authorizer in telemetry_mcp.py (including SELECT * and raw SQLite check)
+    db_file = tmp_path / "p1-3-sql.db"
+    engine = init_db(_sqlite_url(db_file))
+    session_factory = get_session_factory(engine)
+    try:
+        with session_factory() as session:
+            session.add(
+                Device(
+                    device_id="secret-dev-01",
+                    name="Secret Dev",
+                    line_id="line-a",
+                    device_type="cnc_machine",
+                    protocol="http_pull",
+                    mqtt_password="enc:v1:never-leak-me",
+                    http_pull_url="https://example.com/data",
+                    http_pull_headers_json='{"Authorization":"enc:v1:never-leak-hdr"}',
+                    simulator_enabled=False,
+                )
+            )
+            session.commit()
+
+        # Full execute_readonly_sql blocks SELECT * (via SQLite authorizer) and explicit columns (lexical)
+        with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
+            execute_readonly_sql(db_file, "SELECT * FROM devices LIMIT 5")
+        with pytest.raises(SqlGuardrailError):
+            execute_readonly_sql(db_file, "SELECT device_id, mqtt_password FROM devices LIMIT 5")
+        with pytest.raises(SqlGuardrailError):
+            execute_readonly_sql(
+                db_file, "SELECT device_id, http_pull_headers_json FROM devices LIMIT 5"
+            )
+
+        # Direct SQLite authorizer layer test (even bypassing lexical validation)
+        conn = open_readonly_sqlite_connection(db_file)
+        try:
+            for raw_sql in (
+                "SELECT * FROM devices LIMIT 5",
+                "SELECT mqtt_password FROM devices LIMIT 5",
+                "SELECT http_pull_headers_json FROM devices LIMIT 5",
+                'SELECT "mqtt_password" FROM devices LIMIT 5',
+                "SELECT [http_pull_headers_json] FROM devices LIMIT 5",
+                "SELECT device_id FROM devices WHERE mqtt_password IS NOT NULL LIMIT 5",
+                "SELECT device_id FROM devices WHERE http_pull_headers_json != '{}' LIMIT 5",
+            ):
+                with pytest.raises(sqlite3.DatabaseError, match="prohibited|not authorized"):
+                    conn.execute(raw_sql)
+        finally:
+            conn.close()
+
+        # Safe non-secret columns remain readable
+        safe_rows = execute_readonly_sql(
+            db_file,
+            "SELECT device_id, protocol, mqtt_broker_mode FROM devices WHERE device_id = 'secret-dev-01' LIMIT 5",
+        )
+        assert len(safe_rows) == 1
+        assert safe_rows[0]["device_id"] == "secret-dev-01"
+        assert safe_rows[0]["protocol"] == "http_pull"
+    finally:
+        engine.dispose()
+
+
+def test_p1_4_uniform_header_encryption_literal_prefix_and_fail_closed_patch(
+    tmp_path: Path,
+) -> None:
+    received: list[dict[str, str]] = []
+
+    class _EchoHeaderHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            received.append({k.lower(): v for k, v in self.headers.items()})
+            body = json.dumps(
+                {"temperature": 55.0, "vibration": 2.0, "current": 15.0, "rpm": 2800.0}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _EchoHeaderHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    db_file = tmp_path / "p1-4-headers.db"
+    real_auth = "Bearer ultra-secret-4242"
+    literal_tag = "enc:v1:literal"
+    try:
+        cfg_key1 = Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            allow_private_pull_targets=True,
+            secret_key="master-key-version-one",
+        )
+        app1 = create_app(db_url=_sqlite_url(db_file), settings=cfg_key1, mount_frontend=False)
+        with TestClient(app1) as client:
+            r_create = client.post(
+                "/api/devices",
+                json={
+                    "device_id": "hdr-enc-01",
+                    "name": "全加密请求头设备",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    "protocol": "http_pull",
+                    "simulator_enabled": False,
+                    "http_pull_url": f"http://127.0.0.1:{port}/data",
+                    "http_pull_interval_sec": 60,
+                    "http_pull_headers": {
+                        "Authorization": real_auth,
+                        "X-Tag": literal_tag,
+                    },
+                },
+            )
+            assert r_create.status_code == 201, r_create.text
+            created = DeviceCreatedResponse.model_validate(r_create.json())
+            assert created.device.http_pull_headers["Authorization"] == "••••4242"
+            assert created.device.http_pull_headers["X-Tag"] == literal_tag
+
+            # Verify BOTH headers are encrypted in DB (no plaintext literal collision)
+            with app1.state.runtime.session_factory() as session:
+                db_row = session.scalar(select(Device).where(Device.device_id == "hdr-enc-01"))
+                assert db_row is not None
+                stored_raw = db_row.http_pull_headers_json
+                stored_dict = json.loads(stored_raw)
+                assert stored_dict["Authorization"].startswith("enc:v1:")
+                assert stored_dict["X-Tag"].startswith("enc:v1:")
+                assert stored_dict["X-Tag"] != literal_tag
+
+            # Pull sends exact literal X-Tag and real Authorization
+            received.clear()
+            r_pull = client.post("/api/devices/hdr-enc-01/pull-now")
+            assert r_pull.status_code == 200
+            assert r_pull.json()["ok"] is True
+            assert any(
+                h.get("x-tag") == literal_tag and h.get("authorization") == real_auth
+                for h in received
+            )
+
+            # PATCH keeping literal X-Tag & masked Authorization preserves real secret
+            r_patch_ok = client.patch(
+                "/api/devices/hdr-enc-01",
+                json={
+                    "http_pull_headers": {
+                        "Authorization": "••••4242",
+                        "X-Tag": literal_tag,
+                    }
+                },
+            )
+            assert r_patch_ok.status_code == 200
+            received.clear()
+            r_pull2 = client.post("/api/devices/hdr-enc-01/pull-now")
+            assert r_pull2.json()["ok"] is True
+            assert any(
+                h.get("x-tag") == literal_tag and h.get("authorization") == real_auth
+                for h in received
+            )
+
+            with app1.state.runtime.session_factory() as session:
+                db_row_before = session.scalar(
+                    select(Device).where(Device.device_id == "hdr-enc-01")
+                )
+                assert db_row_before is not None
+                ciphertext_before = db_row_before.http_pull_headers_json
+
+        # Restart app with DIFFERENT master key -> PATCH with masked placeholder MUST fail closed (409)
+        cfg_key2 = Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            allow_private_pull_targets=True,
+            secret_key="master-key-version-two",
+        )
+        app2 = create_app(db_url=_sqlite_url(db_file), settings=cfg_key2, mount_frontend=False)
+        with TestClient(app2) as client2:
+            r_fail = client2.patch(
+                "/api/devices/hdr-enc-01",
+                json={
+                    "http_pull_headers": {
+                        "Authorization": "••••",
+                        "X-Tag": "new-tag",
+                    }
+                },
+            )
+            assert r_fail.status_code == 409, r_fail.text
+            assert r_fail.json()["error_code"] == "CREDENTIAL_DECRYPT_FAILED"
+
+            # Stored ciphertext in DB must remain 100% untouched
+            with app2.state.runtime.session_factory() as session:
+                db_row_after = session.scalar(
+                    select(Device).where(Device.device_id == "hdr-enc-01")
+                )
+                assert db_row_after is not None
+                assert db_row_after.http_pull_headers_json == ciphertext_before
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_p2_2_http_pull_slow_drip_deadline_and_concurrent_delete_cleanup(
+    tmp_path: Path,
+) -> None:
+    class _SlowDripHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"temperature": 50.0, "pad": "')
+                self.wfile.flush()
+                # Trickle 1 byte every 0.12s (> total 0.4s budget)
+                for _ in range(12):
+                    time.sleep(0.12)
+                    self.wfile.write(b"a")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDripHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            safe_http_pull_get(
+                f"http://127.0.0.1:{port}/drip",
+                allow_private_and_loopback=True,
+                connect_timeout=1.0,
+                read_timeout=0.4,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.2, f"Slow-drip read did not respect wall-clock deadline ({elapsed:.2f}s)"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Concurrent deletion mid-pull must raise LookupError and leave zero orphan poller status
+    engine = init_db(_sqlite_url(tmp_path / "p2-2-delete.db"))
+    session_factory = get_session_factory(engine)
+    try:
+        class _DeleteMidPullHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format: str, *_args: Any) -> None:
+                return None
+
+            def do_GET(self) -> None:
+                # Delete the device right before returning valid telemetry
+                with session_factory() as s:
+                    dev = s.scalar(select(Device).where(Device.device_id == "ephemeral-pull"))
+                    if dev is not None:
+                        s.delete(dev)
+                        s.commit()
+                body = b'{"temperature": 55.0, "vibration": 2.0, "current": 15.0, "rpm": 2800.0}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        del_server = ThreadingHTTPServer(("127.0.0.1", 0), _DeleteMidPullHandler)
+        del_port = del_server.server_address[1]
+        del_thread = threading.Thread(target=del_server.serve_forever, daemon=True)
+        del_thread.start()
+        try:
+            with session_factory() as session:
+                session.add(
+                    Device(
+                        device_id="ephemeral-pull",
+                        name="Ephemeral Pull",
+                        line_id="line-a",
+                        device_type="cnc_machine",
+                        protocol="http_pull",
+                        http_pull_url=f"http://127.0.0.1:{del_port}/data",
+                        http_pull_interval_sec=60,
+                        simulator_enabled=False,
+                    )
+                )
+                session.commit()
+
+            cfg = Settings(_env_file=None, allow_private_pull_targets=True)
+            poller = HttpPullPoller(session_factory, settings=cfg)
+            with pytest.raises(LookupError):
+                poller.pull_device_once("ephemeral-pull")
+            assert poller.get_device_status("ephemeral-pull") is None
+        finally:
+            del_server.shutdown()
+            del_server.server_close()
+    finally:
+        engine.dispose()

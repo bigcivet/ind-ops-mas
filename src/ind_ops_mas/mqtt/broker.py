@@ -891,9 +891,12 @@ class SimpleMqttClient:
                 logger.debug("Ignoring on_disconnect callback error", exc_info=True)
 
     def _reader_loop(self) -> None:
-        while not self._stop_event.is_set() and self._sock is not None:
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if sock is None:
+                break
             try:
-                first_byte, payload = _recv_packet_sync(self._sock)
+                first_byte, payload = _recv_packet_sync(sock)
             except TimeoutError:
                 continue
             except (EOFError, OSError, MqttProtocolError) as exc:

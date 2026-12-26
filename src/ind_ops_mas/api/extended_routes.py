@@ -1368,7 +1368,18 @@ def update_device(
             else:
                 try:
                     existing_headers = _load_decrypted_pull_headers(device, runtime)
-                except ValueError:
+                except ValueError as exc:
+                    if any("••••" in v for v in payload.http_pull_headers.values()):
+                        raise ApiServiceError(
+                            409,
+                            "CREDENTIAL_DECRYPT_FAILED",
+                            "既有 HTTP Pull 请求头凭据解密失败（本地主密钥可能已变更或密文已损坏），"
+                            "为防止掩码覆盖真实凭据，请重新输入完整敏感请求头值或先清空后重试。",
+                            detail={
+                                "field": "http_pull_headers",
+                                "reason": "credential_decrypt_failed",
+                            },
+                        ) from exc
                     existing_headers = {}
                 merged_headers = merge_masked_headers(
                     payload.http_pull_headers,

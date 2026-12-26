@@ -239,16 +239,25 @@ def safe_http_pull_get(
                 f"目标接口返回 HTTP {status_code} 重定向，已按 SSRF 防护策略禁止自动跟随重定向。"
             )
 
-        # Bounded streaming read: stop immediately after reading 1 byte past max_bytes
+        # Bounded streaming read with total wall-clock deadline (anti slow-drip DoS)
         chunks: list[bytes] = []
         total = 0
         truncated = False
+        total_read_budget = max(0.2, float(read_timeout))
+        read_deadline = time.monotonic() + total_read_budget
         while True:
             remaining = (max_bytes + 1) - total
             if remaining <= 0:
                 truncated = True
                 break
-            chunk = resp.read(min(_STREAM_CHUNK_BYTES, remaining))
+            time_left = read_deadline - time.monotonic()
+            if time_left <= 0:
+                raise TimeoutError(
+                    f"目标接口响应流式读取超过总耗时上限（{total_read_budget:.1f}s），已中止连接。"
+                )
+            if conn.sock is not None:
+                conn.sock.settimeout(min(total_read_budget, time_left))
+            chunk = resp.read1(min(_STREAM_CHUNK_BYTES, remaining))
             if not chunk:
                 break
             total += len(chunk)
@@ -475,6 +484,9 @@ class HttpPullPoller:
             for k, v in headers.items():
                 if is_sensitive_header_name(k) and v:
                     sensitive_secrets.append(v)
+        except LookupError:
+            self.remove_device(device_id)
+            raise
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             safe_err = f"拉取请求头解密失败：{redact_secret(str(exc))}"
@@ -576,6 +588,9 @@ class HttpPullPoller:
                 error=None,
                 truncated=False,
             )
+        except LookupError:
+            self.remove_device(device_id)
+            raise
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             safe_err = redact_secret(

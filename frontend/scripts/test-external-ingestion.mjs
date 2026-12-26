@@ -169,6 +169,16 @@ async function runTests() {
   assert.match(assetsSrc, /data-conn-pull-now-btn="true"/);
   assert.match(assetsSrc, /data-http-pull-detail-panel="true"/);
 
+  // P2-1: handlePullDeviceNow guards connPullReceipt against stale modal switch
+  assert.match(
+    assetsSrc,
+    /if\s*\(fromConnModal\s*&&\s*connActiveDeviceIdRef\.current\s*===\s*device\.device_id\)\s*\{\s*setConnPullReceipt\(res\);/,
+  );
+  assert.match(
+    assetsSrc,
+    /connPullReceipt\s*&&\s*connPullReceipt\.device_id\s*===\s*connData\.device_id/,
+  );
+
   // DashboardView nicely formats http_pull protocol badge
   assert.match(dashboardSrc, /selectedDevice\.protocol === "http_pull"/);
 
