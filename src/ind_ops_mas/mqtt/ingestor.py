@@ -197,11 +197,16 @@ def compute_health_and_anomaly(
     breaches: list[ThresholdBreach] = []
     penalty = 0.0
 
-    # Temperature check
+    # Temperature check (when a builtin rule exists, its max_threshold is authoritative; None skips upper check)
     temp_rule = rules_map.get("temperature")
     if "temperature" in core_scope:
-        if temp_threshold > 0:
-            temp_ratio = temperature / temp_threshold
+        eff_temp_max = (
+            temp_rule.max_threshold
+            if temp_rule is not None
+            else (temp_threshold if temp_threshold > 0 else None)
+        )
+        if eff_temp_max is not None and eff_temp_max > 0:
+            temp_ratio = temperature / eff_temp_max
             if temp_ratio > 1.0:
                 sev = (
                     AlertSeverity.CRITICAL
@@ -215,10 +220,10 @@ def compute_health_and_anomaly(
                         category="over_temperature",
                         metric_name="temperature",
                         metric_value=round(temperature, 2),
-                        threshold_value=round(temp_threshold, 2),
+                        threshold_value=round(eff_temp_max, 2),
                         severity=sev,
                         message=(
-                            f"设备温度 {temperature:.1f}°C 超过额定阈值 {temp_threshold:.1f}°C "
+                            f"设备温度 {temperature:.1f}°C 超过额定阈值 {eff_temp_max:.1f}°C "
                             f"({temp_ratio * 100:.0f}%)。"
                         ),
                     )
@@ -255,8 +260,13 @@ def compute_health_and_anomaly(
     # Vibration check
     vib_rule = rules_map.get("vibration")
     if "vibration" in core_scope:
-        if vibration_threshold > 0:
-            vib_ratio = vibration / vibration_threshold
+        eff_vib_max = (
+            vib_rule.max_threshold
+            if vib_rule is not None
+            else (vibration_threshold if vibration_threshold > 0 else None)
+        )
+        if eff_vib_max is not None and eff_vib_max > 0:
+            vib_ratio = vibration / eff_vib_max
             if vib_ratio > 1.0:
                 sev = (
                     AlertSeverity.CRITICAL
@@ -270,11 +280,11 @@ def compute_health_and_anomaly(
                         category="high_vibration",
                         metric_name="vibration",
                         metric_value=round(vibration, 2),
-                        threshold_value=round(vibration_threshold, 2),
+                        threshold_value=round(eff_vib_max, 2),
                         severity=sev,
                         message=(
                             f"设备振动 {vibration:.2f} mm/s RMS 超过额定阈值 "
-                            f"{vibration_threshold:.2f} mm/s RMS ({vib_ratio * 100:.0f}%)。"
+                            f"{eff_vib_max:.2f} mm/s RMS ({vib_ratio * 100:.0f}%)。"
                         ),
                     )
                 )
@@ -310,8 +320,13 @@ def compute_health_and_anomaly(
     # Current check
     curr_rule = rules_map.get("current")
     if "current" in core_scope:
-        if current_threshold > 0:
-            curr_ratio = current / current_threshold
+        eff_curr_max = (
+            curr_rule.max_threshold
+            if curr_rule is not None
+            else (current_threshold if current_threshold > 0 else None)
+        )
+        if eff_curr_max is not None and eff_curr_max > 0:
+            curr_ratio = current / eff_curr_max
             if curr_ratio > 1.0:
                 sev = (
                     AlertSeverity.CRITICAL
@@ -325,10 +340,10 @@ def compute_health_and_anomaly(
                         category="overcurrent",
                         metric_name="current",
                         metric_value=round(current, 2),
-                        threshold_value=round(current_threshold, 2),
+                        threshold_value=round(eff_curr_max, 2),
                         severity=sev,
                         message=(
-                            f"运行电流 {current:.1f} A 超过额定阈值 {current_threshold:.1f} A "
+                            f"运行电流 {current:.1f} A 超过额定阈值 {eff_curr_max:.1f} A "
                             f"({curr_ratio * 100:.0f}%)。"
                         ),
                     )
@@ -367,10 +382,12 @@ def compute_health_and_anomaly(
         "rpm" in core_scope
         and status_enum not in (DeviceStatus.IDLE, DeviceStatus.MAINTENANCE, DeviceStatus.OFFLINE)
     ):
+        eff_rpm_min_cfg = rpm_rule.min_threshold if rpm_rule is not None else rpm_min_threshold
+        eff_rpm_max_cfg = rpm_rule.max_threshold if rpm_rule is not None else rpm_max_threshold
         effective_min_rpm: float | None = None
-        if rpm_min_threshold is not None and rpm_min_threshold > 0:
-            effective_min_rpm = float(rpm_min_threshold)
-        elif nominal_rpm is not None and nominal_rpm > 0:
+        if eff_rpm_min_cfg is not None and eff_rpm_min_cfg > 0:
+            effective_min_rpm = float(eff_rpm_min_cfg)
+        elif rpm_rule is None and nominal_rpm is not None and nominal_rpm > 0:
             effective_min_rpm = nominal_rpm * 0.55
 
         if effective_min_rpm is not None and rpm < effective_min_rpm:
@@ -401,8 +418,8 @@ def compute_health_and_anomaly(
                 )
             )
 
-        if rpm_max_threshold is not None and rpm_max_threshold > 0 and rpm > rpm_max_threshold:
-            over_ratio = rpm / rpm_max_threshold
+        if eff_rpm_max_cfg is not None and eff_rpm_max_cfg > 0 and rpm > eff_rpm_max_cfg:
+            over_ratio = rpm / eff_rpm_max_cfg
             sev = (
                 AlertSeverity.CRITICAL
                 if (rpm_rule is not None and rpm_rule.severity == AlertSeverity.CRITICAL)
@@ -415,10 +432,10 @@ def compute_health_and_anomaly(
                     category="overspeed",
                     metric_name="rpm",
                     metric_value=round(rpm, 1),
-                    threshold_value=round(rpm_max_threshold, 1),
+                    threshold_value=round(eff_rpm_max_cfg, 1),
                     severity=sev,
                     message=(
-                        f"设备转速 {rpm:.0f} RPM 超过额定上限 {rpm_max_threshold:.0f} RPM "
+                        f"设备转速 {rpm:.0f} RPM 超过额定上限 {eff_rpm_max_cfg:.0f} RPM "
                         f"({over_ratio * 100:.0f}%)，存在超速风险。"
                     ),
                 )

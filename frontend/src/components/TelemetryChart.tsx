@@ -440,16 +440,19 @@ export function TelemetryChart({
     }
 
     const latestFrame = chartData[chartData.length - 1];
+    const ruleEnabled = activeMetric.enabled !== false;
     if (finiteEntries.length === 0) {
       const fallbackVal =
         typeof activeMetric.last_value === "number" && Number.isFinite(activeMetric.last_value)
           ? activeMetric.last_value
           : null;
-      const evalFallback = evaluateMetricThresholds(
-        fallbackVal,
-        activeMetric.min_threshold,
-        activeMetric.max_threshold,
-      );
+      const evalFallback = ruleEnabled
+        ? evaluateMetricThresholds(
+            fallbackVal,
+            activeMetric.min_threshold,
+            activeMetric.max_threshold,
+          )
+        : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
       return {
         hasSeriesPoints: false,
         latestTimeLabel: activeMetric.last_seen_at
@@ -487,7 +490,6 @@ export function TelemetryChart({
     const peak = Math.max(...finiteVals);
     const trough = Math.min(...finiteVals);
     const avg = finiteVals.reduce((acc, v) => acc + v, 0) / finiteVals.length;
-    const ruleEnabled = activeMetric.enabled !== false;
     const evalLatest = ruleEnabled
       ? evaluateMetricThresholds(
           latestVal,
@@ -505,17 +507,19 @@ export function TelemetryChart({
       trough < activeMetric.min_threshold;
     const anyExceeded = anyOverMax || anyBelowMin;
 
+    const effMinAnchor = ruleEnabled ? activeMetric.min_threshold : null;
+    const effMaxAnchor = ruleEnabled ? activeMetric.max_threshold : null;
     const { domain: candidateDomain, step } = computeCandidateEnvelope(
       activeMetric.metric_key,
       finiteVals,
-      activeMetric.min_threshold,
-      activeMetric.max_threshold,
+      effMinAnchor,
+      effMaxAnchor,
     );
-    const cacheKey = `${device.device_id}:${activeMetric.metric_key}:${activeMetric.min_threshold ?? "n"}:${activeMetric.max_threshold ?? "n"}`;
+    const cacheKey = `${device.device_id}:${activeMetric.metric_key}:${ruleEnabled ? 1 : 0}:${effMinAnchor ?? "n"}:${effMaxAnchor ?? "n"}`;
     const latched = envelopeCacheRef.current.get(cacheKey);
     const anchors = [trough, peak];
-    if (activeMetric.min_threshold !== null) anchors.push(activeMetric.min_threshold);
-    if (activeMetric.max_threshold !== null) anchors.push(activeMetric.max_threshold);
+    if (effMinAnchor !== null) anchors.push(effMinAnchor);
+    if (effMaxAnchor !== null) anchors.push(effMaxAnchor);
     const requiredMin = Math.min(...anchors);
     const requiredMax = Math.max(...anchors);
 
@@ -1144,7 +1148,9 @@ export function TelemetryChart({
                     content={<TelemetryTooltip activeMetric={activeMetric} />}
                   />
                 )}
-                {activeMetric && activeMetric.max_threshold !== null && (
+                {activeMetric &&
+                  activeMetric.enabled !== false &&
+                  activeMetric.max_threshold !== null && (
                   <ReferenceLine
                     y={activeMetric.max_threshold}
                     stroke={
@@ -1173,7 +1179,9 @@ export function TelemetryChart({
                     }}
                   />
                 )}
-                {activeMetric && activeMetric.min_threshold !== null && (
+                {activeMetric &&
+                  activeMetric.enabled !== false &&
+                  activeMetric.min_threshold !== null && (
                   <ReferenceLine
                     y={activeMetric.min_threshold}
                     stroke={

@@ -461,16 +461,23 @@ class TelemetryMcpService:
 
         breach_by_metric = {b.metric_name: b for b in assessment.breaches}
         rpm_breached = "rpm" in breach_by_metric
+
+        def _core_finding_threshold(core_key: str, fallback: float, digits: int) -> float:
+            if core_key in breach_by_metric:
+                return round(breach_by_metric[core_key].threshold_value, digits)
+            rule = builtin_rules.get(core_key)
+            if rule is not None:
+                if rule.max_threshold is not None:
+                    return round(rule.max_threshold, digits)
+                if rule.min_threshold is not None:
+                    return round(rule.min_threshold, digits)
+            return round(fallback, digits)
+
         findings = [
             AnomalyMetricFinding(
                 metric="temperature",
                 current_value=round(latest.temperature, 2),
-                threshold=round(
-                    breach_by_metric["temperature"].threshold_value
-                    if "temperature" in breach_by_metric
-                    else device.temp_threshold,
-                    2,
-                ),
+                threshold=_core_finding_threshold("temperature", device.temp_threshold, 2),
                 exceeded="temperature" in breach_by_metric,
                 display_name="温度",
                 unit="°C",
@@ -478,12 +485,7 @@ class TelemetryMcpService:
             AnomalyMetricFinding(
                 metric="vibration",
                 current_value=round(latest.vibration, 3),
-                threshold=round(
-                    breach_by_metric["vibration"].threshold_value
-                    if "vibration" in breach_by_metric
-                    else device.vibration_threshold,
-                    3,
-                ),
+                threshold=_core_finding_threshold("vibration", device.vibration_threshold, 3),
                 exceeded="vibration" in breach_by_metric,
                 display_name="振动",
                 unit="mm/s",
@@ -491,12 +493,7 @@ class TelemetryMcpService:
             AnomalyMetricFinding(
                 metric="current",
                 current_value=round(latest.current, 2),
-                threshold=round(
-                    breach_by_metric["current"].threshold_value
-                    if "current" in breach_by_metric
-                    else device.current_threshold,
-                    2,
-                ),
+                threshold=_core_finding_threshold("current", device.current_threshold, 2),
                 exceeded="current" in breach_by_metric,
                 display_name="电流",
                 unit="A",
@@ -504,7 +501,7 @@ class TelemetryMcpService:
             AnomalyMetricFinding(
                 metric="rpm",
                 current_value=round(latest.rpm, 1),
-                threshold=min_rpm,
+                threshold=_core_finding_threshold("rpm", min_rpm, 1),
                 exceeded=rpm_breached,
                 display_name="转速",
                 unit="RPM",

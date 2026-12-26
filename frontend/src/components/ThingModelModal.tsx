@@ -17,7 +17,6 @@ import { toast } from "sonner";
 import { ApiClientError, apiClient, isAbortError } from "../api/client";
 import {
   BUILTIN_MAX_LIMITS,
-  BUILTIN_UPPER_ONLY_KEYS,
   MAX_CUSTOM_METRICS_PER_DEVICE,
   clampPrecision,
   evaluateMetricThresholds,
@@ -353,9 +352,8 @@ export function ThingModelModal({
       return;
     }
 
-    const isUpperOnlyBuiltin = BUILTIN_UPPER_ONLY_KEYS.has(item.metric_key);
     const parsedMax = parseOptionalThreshold(editMax);
-    const parsedMin = isUpperOnlyBuiltin ? null : parseOptionalThreshold(editMin);
+    const parsedMin = parseOptionalThreshold(editMin);
 
     if (parsedMax !== null && Number.isNaN(parsedMax)) {
       setEditError("告警上限必须为有效数字。");
@@ -366,19 +364,19 @@ export function ThingModelModal({
       return;
     }
 
-    if (isUpperOnlyBuiltin) {
-      const upperLimit = BUILTIN_MAX_LIMITS.get(item.metric_key) ?? 500;
-      if (parsedMax === null || parsedMax <= 0 || parsedMax > upperLimit) {
-        setEditError(`内置指标「${item.display_name}」上限阈值必填且需在 (0, ${upperLimit}] 范围内。`);
+    const builtinCap = BUILTIN_MAX_LIMITS.get(item.metric_key);
+    if (builtinCap !== undefined) {
+      const minFloor = item.metric_key === "temperature" ? -40 : 0;
+      if (parsedMin !== null && (parsedMin < minFloor || parsedMin > builtinCap)) {
+        setEditError(
+          `内置指标「${item.display_name}」下限阈值需在 [${minFloor}, ${builtinCap}] 范围内。`,
+        );
         return;
       }
-    } else if (item.metric_key === "rpm") {
-      if (parsedMin !== null && (parsedMin < 0 || parsedMin > 30000)) {
-        setEditError("转速下限阈值需在 [0, 30000] 范围内。");
-        return;
-      }
-      if (parsedMax !== null && (parsedMax <= 0 || parsedMax > 30000)) {
-        setEditError("转速上限阈值需在 (0, 30000] 范围内。");
+      if (parsedMax !== null && (parsedMax <= 0 || parsedMax > builtinCap)) {
+        setEditError(
+          `内置指标「${item.display_name}」上限阈值需在 (0, ${builtinCap}] 范围内。`,
+        );
         return;
       }
     }
@@ -395,8 +393,8 @@ export function ThingModelModal({
       sort_order: sortOrderNum,
       severity: editSeverity,
       enabled: editEnabled,
+      min_threshold: parsedMin,
       max_threshold: parsedMax,
-      ...(isUpperOnlyBuiltin ? {} : { min_threshold: parsedMin }),
     };
 
     const controller = registerMutationController();
@@ -596,7 +594,6 @@ export function ThingModelModal({
     const isConfirmingDelete = confirmDeleteKey === item.metric_key;
     const isSaving = savingEditKey === item.metric_key;
     const isToggling = togglingKeys.has(item.metric_key);
-    const isUpperOnlyBuiltin = BUILTIN_UPPER_ONLY_KEYS.has(item.metric_key);
     const dec = clampPrecision(item.precision);
     const thresholdText = formatThresholdRangeText(
       item.min_threshold,
@@ -853,41 +850,32 @@ export function ThingModelModal({
                   </label>
                 </div>
 
-                <div
-                  className={cn(
-                    "grid grid-cols-1 gap-2.5",
-                    isUpperOnlyBuiltin ? "sm:grid-cols-2" : "sm:grid-cols-3",
-                  )}
-                >
-                  {!isUpperOnlyBuiltin && (
-                    <label className="block space-y-1">
-                      <span className="text-[11px] text-[var(--text-muted)]">
-                        告警下限（可选）
-                      </span>
-                      <input
-                        type="number"
-                        step="any"
-                        value={editMin}
-                        onChange={(e) => setEditMin(e.target.value)}
-                        placeholder="留空不设下限"
-                        data-edit-metric-min="true"
-                        className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
-                      />
-                    </label>
-                  )}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      告警下限（可选）
+                    </span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={editMin}
+                      onChange={(e) => setEditMin(e.target.value)}
+                      placeholder="留空不设下限"
+                      data-edit-metric-min="true"
+                      className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    />
+                  </label>
 
                   <label className="block space-y-1">
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      {isUpperOnlyBuiltin
-                        ? `告警上限 * (0 ~ ${BUILTIN_MAX_LIMITS.get(item.metric_key) ?? 500})`
-                        : "告警上限（可选）"}
+                      告警上限（可选）
                     </span>
                     <input
                       type="number"
                       step="any"
                       value={editMax}
                       onChange={(e) => setEditMax(e.target.value)}
-                      placeholder={isUpperOnlyBuiltin ? "必填上限" : "留空不设上限"}
+                      placeholder="留空不设上限"
                       data-edit-metric-max="true"
                       className="h-8 w-full rounded-lg border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:font-sans focus:border-[var(--glass-border-strong)] focus:outline-none"
                     />

@@ -102,7 +102,11 @@ from ind_ops_mas.security import (
     validate_strict_network_hostname,
     verify_password,
 )
-from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS, BUILTIN_METRIC_SPEC_BY_KEY
+from ind_ops_mas.thing_model import (
+    BUILTIN_METRIC_KEYS,
+    BUILTIN_METRIC_SPEC_BY_KEY,
+    MAX_CUSTOM_METRICS_PER_DEVICE,
+)
 
 extended_router = APIRouter()
 
@@ -238,7 +242,27 @@ def _apply_device_metric_rules(
     now: Any,
     explicit_legacy_fields: frozenset[str] = frozenset(),
 ) -> list[DeviceMetric]:
-    """Reconcile ``device_metrics`` rows with ``rules`` and sync built-in core columns."""
+    """Reconcile ``device_metrics`` rows with ``rules`` and sync built-in core columns.
+
+    All merged min/max threshold invariants and custom-metric caps are validated
+    upfront BEFORE mutating ORM rows or calling ``session.flush()`` so invalid
+    combinations fail cleanly with HTTP 422 rather than SQLite IntegrityError 500.
+    """
+    non_builtin_count = sum(
+        1 for rule in rules if rule.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY
+    )
+    if non_builtin_count > MAX_CUSTOM_METRICS_PER_DEVICE:
+        raise ApiServiceError(
+            422,
+            "VALIDATION_ERROR",
+            f"单台设备最多允许配置 {MAX_CUSTOM_METRICS_PER_DEVICE} 个非内置自定义指标规则。",
+            detail={
+                "device_id": device.device_id,
+                "max_custom_metrics": MAX_CUSTOM_METRICS_PER_DEVICE,
+                "custom_count": non_builtin_count,
+            },
+        )
+
     existing_rows = list(
         session.scalars(
             select(DeviceMetric).where(DeviceMetric.device_id == device.device_id)
@@ -247,50 +271,95 @@ def _apply_device_metric_rules(
     existing_by_key = {row.metric_key: row for row in existing_rows}
     submitted_by_key = {rule.metric_key: rule for rule in rules}
 
+    # Pre-flight resolution & validation of merged min/max bounds BEFORE any DB mutation/flush
+    resolved_bounds: dict[str, tuple[float | None, float | None]] = {}
+    for rule in rules:
+        key = rule.metric_key
+        if key == "temperature":
+            eff_min = rule.min_threshold
+            eff_max = (
+                float(device.temp_threshold)
+                if "temp_threshold" in explicit_legacy_fields
+                else rule.max_threshold
+            )
+        elif key == "vibration":
+            eff_min = rule.min_threshold
+            eff_max = (
+                float(device.vibration_threshold)
+                if "vibration_threshold" in explicit_legacy_fields
+                else rule.max_threshold
+            )
+        elif key == "current":
+            eff_min = rule.min_threshold
+            eff_max = (
+                float(device.current_threshold)
+                if "current_threshold" in explicit_legacy_fields
+                else rule.max_threshold
+            )
+        elif key == "rpm":
+            eff_min = (
+                device.rpm_min_threshold
+                if "rpm_min_threshold" in explicit_legacy_fields
+                else rule.min_threshold
+            )
+            eff_max = (
+                device.rpm_max_threshold
+                if "rpm_max_threshold" in explicit_legacy_fields
+                else rule.max_threshold
+            )
+        else:
+            eff_min = rule.min_threshold
+            eff_max = rule.max_threshold
+
+        if eff_min is not None and eff_max is not None and eff_min >= eff_max:
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                f"指标 '{key}' 合并后的下限阈值 ({eff_min}) 必须严格小于上限阈值 ({eff_max})。",
+                detail={
+                    "device_id": device.device_id,
+                    "metric_key": key,
+                    "min_threshold": eff_min,
+                    "max_threshold": eff_max,
+                },
+            )
+        resolved_bounds[key] = (eff_min, eff_max)
+
     # 1. Upsert all submitted rules & sync built-in columns on `devices`
     for idx, rule in enumerate(rules):
         key = rule.metric_key
         existing = existing_by_key.get(key)
         is_builtin = key in BUILTIN_METRIC_SPEC_BY_KEY
+        synced_min, synced_max = resolved_bounds[key]
 
         if is_builtin:
             spec = BUILTIN_METRIC_SPEC_BY_KEY[key]
+            # Keep non-null legacy `devices.<core>_threshold` in sync when a new max is provided;
+            # when `rule.max_threshold is None`, leave legacy column untouched while faithfully
+            # persisting `device_metrics.max_threshold = None`.
             if (
                 key == "temperature"
                 and "temp_threshold" not in explicit_legacy_fields
-                and rule.max_threshold is not None
+                and synced_max is not None
             ):
-                device.temp_threshold = float(rule.max_threshold)
+                device.temp_threshold = float(synced_max)
             elif (
                 key == "vibration"
                 and "vibration_threshold" not in explicit_legacy_fields
-                and rule.max_threshold is not None
+                and synced_max is not None
             ):
-                device.vibration_threshold = float(rule.max_threshold)
+                device.vibration_threshold = float(synced_max)
             elif (
                 key == "current"
                 and "current_threshold" not in explicit_legacy_fields
-                and rule.max_threshold is not None
+                and synced_max is not None
             ):
-                device.current_threshold = float(rule.max_threshold)
+                device.current_threshold = float(synced_max)
             elif key == "rpm":
                 if "rpm_min_threshold" not in explicit_legacy_fields:
-                    device.rpm_min_threshold = rule.min_threshold
+                    device.rpm_min_threshold = synced_min
                 if "rpm_max_threshold" not in explicit_legacy_fields:
-                    device.rpm_max_threshold = rule.max_threshold
-
-            synced_min = (
-                device.rpm_min_threshold if key == "rpm" else rule.min_threshold
-            )
-            synced_max: float | None
-            if key == "temperature":
-                synced_max = float(device.temp_threshold)
-            elif key == "vibration":
-                synced_max = float(device.vibration_threshold)
-            elif key == "current":
-                synced_max = float(device.current_threshold)
-            else:
-                synced_max = device.rpm_max_threshold
+                    device.rpm_max_threshold = synced_max
 
             next_visible = (
                 bool(rule.visible)
@@ -349,8 +418,8 @@ def _apply_device_metric_rules(
                     metric_key=key,
                     display_name=rule.label,
                     unit=rule.unit,
-                    min_threshold=rule.min_threshold,
-                    max_threshold=rule.max_threshold,
+                    min_threshold=synced_min,
+                    max_threshold=synced_max,
                     severity=rule.severity,
                     enabled=bool(rule.enabled),
                     precision=int(rule.precision),
@@ -365,8 +434,8 @@ def _apply_device_metric_rules(
             else:
                 existing.display_name = rule.label
                 existing.unit = rule.unit
-                existing.min_threshold = rule.min_threshold
-                existing.max_threshold = rule.max_threshold
+                existing.min_threshold = synced_min
+                existing.max_threshold = synced_max
                 existing.severity = rule.severity
                 existing.enabled = bool(rule.enabled)
                 existing.precision = int(rule.precision)
@@ -1817,20 +1886,6 @@ def update_device(
                 now=now,
                 explicit_legacy_fields=explicit_legacy,
             )
-            if (
-                device.rpm_min_threshold is not None
-                and device.rpm_max_threshold is not None
-                and device.rpm_min_threshold >= device.rpm_max_threshold
-            ):
-                raise ApiServiceError(
-                    422,
-                    "VALIDATION_ERROR",
-                    "rpm_min_threshold must be strictly less than rpm_max_threshold.",
-                    detail={
-                        "rpm_min_threshold": device.rpm_min_threshold,
-                        "rpm_max_threshold": device.rpm_max_threshold,
-                    },
-                )
             for field_name, old_val in old_thresholds_snapshot.items():
                 new_val = getattr(device, field_name)
                 if new_val != old_val:
@@ -1838,26 +1893,55 @@ def update_device(
             after_rules_snapshot = build_device_metric_rules(device, final_metric_rows)
             rules_diff = _compute_metric_rules_diff(before_rules_snapshot, after_rules_snapshot)
         elif threshold_changes:
-            existing_builtin_metrics = [
-                row for row in before_metric_rows if row.metric_key in BUILTIN_METRIC_KEYS
-            ]
-            for metric_row in existing_builtin_metrics:
-                if metric_row.metric_key == "temperature":
-                    metric_row.min_threshold = None
-                    metric_row.max_threshold = float(device.temp_threshold)
+            existing_builtin_by_key = {
+                row.metric_key: row
+                for row in before_metric_rows
+                if row.metric_key in BUILTIN_METRIC_KEYS
+            }
+            core_field_to_metric: tuple[tuple[str, str], ...] = (
+                ("temp_threshold", "temperature"),
+                ("vibration_threshold", "vibration"),
+                ("current_threshold", "current"),
+            )
+            # Validate new max > existing min BEFORE mutating ORM rows
+            for field_name, metric_key in core_field_to_metric:
+                if field_name not in threshold_changes:
+                    continue
+                metric_row = existing_builtin_by_key.get(metric_key)
+                if metric_row is None:
+                    continue
+                new_max = float(getattr(device, field_name))
+                if metric_row.min_threshold is not None and metric_row.min_threshold >= new_max:
+                    raise ApiServiceError(
+                        422,
+                        "VALIDATION_ERROR",
+                        (
+                            f"指标 '{metric_key}' 的新上限阈值 ({new_max}) "
+                            f"必须严格大于既有下限阈值 ({metric_row.min_threshold})。"
+                        ),
+                        detail={
+                            "device_id": device.device_id,
+                            "metric_key": metric_key,
+                            "min_threshold": metric_row.min_threshold,
+                            "max_threshold": new_max,
+                        },
+                    )
+
+            # Sync ONLY the built-in metric rows whose threshold field actually changed,
+            # preserving any existing `min_threshold` on core metrics intact.
+            for field_name, metric_key in core_field_to_metric:
+                if field_name not in threshold_changes:
+                    continue
+                metric_row = existing_builtin_by_key.get(metric_key)
+                if metric_row is not None:
+                    metric_row.max_threshold = float(getattr(device, field_name))
                     metric_row.updated_at = now
-                elif metric_row.metric_key == "vibration":
-                    metric_row.min_threshold = None
-                    metric_row.max_threshold = float(device.vibration_threshold)
-                    metric_row.updated_at = now
-                elif metric_row.metric_key == "current":
-                    metric_row.min_threshold = None
-                    metric_row.max_threshold = float(device.current_threshold)
-                    metric_row.updated_at = now
-                elif metric_row.metric_key == "rpm":
-                    metric_row.min_threshold = device.rpm_min_threshold
-                    metric_row.max_threshold = device.rpm_max_threshold
-                    metric_row.updated_at = now
+            if "rpm_min_threshold" in threshold_changes or "rpm_max_threshold" in threshold_changes:
+                rpm_row = existing_builtin_by_key.get("rpm")
+                if rpm_row is not None:
+                    rpm_row.min_threshold = device.rpm_min_threshold
+                    rpm_row.max_threshold = device.rpm_max_threshold
+                    rpm_row.updated_at = now
 
         has_rules_diff = bool(
             rules_diff

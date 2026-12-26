@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const helperEntry = path.resolve(__dirname, "../src/lib/metricRules.ts");
@@ -12,17 +12,29 @@ const chartPath = path.resolve(__dirname, "../src/components/TelemetryChart.tsx"
 const thingModalPath = path.resolve(__dirname, "../src/components/ThingModelModal.tsx");
 
 async function loadHelperModule() {
-  const { build } = await import("esbuild");
-  const result = await build({
-    entryPoints: [helperEntry],
-    bundle: true,
-    format: "esm",
-    platform: "browser",
-    write: false,
-  });
-  const code = result.outputFiles[0].text;
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
-  return import(dataUrl);
+  try {
+    return await import(pathToFileURL(helperEntry).href);
+  } catch (err) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      err.code === "ERR_UNKNOWN_FILE_EXTENSION"
+    ) {
+      const { build } = await import("esbuild");
+      const result = await build({
+        entryPoints: [helperEntry],
+        bundle: true,
+        format: "esm",
+        platform: "browser",
+        write: false,
+      });
+      const code = result.outputFiles[0].text;
+      const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+      return import(dataUrl);
+    }
+    throw err;
+  }
 }
 
 async function runTests() {
@@ -103,7 +115,16 @@ async function runTests() {
     false,
   );
 
-  // Reject > 32 rules
+  // Reject > 24 custom (non-builtin) rules
+  const tooManyCustom = Array.from({ length: 25 }, (_, i) => ({
+    ...helper.createBlankCustomRuleDraft(nextId, 100 + i),
+    metric_key: `extra_metric_${i}`,
+    label: `扩展指标 ${i}`,
+    max_threshold: "100",
+  }));
+  assert.equal(helper.validateMetricRuleDrafts(tooManyCustom).ok, false);
+
+  // Reject > 32 total rules
   const tooMany = Array.from({ length: 33 }, (_, i) => ({
     ...helper.createBlankCustomRuleDraft(nextId, 100 + i),
     metric_key: `extra_metric_${i}`,
@@ -143,14 +164,20 @@ async function runTests() {
   assert.match(assetsSrc, /data-add-metric-rule-btn="true"/);
   assert.match(assetsSrc, /data-quick-metric-chip=/);
   assert.match(assetsSrc, /data-threshold-lock-badge="true"/);
+  // P2-1: edit submit disabled during loadingEditRules & only sends metric_rules when dirty
+  assert.match(assetsSrc, /disabled=\{savingDevice \|\| \(deviceModalMode === "edit" && loadingEditRules\)\}/);
+  assert.match(assetsSrc, /const shouldSubmitMetricRules =\s*allowThresholds && \(deviceModalMode === "create" \|\| metricRulesDirty\)/);
 
-  // TelemetryChart & ThingModelModal support severity, enabled & extension rule overview strip
+  // TelemetryChart & ThingModelModal support severity, enabled, full min/max & extension rule overview strip
   assert.match(chartSrc, /data-extension-metrics-strip="true"/);
   assert.match(chartSrc, /data-extension-rule-pill=/);
   assert.match(chartSrc, /data-threshold-severity-badge="critical"/);
   assert.match(chartSrc, /data-threshold-summary="disabled"/);
+  assert.match(chartSrc, /activeMetric\.enabled !== false &&\s*activeMetric\.max_threshold !== null/);
+  assert.match(chartSrc, /activeMetric\.enabled !== false &&\s*activeMetric\.min_threshold !== null/);
   assert.match(thingModalSrc, /data-edit-metric-severity="true"/);
   assert.match(thingModalSrc, /data-edit-metric-enabled="true"/);
+  assert.doesNotMatch(thingModalSrc, /isUpperOnlyBuiltin/);
 
   console.log(
     "PASS: dynamic metric threshold rules frontend tests (device-type templates, fallback, validation, UI & monitor linkage)",

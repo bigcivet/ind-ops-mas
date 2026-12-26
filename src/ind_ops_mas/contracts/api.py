@@ -39,6 +39,8 @@ from ind_ops_mas.security import (
     validate_strict_network_hostname,
 )
 from ind_ops_mas.thing_model import (
+    BUILTIN_METRIC_SPEC_BY_KEY,
+    MAX_CUSTOM_METRICS_PER_DEVICE,
     MAX_METRIC_RULES_PER_DEVICE,
     METRIC_KEY_PATTERN,
     extract_extra_metrics,
@@ -794,12 +796,19 @@ class DeviceCreateRequest(BaseModel):
             self.simulator_enabled = False
         if self.metric_rules is not None:
             seen_keys: set[str] = set()
+            non_builtin_count = 0
             for rule in self.metric_rules:
                 if rule.metric_key in seen_keys:
                     raise ValueError(
                         f"Duplicate metric_key '{rule.metric_key}' in metric_rules."
                     )
                 seen_keys.add(rule.metric_key)
+                if rule.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY:
+                    non_builtin_count += 1
+            if non_builtin_count > MAX_CUSTOM_METRICS_PER_DEVICE:
+                raise ValueError(
+                    f"metric_rules allows at most {MAX_CUSTOM_METRICS_PER_DEVICE} custom metrics per device."
+                )
         return self
 
 
@@ -879,12 +888,19 @@ class DeviceUpdateRequest(BaseModel):
             self.mqtt_broker_host = validate_strict_network_hostname(self.mqtt_broker_host)
         if self.metric_rules is not None:
             seen_keys: set[str] = set()
+            non_builtin_count = 0
             for rule in self.metric_rules:
                 if rule.metric_key in seen_keys:
                     raise ValueError(
                         f"Duplicate metric_key '{rule.metric_key}' in metric_rules."
                     )
                 seen_keys.add(rule.metric_key)
+                if rule.metric_key not in BUILTIN_METRIC_SPEC_BY_KEY:
+                    non_builtin_count += 1
+            if non_builtin_count > MAX_CUSTOM_METRICS_PER_DEVICE:
+                raise ValueError(
+                    f"metric_rules allows at most {MAX_CUSTOM_METRICS_PER_DEVICE} custom metrics per device."
+                )
         return self
 
 

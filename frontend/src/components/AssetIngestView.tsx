@@ -228,6 +228,7 @@ export function AssetIngestView({
   );
   const [devMetricRules, setDevMetricRules] = useState<MetricRuleDraft[]>([]);
   const [devRulesCustomized, setDevRulesCustomized] = useState<boolean>(false);
+  const [metricRulesDirty, setMetricRulesDirty] = useState<boolean>(false);
   const [loadingEditRules, setLoadingEditRules] = useState<boolean>(false);
   const [savingDevice, setSavingDevice] = useState<boolean>(false);
 
@@ -850,6 +851,7 @@ export function AssetIngestView({
       setDevMetricRules(ruleItemsToDrafts(template.rules, nextRuleRowId));
       setDevRulesCustomized(false);
       if (notify) {
+        setMetricRulesDirty(true);
         toast.success(
           isFallback
             ? `未匹配到专属预设，已载入通用轻量模板（${template.rules.length} 条规则）`
@@ -874,6 +876,7 @@ export function AssetIngestView({
     value: MetricRuleDraft[K],
   ) => {
     setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
     setDevMetricRules((prev) =>
       prev.map((row) => (row.id === ruleId ? { ...row, [field]: value } : row)),
     );
@@ -881,6 +884,7 @@ export function AssetIngestView({
 
   const handleDeleteMetricRule = (ruleId: number) => {
     setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
     setDevMetricRules((prev) => prev.filter((row) => row.id !== ruleId));
   };
 
@@ -895,6 +899,7 @@ export function AssetIngestView({
       return;
     }
     setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
     setDevMetricRules((prev) => [
       ...prev,
       presetToRuleDraft(preset, nextRuleRowId, 100 + prev.length * 10),
@@ -908,6 +913,7 @@ export function AssetIngestView({
       return;
     }
     setDevRulesCustomized(true);
+    setMetricRulesDirty(true);
     setDevMetricRules((prev) => [
       ...prev,
       createBlankCustomRuleDraft(nextRuleRowId, 100 + prev.length * 10),
@@ -949,6 +955,7 @@ export function AssetIngestView({
     const { template } = resolveTemplateForDeviceType(initialType, metricTemplates);
     setDevMetricRules(ruleItemsToDrafts(template.rules, nextRuleRowId));
     setDevRulesCustomized(false);
+    setMetricRulesDirty(false);
     setDeviceModalMode("create");
   };
 
@@ -992,6 +999,7 @@ export function AssetIngestView({
     setDevPullHeaders(headerRows);
     setDevMetricRules(deviceToRuleDrafts(dev, nextRuleRowId));
     setDevRulesCustomized(true);
+    setMetricRulesDirty(false);
     setLoadingEditRules(true);
     setDeviceModalMode("edit");
 
@@ -1000,6 +1008,7 @@ export function AssetIngestView({
       .then((res) => {
         if (!mountedRef.current || controller.signal.aborted) return;
         setDevMetricRules(deviceToRuleDrafts(dev, nextRuleRowId, res.items));
+        setMetricRulesDirty(false);
       })
       .catch(() => {
         // Fallback rules from dev.metric_rules remain displayed cleanly
@@ -1016,6 +1025,7 @@ export function AssetIngestView({
 
   const handleSaveDevice = async () => {
     if (!canWriteRef.current || savingDevice || !deviceModalMode) return;
+    if (deviceModalMode === "edit" && loadingEditRules) return;
     const cleanId = devIdInput.trim().toLowerCase();
     const cleanName = devNameInput.trim();
     const cleanType = devTypeInput.trim();
@@ -1106,8 +1116,10 @@ export function AssetIngestView({
     }
 
     const allowThresholds = canEditThresholds && canEditThresholdsRef.current;
+    const shouldSubmitMetricRules =
+      allowThresholds && (deviceModalMode === "create" || metricRulesDirty);
     let validatedMetricRules: ReturnType<typeof validateMetricRuleDrafts> | null = null;
-    if (allowThresholds) {
+    if (shouldSubmitMetricRules) {
       validatedMetricRules = validateMetricRuleDrafts(devMetricRules);
       if (!validatedMetricRules.ok) {
         toast.warning(validatedMetricRules.error);
@@ -1202,7 +1214,7 @@ export function AssetIngestView({
                 http_pull_headers: pullHeadersObj,
               }
             : {}),
-          ...(allowThresholds && validatedMetricRules?.ok
+          ...(shouldSubmitMetricRules && validatedMetricRules?.ok
             ? {
                 metric_rules: validatedMetricRules.rules,
               }
@@ -3575,7 +3587,7 @@ export function AssetIngestView({
             <RippleButton
               variant="apple"
               size="sm"
-              disabled={savingDevice}
+              disabled={savingDevice || (deviceModalMode === "edit" && loadingEditRules)}
               data-dev-submit-btn="true"
               onClick={() => void handleSaveDevice()}
             >

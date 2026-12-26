@@ -953,3 +953,355 @@ def test_legacy_device_metrics_migration_adds_severity_and_enabled_idempotently(
             execute_readonly_sql(db_file, "UPDATE device_metrics SET enabled = 0")
     finally:
         eng2.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #33 Review Regression Suite (P1-1, P1-2, P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_builtin_clear_max_threshold_and_merged_min_max_conflict_422(
+    tmp_path: Path,
+) -> None:
+    """Verify clearing builtin max_threshold is respected (no false alarm) and conflicts yield 422."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_1_builtin_clear_max.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+
+        # 1. cnc_machine with temperature {min_threshold: 15.0, max_threshold: None}
+        create_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "cnc-minonly-01",
+                "name": "仅下限温控 CNC 01",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "metric_rules": [
+                    {
+                        "metric_key": "temperature",
+                        "label": "主轴温度",
+                        "unit": "°C",
+                        "min_threshold": 15.0,
+                        "max_threshold": None,
+                        "severity": "critical",
+                        "enabled": True,
+                    },
+                    {
+                        "metric_key": "vibration",
+                        "label": "主轴振动",
+                        "unit": "mm/s",
+                        "max_threshold": 6.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        created = DeviceCreatedResponse.model_validate(create_resp.json())
+        tok = created.ingest_token
+        temp_rule = next(r for r in created.device.metric_rules if r.metric_key == "temperature")
+        assert temp_rule.min_threshold == 15.0
+        assert temp_rule.max_threshold is None
+
+        # Verify GET /metrics also faithfully reports max_threshold=None
+        metrics_data = DeviceMetricListResponse.model_validate(
+            client.get("/api/devices/cnc-minonly-01/metrics", headers=admin_hdrs).json()
+        )
+        temp_metric = next(m for m in metrics_data.items if m.metric_key == "temperature")
+        assert temp_metric.min_threshold == 15.0
+        assert temp_metric.max_threshold is None
+
+        # Push 77.0°C (> legacy default 75.0°C) -> MUST NOT trigger over_temperature false alarm!
+        r_hi = client.post(
+            "/api/ingest/http/cnc-minonly-01",
+            json={"temperature": 77.0, "vibration": 2.0, "current": 15.0, "rpm": 3000.0},
+            headers={"X-Device-Token": tok},
+        )
+        assert r_hi.status_code == 200, r_hi.text
+        hi_data = HttpTelemetryIngestResponse.model_validate(r_hi.json())
+        assert hi_data.is_anomaly is False
+        assert hi_data.alerts_created == []
+
+        # Push 10.0°C (< 15.0°C min_threshold) -> triggers lower-bound over_temperature critical alert!
+        r_lo = client.post(
+            "/api/ingest/http/cnc-minonly-01",
+            json={"temperature": 10.0, "vibration": 2.0, "current": 15.0, "rpm": 3000.0},
+            headers={"X-Device-Token": tok},
+        )
+        assert r_lo.status_code == 200, r_lo.text
+        lo_data = HttpTelemetryIngestResponse.model_validate(r_lo.json())
+        assert lo_data.is_anomaly is True
+        assert lo_data.device_status == DeviceStatus.FAULT
+        assert len(lo_data.alerts_created) == 1
+        alerts = client.get(
+            "/api/alerts",
+            params={"device_id": "cnc-minonly-01"},
+            headers=admin_hdrs,
+        ).json()["alerts"]
+        assert alerts[0]["category"] == "over_temperature"
+        assert alerts[0]["severity"] == "critical"
+        assert "低于额定下限" in alerts[0]["message"]
+
+        # 2. temperature {min_threshold: 80.0, max_threshold: None} where min > default 75.0 -> 201 (no 500!)
+        create_hi_min = client.post(
+            "/api/devices",
+            json={
+                "device_id": "cnc-himin-02",
+                "name": "高温保温设备 02",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "metric_rules": [
+                    {
+                        "metric_key": "temperature",
+                        "label": "保温腔温度",
+                        "unit": "°C",
+                        "min_threshold": 80.0,
+                        "max_threshold": None,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert create_hi_min.status_code == 201, create_hi_min.text
+        hi_min_tok = create_hi_min.json()["ingest_token"]
+        hi_min_rule = next(
+            r for r in create_hi_min.json()["device"]["metric_rules"] if r["metric_key"] == "temperature"
+        )
+        assert hi_min_rule["min_threshold"] == 80.0
+        assert hi_min_rule["max_threshold"] is None
+
+        # 85°C is normal (>= 80, no max), 70°C breaches lower bound (< 80)
+        assert (
+            client.post(
+                "/api/ingest/http/cnc-himin-02",
+                json={"temperature": 85.0, "vibration": 1.0, "current": 10.0, "rpm": 2000.0},
+                headers={"X-Device-Token": hi_min_tok},
+            ).json()["is_anomaly"]
+            is False
+        )
+        assert (
+            client.post(
+                "/api/ingest/http/cnc-himin-02",
+                json={"temperature": 70.0, "vibration": 1.0, "current": 10.0, "rpm": 2000.0},
+                headers={"X-Device-Token": hi_min_tok},
+            ).json()["is_anomaly"]
+            is True
+        )
+
+        # 3. Conflicting legacy + metric_rules merged bounds -> 422 (never 500!)
+        conflict_rpm_post = client.post(
+            "/api/devices",
+            json={
+                "device_id": "conflict-rpm-01",
+                "name": "冲突转速规则设备",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "rpm_min_threshold": 2000.0,
+                "metric_rules": [
+                    {
+                        "metric_key": "rpm",
+                        "label": "主轴转速",
+                        "unit": "RPM",
+                        "min_threshold": 500.0,
+                        "max_threshold": 1500.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert conflict_rpm_post.status_code == 422, conflict_rpm_post.text
+        assert ApiErrorResponse.model_validate(conflict_rpm_post.json()).error_code == "VALIDATION_ERROR"
+
+        conflict_temp_post = client.post(
+            "/api/devices",
+            json={
+                "device_id": "conflict-temp-01",
+                "name": "冲突温度规则设备",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "temp_threshold": 60.0,
+                "metric_rules": [
+                    {
+                        "metric_key": "temperature",
+                        "label": "温度",
+                        "unit": "°C",
+                        "min_threshold": 70.0,
+                        "max_threshold": 90.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert conflict_temp_post.status_code == 422, conflict_temp_post.text
+
+        # Same merged conflict on PATCH /api/devices/{id} -> 422 (never 500!)
+        conflict_rpm_patch = client.patch(
+            "/api/devices/cnc-minonly-01",
+            json={
+                "rpm_min_threshold": 2000.0,
+                "metric_rules": [
+                    {
+                        "metric_key": "rpm",
+                        "label": "主轴转速",
+                        "unit": "RPM",
+                        "min_threshold": 500.0,
+                        "max_threshold": 1500.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert conflict_rpm_patch.status_code == 422, conflict_rpm_patch.text
+
+        # P2-3: > 24 non-builtin custom metrics in metric_rules -> 422
+        too_many_custom = [
+            {"metric_key": f"custom_m_{i:02d}", "label": f"扩展指标 {i}", "max_threshold": 100.0}
+            for i in range(25)
+        ]
+        r_cap = client.post(
+            "/api/devices",
+            json={
+                "device_id": "too-many-custom-01",
+                "name": "超额扩展指标测试",
+                "line_id": "line-a",
+                "device_type": "generic_industrial",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "metric_rules": too_many_custom,
+            },
+            headers=admin_hdrs,
+        )
+        assert r_cap.status_code == 422, r_cap.text
+
+
+def test_p1_2_builtin_min_threshold_preserved_across_metrics_patch_and_legacy_device_patch(
+    tmp_path: Path,
+) -> None:
+    """Verify core min_threshold survives /metrics/{key} PATCH and legacy /devices/{id} PATCH."""
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_2_preserve_min.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+
+        # Create device with temperature min=15.0, max=80.0
+        create_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "preserve-min-01",
+                "name": "双限温控设备 01",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "metric_rules": [
+                    {
+                        "metric_key": "temperature",
+                        "label": "主轴温度",
+                        "unit": "°C",
+                        "min_threshold": 15.0,
+                        "max_threshold": 80.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                    {
+                        "metric_key": "vibration",
+                        "label": "主轴振动",
+                        "unit": "mm/s",
+                        "max_threshold": 6.0,
+                        "severity": "warning",
+                        "enabled": True,
+                    },
+                ],
+            },
+            headers=admin_hdrs,
+        )
+        assert create_resp.status_code == 201, create_resp.text
+
+        # 1. PATCH /api/devices/{id}/metrics/temperature (severity / display_name / enabled)
+        p_meta = client.patch(
+            "/api/devices/preserve-min-01/metrics/temperature",
+            json={"display_name": "主轴核心温度", "severity": "critical", "enabled": True},
+            headers=admin_hdrs,
+        )
+        assert p_meta.status_code == 200, p_meta.text
+        assert p_meta.json()["min_threshold"] == 15.0
+        assert p_meta.json()["max_threshold"] == 80.0
+        assert p_meta.json()["severity"] == "critical"
+
+        # 2. Legacy PATCH /api/devices/{id} updating ONLY vibration_threshold -> temperature.min_threshold intact!
+        p_vib = client.patch(
+            "/api/devices/preserve-min-01",
+            json={"vibration_threshold": 8.0},
+            headers=admin_hdrs,
+        )
+        assert p_vib.status_code == 200, p_vib.text
+        vib_dev = DeviceItem.model_validate(p_vib.json())
+        rules_after_vib = {r.metric_key: r for r in vib_dev.metric_rules}
+        assert rules_after_vib["temperature"].min_threshold == 15.0
+        assert rules_after_vib["temperature"].max_threshold == 80.0
+        assert rules_after_vib["vibration"].max_threshold == 8.0
+
+        # 3. Legacy PATCH updating temp_threshold to valid 85.0 preserves min_threshold=15.0
+        p_temp_ok = client.patch(
+            "/api/devices/preserve-min-01",
+            json={"temp_threshold": 85.0},
+            headers=admin_hdrs,
+        )
+        assert p_temp_ok.status_code == 200, p_temp_ok.text
+        rules_after_temp = {r.metric_key: r for r in DeviceItem.model_validate(p_temp_ok.json()).metric_rules}
+        assert rules_after_temp["temperature"].min_threshold == 15.0
+        assert rules_after_temp["temperature"].max_threshold == 85.0
+
+        # 4. Legacy PATCH lowering temp_threshold <= existing min_threshold (15.0) -> 422 (no 500!)
+        p_temp_bad = client.patch(
+            "/api/devices/preserve-min-01",
+            json={"temp_threshold": 15.0},
+            headers=admin_hdrs,
+        )
+        assert p_temp_bad.status_code == 422, p_temp_bad.text
+        assert ApiErrorResponse.model_validate(p_temp_bad.json()).error_code == "VALIDATION_ERROR"
+
+        # 5. Direct PATCH /metrics/temperature updating min_threshold works & rejects min >= max (422)
+        p_min_ok = client.patch(
+            "/api/devices/preserve-min-01/metrics/temperature",
+            json={"min_threshold": 18.5},
+            headers=admin_hdrs,
+        )
+        assert p_min_ok.status_code == 200, p_min_ok.text
+        assert p_min_ok.json()["min_threshold"] == 18.5
+        assert p_min_ok.json()["max_threshold"] == 85.0
+
+        p_min_bad = client.patch(
+            "/api/devices/preserve-min-01/metrics/temperature",
+            json={"min_threshold": 90.0},
+            headers=admin_hdrs,
+        )
+        assert p_min_bad.status_code == 422, p_min_bad.text
+

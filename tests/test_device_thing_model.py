@@ -579,14 +579,31 @@ def test_red_team_invalid_keys_nan_inf_range_and_dos_auto_discovery_cap(tmp_path
             )
             assert r.status_code == 422
 
-        # Builtin core threshold cannot be nulled via PATCH
+        # Builtin core metric allows clearing max_threshold to None via PATCH /metrics
+        # while rejecting out-of-range or inverted min >= max with 422
         assert (
             client.patch(
                 "/api/devices/cnc-01/metrics/temperature",
-                json={"max_threshold": None},
+                json={"min_threshold": 90.0, "max_threshold": 75.0},
                 headers=admin_hdrs,
             ).status_code
             == 422
+        )
+        clear_temp_max = client.patch(
+            "/api/devices/cnc-01/metrics/temperature",
+            json={"max_threshold": None},
+            headers=admin_hdrs,
+        )
+        assert clear_temp_max.status_code == 200
+        assert clear_temp_max.json()["max_threshold"] is None
+        # Restore cnc-01 temperature max_threshold for subsequent tests
+        assert (
+            client.patch(
+                "/api/devices/cnc-01/metrics/temperature",
+                json={"max_threshold": 75.0},
+                headers=admin_hdrs,
+            ).status_code
+            == 200
         )
 
         # 2. Auto-discovery DoS cap: pushing 35 unknown numeric keys creates <= 24 rows, no 500!
@@ -1197,14 +1214,15 @@ def test_p0_3_and_p1_3_bidirectional_threshold_sync_and_core_min_rejection(tmp_p
     with TestClient(app) as client:
         admin_hdrs, _ = _login_headers(client, "admin", "admin123")
 
-        # P1-3: Core 3 metrics (temperature/vibration/current) reject non-null min_threshold -> 422
-        for core_key in ("temperature", "vibration", "current"):
+        # Core 3 metrics (temperature/vibration/current) support valid min_threshold
+        # and reject min_threshold >= max_threshold with 422
+        for core_key, bad_min in (("temperature", 80.0), ("vibration", 10.0), ("current", 50.0)):
             r_min = client.patch(
                 f"/api/devices/cnc-01/metrics/{core_key}",
-                json={"min_threshold": 10.0},
+                json={"min_threshold": bad_min},
                 headers=admin_hdrs,
             )
-            assert r_min.status_code == 422, f"Expected 422 for {core_key} min_threshold"
+            assert r_min.status_code == 422, f"Expected 422 for {core_key} inverted min_threshold"
             assert ApiErrorResponse.model_validate(r_min.json()).error_code == "VALIDATION_ERROR"
 
         # Materialize all 4 builtin rows via PATCH /metrics/{builtin}

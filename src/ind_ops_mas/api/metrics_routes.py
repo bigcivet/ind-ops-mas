@@ -47,6 +47,12 @@ from ind_ops_mas.thing_model import (
 metrics_router = APIRouter(tags=["metrics"])
 
 _ADMIN_ONLY: tuple[UserRole, ...] = (UserRole.ADMIN,)
+_BUILTIN_MIN_LIMITS: Final[dict[str, float]] = {
+    "temperature": -40.0,
+    "vibration": 0.0,
+    "current": 0.0,
+    "rpm": 0.0,
+}
 _BUILTIN_MAX_LIMITS: Final[dict[str, float]] = {
     "temperature": 250.0,
     "vibration": 100.0,
@@ -116,13 +122,18 @@ def build_device_metric_rules(
             if spec.metric_key == "rpm"
             else (override.min_threshold if override is not None else None)
         )
+        effective_max = (
+            dev_max
+            if spec.metric_key == "rpm"
+            else (override.max_threshold if override is not None else dev_max)
+        )
         rules.append(
             DeviceMetricRuleItem(
                 metric_key=spec.metric_key,
                 label=override.display_name if override is not None else spec.display_name,
                 unit=override.unit if override is not None else spec.unit,
                 min_threshold=effective_min,
-                max_threshold=dev_max,
+                max_threshold=effective_max,
                 severity=_normalize_rule_severity(
                     override.severity if override is not None else "warning"
                 ),
@@ -226,13 +237,18 @@ def _build_builtin_item(
         last_val = override.last_value
         last_ts = override.last_seen_at
 
-    # Device threshold columns remain the single source of truth for core 4 upper/rpm thresholds.
+    # Override rows are the single source of truth when present (supporting min_threshold
+    # and explicitly cleared max_threshold=None); otherwise fall back to legacy Device columns.
     effective_min = (
         dev_min
         if metric_key == "rpm"
         else (override.min_threshold if override is not None else None)
     )
-    effective_max = dev_max
+    effective_max = (
+        dev_max
+        if metric_key == "rpm"
+        else (override.max_threshold if override is not None else dev_max)
+    )
 
     return DeviceMetricItem(
         metric_key=spec.metric_key,
@@ -609,58 +625,35 @@ def update_device_metric(
                 else before_item.max_threshold
             )
 
-            # Core threshold constraints & synchronization with Device table (single source of truth)
-            if clean_key in ("temperature", "vibration", "current"):
-                if "min_threshold" in fields_set and payload.min_threshold is not None:
-                    raise ApiServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        f"内置核心指标 '{clean_key}' 仅支持上限阈值，不支持设置下限阈值 min_threshold。",
-                        detail={
-                            "device_id": device_id,
-                            "metric_key": clean_key,
-                            "field": "min_threshold",
-                        },
-                    )
-                next_min = None
-                if "max_threshold" in fields_set:
-                    if next_max is None:
-                        raise ApiServiceError(
-                            422,
-                            "VALIDATION_ERROR",
-                            f"内置核心指标 '{clean_key}' 的上限阈值不允许置空。",
-                            detail={"device_id": device_id, "metric_key": clean_key},
-                        )
-                    upper_limit = _BUILTIN_MAX_LIMITS[clean_key]
-                    if next_max <= 0.0 or next_max > upper_limit:
-                        raise ApiServiceError(
-                            422,
-                            "VALIDATION_ERROR",
-                            f"内置指标 '{clean_key}' 上限阈值必须在 (0, {upper_limit}] 范围内。",
-                            detail={"metric_key": clean_key, "max_threshold": next_max},
-                        )
-            else:  # rpm
-                if next_min is not None and (next_min < 0.0 or next_min > 30000.0):
-                    raise ApiServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "转速下限阈值必须在 [0, 30000] 范围内。",
-                        detail={"metric_key": "rpm", "min_threshold": next_min},
-                    )
-                if next_max is not None and (next_max <= 0.0 or next_max > 30000.0):
-                    raise ApiServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "转速上限阈值必须在 (0, 30000] 范围内。",
-                        detail={"metric_key": "rpm", "max_threshold": next_max},
-                    )
-                if next_min is not None and next_max is not None and next_min >= next_max:
-                    raise ApiServiceError(
-                        422,
-                        "VALIDATION_ERROR",
-                        "min_threshold must be strictly less than max_threshold.",
-                        detail={"min_threshold": next_min, "max_threshold": next_max},
-                    )
+            # Core threshold constraints & synchronization with Device table (all 4 built-in
+            # metrics support optional min/max bounds with strict min < max validation).
+            lower_limit = _BUILTIN_MIN_LIMITS[clean_key]
+            upper_limit = _BUILTIN_MAX_LIMITS[clean_key]
+            if next_min is not None and (next_min < lower_limit or next_min > upper_limit):
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"内置指标 '{clean_key}' 下限阈值必须在 [{lower_limit}, {upper_limit}] 范围内。",
+                    detail={"metric_key": clean_key, "min_threshold": next_min},
+                )
+            if next_max is not None and (next_max <= 0.0 or next_max > upper_limit):
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    f"内置指标 '{clean_key}' 上限阈值必须在 (0, {upper_limit}] 范围内。",
+                    detail={"metric_key": clean_key, "max_threshold": next_max},
+                )
+            if next_min is not None and next_max is not None and next_min >= next_max:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "min_threshold must be strictly less than max_threshold.",
+                    detail={
+                        "metric_key": clean_key,
+                        "min_threshold": next_min,
+                        "max_threshold": next_max,
+                    },
+                )
 
             # Sync device columns for single source of truth
             device_threshold_changed = False

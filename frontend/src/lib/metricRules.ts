@@ -7,7 +7,11 @@ import type {
   DeviceTypeMetricTemplateItem,
   RuleSeverity,
 } from "../types/api";
-import { BUILTIN_METRIC_KEYS, validateClientMetricKey } from "./thingModel";
+import {
+  BUILTIN_METRIC_KEYS,
+  MAX_CUSTOM_METRICS_PER_DEVICE,
+  validateClientMetricKey,
+} from "./thingModel.ts";
 
 export const MAX_METRIC_RULES_PER_DEVICE = 32;
 
@@ -459,6 +463,7 @@ export function validateMetricRuleDrafts(
 
   const seenKeys = new Set<string>();
   const rules: DeviceMetricRuleInput[] = [];
+  let customCount = 0;
 
   for (let i = 0; i < drafts.length; i++) {
     const draft = drafts[i];
@@ -473,6 +478,15 @@ export function validateMetricRuleDrafts(
       };
     }
     seenKeys.add(keyRes.key);
+    if (!BUILTIN_METRIC_KEYS.has(keyRes.key)) {
+      customCount += 1;
+      if (customCount > MAX_CUSTOM_METRICS_PER_DEVICE) {
+        return {
+          ok: false,
+          error: `单台设备最多允许配置 ${MAX_CUSTOM_METRICS_PER_DEVICE} 个非内置自定义指标规则。`,
+        };
+      }
+    }
 
     const cleanLabel = draft.label.trim();
     const cleanUnit = draft.unit.trim();
