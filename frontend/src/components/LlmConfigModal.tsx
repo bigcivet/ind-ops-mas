@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -8,7 +9,6 @@ import {
   KeyRound,
   Loader2,
   RotateCcw,
-  Sparkles,
   Wifi,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -50,8 +50,8 @@ const SOURCE_META: Record<
   env: {
     label: ".env 环境变量",
     className:
-      "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-    dotClass: "bg-sky-500",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
+    dotClass: "bg-zinc-400",
   },
   offline: {
     label: "离线确定性兜底",
@@ -788,7 +788,7 @@ export function LlmConfigModal({
                     </>
                   ) : (
                     <>
-                      <Sparkles className="h-3.5 w-3.5" />
+                      <Check className="h-3.5 w-3.5" />
                       <span>保存并热生效</span>
                     </>
                   )}

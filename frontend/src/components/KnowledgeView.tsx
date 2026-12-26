@@ -25,7 +25,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   Upload,
   X,
@@ -89,39 +88,39 @@ const FORMAT_META: Record<
   pdf: {
     label: "PDF",
     className:
-      "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     icon: FileType2,
   },
   docx: {
     label: "DOCX",
     className:
-      "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     icon: FileText,
   },
   md: {
     label: "MD",
     className:
-      "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     icon: FileCode2,
   },
   txt: {
     label: "TXT",
     className:
-      "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     icon: FileText,
   },
 };
 
 const SCOPE_STYLE: Record<string, string> = {
   device:
-    "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-  line: "border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-primary)]",
+  line: "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   device_type:
-    "border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   global:
-    "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   builtin:
-    "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)]",
+    "border-[var(--glass-hairline)] bg-transparent text-[var(--text-muted)]",
 };
 
 function getOwn<T>(
@@ -933,7 +932,7 @@ export function KnowledgeView({
                 className={cn(
                   "rounded-full border px-2 py-0.5 font-mono text-[10.5px] transition-colors cursor-pointer",
                   devType === preset
-                    ? "border-violet-500/35 bg-violet-500/14 text-violet-700 dark:text-violet-300"
+                    ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)] text-[var(--text-primary)]"
                     : "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] hover:text-[var(--text-primary)]",
                 )}
               >
@@ -957,15 +956,10 @@ export function KnowledgeView({
   return (
     <div data-knowledge-view="true" className="mx-auto max-w-5xl space-y-5">
       {/* Editorial Header + Main Actions */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            DYNAMIC SOP KNOWLEDGE BASE &amp; SCOPED RAG
-          </div>
-          <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-            SOP 维修手册知识库
-          </h2>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+          SOP 维修手册知识库
+        </h2>
 
         <div className="flex flex-wrap items-center gap-2">
           {!canWrite && (
@@ -1697,8 +1691,8 @@ export function KnowledgeView({
                 </>
               ) : (
                 <>
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>切片入库并热重载</span>
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>入库并热重载</span>
                 </>
               )}
             </RippleButton>
@@ -2004,7 +1998,7 @@ export function KnowledgeView({
                   <span>删除中…</span>
                 </>
               ) : (
-                <span>确认删除</span>
+                <span>删除手册</span>
               )}
             </RippleButton>
           </DialogFooter>

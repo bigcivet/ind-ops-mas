@@ -10,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -629,9 +628,8 @@ export function ThingModelModal({
                 {item.metric_key}
               </code>
               {item.source === "discovered" && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
-                  <Sparkles className="h-2.5 w-2.5" />
-                  <span>自动发现</span>
+                <span className="inline-flex items-center rounded-full border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                  自动发现
                 </span>
               )}
               {item.source === "custom" && (
@@ -760,7 +758,7 @@ export function ThingModelModal({
                     {isDeleting ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
                     ) : (
-                      <span>确认删除</span>
+                      <span>删除指标</span>
                     )}
                   </RippleButton>
                   <button
@@ -1264,7 +1262,7 @@ export function ThingModelModal({
                             <span>创建中…</span>
                           </>
                         ) : (
-                          <span>确认创建指标</span>
+                          <span>创建指标</span>
                         )}
                       </RippleButton>
                     </div>

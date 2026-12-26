@@ -51,6 +51,11 @@ import {
   APPLE_POPOVER_TRANSITION,
   APPLE_SPRING,
 } from "../lib/motion";
+import {
+  readEnumParam,
+  readSafeLineParam,
+  syncScopedUrlParams,
+} from "../lib/urlState";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AlertItem,
@@ -258,10 +263,20 @@ export function DashboardView({
   const [productionLines, setProductionLines] = useState<ProductionLineItem[]>([]);
   const [devices, setDevices] = useState<DeviceItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [lineFilter, setLineFilter] = useState<string>(initialLineFilter || "all");
+  const [lineFilter, setLineFilter] = useState<string>(
+    () => initialLineFilter || readSafeLineParam("all"),
+  );
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
-  const [density, setDensity] = useState<MonitorDensity>("standard");
+  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>(() =>
+    readEnumParam<DeviceStatusFilter>(
+      "status",
+      ["all", "alert", "online", "offline"],
+      "all",
+    ),
+  );
+  const [density, setDensity] = useState<MonitorDensity>(() =>
+    readEnumParam<MonitorDensity>("density", ["standard", "compact"], "standard"),
+  );
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
@@ -929,6 +944,15 @@ export function DashboardView({
     setLineFilter((prev) => reconcileSelectedLineFilter(prev, lineSummaries));
   }, [lineSummaries]);
 
+  // Sync non-sensitive monitor filters to URL (replaceState, zero history clutter)
+  useEffect(() => {
+    syncScopedUrlParams("monitor", {
+      line: lineFilter === "all" ? null : lineFilter,
+      status: statusFilter === "all" ? null : statusFilter,
+      density: density === "standard" ? null : density,
+    });
+  }, [density, lineFilter, statusFilter]);
+
   // Resolve pending monitorTarget once devices arrive or when a new initialSelectSeq arrives
   useEffect(() => {
     const pending = pendingTargetRef.current;
@@ -1137,9 +1161,9 @@ export function DashboardView({
       )}
 
       {/* Apple Stocks / macOS Sonoma Frameless Master-Detail Layout */}
-      <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 items-start">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
         {/* LEFT FRAMELESS SIDEBAR (4 Cols): Smart Line Filter + Watchlist Toolbar + Paginated List */}
-        <aside className="lg:col-span-4 lg:border-r lg:border-[var(--glass-hairline)] lg:pr-6 space-y-3 min-w-0">
+        <aside className="lg:col-span-4 lg:border-r lg:border-[var(--glass-hairline)] lg:pr-5 space-y-2.5 min-w-0">
           {/* Row 1: Watchlist Summary + View Density + Live Controls */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -1635,11 +1659,11 @@ export function DashboardView({
           {selectedDevice ? (
             <AppleSurface
               data-monitor-stage-card="true"
-              className="liquid-glass-elevated relative overflow-hidden rounded-[26px] p-6 sm:p-8 space-y-7"
+              className="liquid-glass-elevated relative overflow-hidden rounded-2xl p-5 sm:p-6 space-y-5"
             >
               {/* Architectural Editorial Device Header */}
               <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
-                <div className="min-w-0 space-y-1.5">
+                <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
                     <span
                       className={cn(
@@ -1667,7 +1691,7 @@ export function DashboardView({
                       </>
                     )}
                   </div>
-                  <h2 className="m-0 text-[24px] sm:text-[28px] font-semibold leading-tight tracking-[-0.022em] text-[var(--text-primary)]">
+                  <h2 className="m-0 text-[22px] sm:text-[25px] font-semibold leading-tight tracking-[-0.02em] text-[var(--text-primary)]">
                     {selectedDevice.name}
                   </h2>
                 </div>
@@ -1771,7 +1795,7 @@ export function DashboardView({
               </div>
 
               {/* Quiet Apple Notification-Style Active Alerts (Chinese Categories, Zero Snake_Case) */}
-              <div className="relative z-10 border-t border-[var(--glass-hairline)] pt-6 space-y-3.5">
+              <div className="relative z-10 border-t border-[var(--glass-hairline)] pt-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--text-secondary)]">
                     活跃告警

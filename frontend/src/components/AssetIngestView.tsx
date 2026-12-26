@@ -62,6 +62,11 @@ import {
   type MetricRuleDraft,
 } from "../lib/metricRules";
 import { validateClientMetricKey } from "../lib/thingModel";
+import {
+  readEnumParam,
+  readSafeLineParam,
+  syncScopedUrlParams,
+} from "../lib/urlState";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   CommonMetricPresetItem,
@@ -177,12 +182,35 @@ export function AssetIngestView({
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [selectedLineFilter, setSelectedLineFilter] = useState<string>("all");
+  const [selectedLineFilter, setSelectedLineFilter] = useState<string>(() =>
+    readSafeLineParam("all"),
+  );
   const [lineSearchQuery, setLineSearchQuery] = useState<string>("");
   const [deviceSearchQuery, setDeviceSearchQuery] = useState<string>("");
-  const [protocolFilter, setProtocolFilter] = useState<"all" | DeviceProtocol>("all");
-  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
+  const [protocolFilter, setProtocolFilter] = useState<"all" | DeviceProtocol>(
+    () =>
+      readEnumParam<"all" | DeviceProtocol>(
+        "protocol",
+        ["all", "mqtt", "http", "http_pull"],
+        "all",
+      ),
+  );
+  const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>(() =>
+    readEnumParam<DeviceStatusFilter>(
+      "status",
+      ["all", "alert", "online", "offline"],
+      "all",
+    ),
+  );
   const [currentPage, setCurrentPage] = useState<number>(1);
+
+  useEffect(() => {
+    syncScopedUrlParams("assets", {
+      line: selectedLineFilter === "all" ? null : selectedLineFilter,
+      protocol: protocolFilter === "all" ? null : protocolFilter,
+      status: statusFilter === "all" ? null : statusFilter,
+    });
+  }, [protocolFilter, selectedLineFilter, statusFilter]);
 
   // Create Line Dialog State
   const [createLineOpen, setCreateLineOpen] = useState<boolean>(false);
@@ -1515,12 +1543,9 @@ export function AssetIngestView({
   return (
     <div data-assets-ingest-view="true" className="w-full space-y-4">
       {/* Compact Editorial Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-[10.5px] font-medium uppercase tracking-[0.2em] text-[var(--text-muted)]">
-            UNIFIED PROTOCOL INGESTION &amp; ASSETS
-          </div>
-          <h2 className="mt-0.5 text-xl sm:text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
             设备接入与产线管理
           </h2>
         </div>
@@ -1586,16 +1611,16 @@ export function AssetIngestView({
             <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
               {brokerLabel}
             </span>
-            <Badge variant={ingestStatus?.mqtt_subscriber_active ? "ok" : "neutral"}>
+            <Badge variant="neutral">
               {ingestStatus?.mqtt_subscriber_active ? "MQTT 订阅就绪" : "MQTT 待命"}
             </Badge>
-            <Badge variant={ingestStatus?.live_stream_running ? "info" : "neutral"}>
+            <Badge variant="neutral">
               {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
             </Badge>
             {(ingestStatus?.custom_mqtt_devices ?? 0) > 0 && (
               <Badge
                 variant={
-                  (ingestStatus?.external_mqtt_connected ?? 0) > 0 ? "ok" : "warn"
+                  (ingestStatus?.external_mqtt_connected ?? 0) > 0 ? "neutral" : "warn"
                 }
               >
                 外部 Broker {ingestStatus?.external_mqtt_connected ?? 0}/
@@ -1638,8 +1663,8 @@ export function AssetIngestView({
         ) : (
           <div className="grid grid-cols-2 gap-y-3 sm:grid-cols-4 border-t border-[var(--glass-hairline)] pt-2.5 sm:divide-x sm:divide-[var(--glass-hairline)]">
             <div className="pr-3 sm:pr-4">
-              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
-                <Radio className="h-3 w-3 text-sky-500" />
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Radio className="h-3 w-3 text-[var(--text-muted)]" />
                 <span>MQTT 累计入库帧</span>
               </div>
               <div className="mt-0.5 flex items-baseline gap-2">
@@ -1656,8 +1681,8 @@ export function AssetIngestView({
             </div>
 
             <div className="pl-3 sm:px-4">
-              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
-                <Wifi className="h-3 w-3 text-violet-500" />
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Wifi className="h-3 w-3 text-[var(--text-muted)]" />
                 <span>HTTP 累计入库帧</span>
               </div>
               <div className="mt-0.5 flex items-baseline gap-2">
@@ -1674,8 +1699,8 @@ export function AssetIngestView({
             </div>
 
             <div className="pr-3 sm:px-4">
-              <div className="flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
-                <Cpu className="h-3 w-3 text-emerald-500" />
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                <Cpu className="h-3 w-3 text-[var(--text-muted)]" />
                 <span>内置协议模拟</span>
               </div>
               <div className="mt-0.5 flex items-baseline gap-2">
@@ -1900,13 +1925,11 @@ export function AssetIngestView({
                 </div>
                 <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                   <span>设备 {lineTotals.deviceCount}</span>
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    在线 {lineTotals.onlineCount}
-                  </span>
+                  <span>在线 {lineTotals.onlineCount}</span>
                   <span
                     className={cn(
                       lineTotals.alertCount > 0
-                        ? "text-amber-600 dark:text-amber-400"
+                        ? "font-medium text-amber-600 dark:text-amber-400"
                         : "text-[var(--text-muted)]",
                     )}
                   >
@@ -1992,9 +2015,7 @@ export function AssetIngestView({
                       </div>
                       <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                         <span>设备 {line.device_count}</span>
-                        <span className="text-emerald-600 dark:text-emerald-400">
-                          在线 {line.online_count}
-                        </span>
+                        <span>在线 {line.online_count}</span>
                         <span
                           className={cn(
                             hasAlert
@@ -2284,7 +2305,6 @@ export function AssetIngestView({
               >
                 {paginatedDevices.items.map((dev, idx) => {
                   const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
-                  const isHttp = dev.protocol === "http";
                   const isHttpPull = dev.protocol === "http_pull";
                   const isCustomMqtt =
                     dev.protocol === "mqtt" && dev.mqtt_broker_mode === "custom";
@@ -2320,20 +2340,13 @@ export function AssetIngestView({
                             </span>
                             <span
                               data-device-protocol-badge={dev.protocol}
-                              className={cn(
-                                "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium uppercase leading-none",
-                                isHttpPull
-                                  ? "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
-                                  : isHttp
-                                    ? "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                                    : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
-                              )}
+                              className="inline-flex items-center rounded-md border border-[var(--glass-border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-[var(--text-secondary)]"
                             >
                               {formatProtocolBadge(dev.protocol)}
                             </span>
                             {isCustomMqtt && (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/20 bg-sky-500/8 px-2 py-0.5 text-[10px] font-medium leading-none text-sky-700 dark:text-sky-300">
-                                <Server className="h-2.5 w-2.5" />
+                              <span className="inline-flex items-center gap-1 rounded-md border border-[var(--glass-hairline)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--text-secondary)]">
+                                <Server className="h-2.5 w-2.5 text-[var(--text-muted)]" />
                                 <span>外部 Broker</span>
                               </span>
                             )}
@@ -2346,19 +2359,12 @@ export function AssetIngestView({
                               </Badge>
                             )}
                             {isHttpPull ? (
-                              <span className="inline-flex items-center gap-1 rounded-full border border-teal-500/20 bg-teal-500/8 px-2 py-0.5 font-mono text-[10px] font-medium leading-none text-teal-700 dark:text-teal-300">
-                                每 {dev.http_pull_interval_sec ?? 5}s 主动拉取
+                              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                                每 {dev.http_pull_interval_sec ?? 5}s 拉取
                               </span>
                             ) : (
-                              <span
-                                className={cn(
-                                  "inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none",
-                                  dev.simulator_enabled
-                                    ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
-                                    : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-                                )}
-                              >
-                                {dev.simulator_enabled ? "内置协议模拟" : "外部接入"}
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                {dev.simulator_enabled ? "内置模拟" : "外部接入"}
                               </span>
                             )}
                           </div>
@@ -2435,10 +2441,10 @@ export function AssetIngestView({
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1">
                           {canWrite && isHttpPull && (
                             <RippleButton
-                              variant="apple"
+                              variant="glass"
                               size="xs"
                               disabled={isPulling}
                               data-device-pull-now-btn={dev.device_id}
@@ -2453,7 +2459,7 @@ export function AssetIngestView({
                             </RippleButton>
                           )}
                           <RippleButton
-                            variant="glass"
+                            variant="ghost"
                             size="xs"
                             data-device-metrics-btn={dev.device_id}
                             title={`查看或配置 ${dev.device_id} 物模型指标`}
@@ -2470,7 +2476,7 @@ export function AssetIngestView({
                           </RippleButton>
                           {onJumpToKnowledge && (
                             <RippleButton
-                              variant="glass"
+                              variant="ghost"
                               size="xs"
                               data-device-kb-btn={dev.device_id}
                               title={`查看或管理 ${dev.device_id} 专属维修手册`}
@@ -2483,7 +2489,7 @@ export function AssetIngestView({
                           {canWrite && (
                             <>
                               <RippleButton
-                                variant="glass"
+                                variant="ghost"
                                 size="xs"
                                 data-device-conn-btn={dev.device_id}
                                 onClick={() => void openConnectionModal(dev)}
@@ -2495,7 +2501,7 @@ export function AssetIngestView({
                                 type="button"
                                 aria-label={`编辑设备 ${dev.device_id}`}
                                 onClick={() => openEditDeviceModal(dev)}
-                                className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                               >
                                 <Pencil className="h-3 w-3" />
                               </button>
@@ -2506,7 +2512,7 @@ export function AssetIngestView({
                               type="button"
                               aria-label={`删除设备 ${dev.device_id}`}
                               onClick={() => setDeleteDeviceTarget(dev)}
-                              className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                             >
                               <Trash2 className="h-3 w-3" />
                             </button>
@@ -2672,7 +2678,7 @@ export function AssetIngestView({
                   <span>创建中…</span>
                 </>
               ) : (
-                <span>确认创建</span>
+                <span>创建产线</span>
               )}
             </RippleButton>
           </DialogFooter>
@@ -3603,7 +3609,7 @@ export function AssetIngestView({
                   <span>保存中…</span>
                 </>
               ) : deviceModalMode === "create" ? (
-                <span>确认添加</span>
+                <span>添加设备</span>
               ) : (
                 <span>保存修改</span>
               )}
@@ -3661,7 +3667,7 @@ export function AssetIngestView({
                     目标拉取接口 URL
                   </span>
                   <div className="flex items-center gap-2">
-                    <Badge variant="ok">每 {connData.http_pull_interval_sec} 秒</Badge>
+                    <Badge variant="neutral">每 {connData.http_pull_interval_sec} 秒</Badge>
                     {connData.http_pull_url && (
                       <button
                         type="button"
@@ -4295,7 +4301,7 @@ export function AssetIngestView({
               disabled={deletingLine}
               onClick={() => void handleDeleteLine()}
             >
-              {deletingLine ? "删除中…" : "确认删除"}
+              {deletingLine ? "删除中…" : "删除产线"}
             </RippleButton>
           </DialogFooter>
         </DialogContent>
@@ -4334,7 +4340,7 @@ export function AssetIngestView({
               disabled={deletingDevice}
               onClick={() => void handleDeleteDevice()}
             >
-              {deletingDevice ? "删除中…" : "确认删除"}
+              {deletingDevice ? "删除中…" : "删除设备"}
             </RippleButton>
           </DialogFooter>
         </DialogContent>

@@ -17,6 +17,7 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  Command,
   Cpu,
   KeyRound,
   LogIn,
@@ -24,7 +25,6 @@ import {
   Moon,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Users,
 } from "lucide-react";
@@ -55,6 +55,7 @@ import {
   APPLE_SPRING,
 } from "./lib/motion";
 import { cn } from "./lib/utils";
+import { clearUrlState, readTabFromUrl, syncTabToUrl } from "./lib/urlState";
 import {
   LazyApprovalsView,
   LazyAssetIngestView,
@@ -79,7 +80,7 @@ interface PrimaryNavSpec {
   id: PrimaryTabId;
   label: string;
   mobileLabel: string;
-  icon: typeof Sparkles;
+  icon: typeof Command;
 }
 
 interface ConfigNavSpec {
@@ -93,7 +94,7 @@ interface ConfigNavSpec {
 }
 
 const PRIMARY_NAV_ITEMS: PrimaryNavSpec[] = [
-  { id: "home", label: "工作台", mobileLabel: "工作台", icon: Sparkles },
+  { id: "home", label: "工作台", mobileLabel: "工作台", icon: Command },
   { id: "monitor", label: "设备监控", mobileLabel: "监控", icon: Activity },
   { id: "approvals", label: "人工审批", mobileLabel: "审批", icon: ShieldCheck },
 ];
@@ -157,18 +158,19 @@ const ROLE_DISPLAY: Record<
   admin: {
     badge: "管理员",
     badgeClass:
-      "border-violet-500/25 bg-violet-500/12 text-violet-700 dark:text-violet-300",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     desc: "全量系统控制 · MCP 热插拔 · 资产删除 · 用户权限管理",
   },
   operator: {
     badge: "运维员",
-    badgeClass: "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:text-sky-300",
+    badgeClass:
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
     desc: "多智能体协同诊断 · 人工审批 · 新建/编辑产线与设备",
   },
   viewer: {
     badge: "只读",
     badgeClass:
-      "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]",
+      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-muted)]",
     desc: "实时监控 · 告警与审批队列只读巡检（无写操作权限）",
   },
 };
@@ -198,7 +200,7 @@ export function App() {
     permissions: [],
   });
 
-  const [activeTab, setActiveTab] = useState<TabId>("home");
+  const [activeTab, setActiveTab] = useState<TabId>(() => readTabFromUrl());
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
   const [pendingApprovals, setPendingApprovals] = useState<number>(0);
@@ -299,6 +301,7 @@ export function App() {
     setKnowledgeTarget({ deviceId: null, seq: 0 });
     setAssetsMetricsTarget({ deviceId: null, seq: 0 });
     setActiveTab("home");
+    clearUrlState();
     setSessionGeneration((g) => g + 1);
   }, []);
 
@@ -512,6 +515,15 @@ export function App() {
       setActiveTab("home");
     }
   }, [activeTab, effectiveRole]);
+
+  // Preload initial deep-linked lazy view and keep URL tab param synced via replaceState
+  useEffect(() => {
+    if (!canEnterWorkspace) return;
+    if (activeTab !== "home") {
+      preloadTabView(activeTab);
+    }
+    syncTabToUrl(activeTab);
+  }, [activeTab, canEnterWorkspace]);
 
   const refreshGlobalStatus = useCallback(
     async (options?: { force?: boolean }) => {
@@ -997,9 +1009,9 @@ export function App() {
       <div className="relative flex min-h-screen flex-col items-center justify-center">
         <AmbientMeshBackground />
         {toasterNode}
-        <DotMatrixThinkingOrb active size={64} />
-        <span className="mt-4 font-mono text-[11px] uppercase tracking-[0.2em] text-[var(--text-muted)]">
-          VERIFYING SESSION…
+        <DotMatrixThinkingOrb active size={56} />
+        <span className="mt-4 text-xs text-[var(--text-muted)]">
+          正在验证会话…
         </span>
       </div>
     );
@@ -1088,8 +1100,8 @@ export function App() {
       {toasterNode}
 
       {/* Frameless Editorial Single-Line Top Bar — Strict 3-Column Grid (0.00px Shift Across Tabs) */}
-      <header className="sticky top-0 z-40 w-full bg-[var(--surface-canvas)]/82 backdrop-blur-md">
-        <div className="mx-auto grid h-14 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
+      <header className="sticky top-0 z-40 w-full border-b border-[var(--glass-hairline)] bg-[var(--surface-canvas)]/92 backdrop-blur-md">
+        <div className="mx-auto grid h-13 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
           {/* Left Column: Brand pinned to exact start */}
           <button
             type="button"
@@ -1098,7 +1110,7 @@ export function App() {
             aria-label="返回工业运维协同工作台首页"
             className="justify-self-start shrink-0 flex items-center gap-2 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md"
           >
-            <span className="liquid-metal-text font-mono text-sm font-bold tracking-wider">
+            <span className="font-mono text-[13px] font-semibold tracking-tight text-[var(--text-primary)]">
               MAS
             </span>
             <span className="h-3 w-[1px] bg-[var(--glass-border-strong)]" />
@@ -1315,8 +1327,8 @@ export function App() {
                     </span>
                   </div>
                   {effectiveRole === "admin" && (
-                    <div className="border-t border-[var(--glass-hairline)] pt-2 text-[10.5px] text-sky-600 dark:text-sky-400">
-                      点击状态徽标可打开大模型 API Key 热配置
+                    <div className="border-t border-[var(--glass-hairline)] pt-2 text-[10.5px] text-[var(--text-secondary)]">
+                      点击可打开大模型 API Key 热配置
                     </div>
                   )}
                 </div>
@@ -1804,12 +1816,12 @@ export function App() {
         )}
 
       {/* Main Content Stage */}
-      <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 pt-4 pb-24 sm:px-6 sm:pt-6 md:pb-12">
+      <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 pt-3.5 pb-24 sm:px-6 sm:pt-4 md:pb-10">
         {/* Lightweight Secondary Sub-Navigation Strip When Inside Platform Config Domain */}
         {isConfigActive && (
           <div
             data-config-subnav="true"
-            className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--glass-hairline)] pb-3.5"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--glass-hairline)] pb-3"
           >
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-[11px] font-medium tracking-[0.06em] text-[var(--text-muted)]">
