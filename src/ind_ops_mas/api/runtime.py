@@ -1311,6 +1311,7 @@ class ApiRuntime:
         ingest_stats: IngestStats | None = None,
         embedded_broker: Any | None = None,
         mqtt_subscriber: Any | None = None,
+        offline_watchdog_task: Any | None = None,
     ) -> None:
         self.engine = engine
         self.session_factory = session_factory
@@ -1330,6 +1331,7 @@ class ApiRuntime:
         )
         self.embedded_broker = embedded_broker
         self.mqtt_subscriber = mqtt_subscriber
+        self.offline_watchdog_task = offline_watchdog_task
 
     def check_db_ok(self) -> bool:
         try:

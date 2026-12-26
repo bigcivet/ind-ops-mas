@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +35,10 @@ from ind_ops_mas.contracts.agents import MaxStepsExceededError
 from ind_ops_mas.contracts.api import ApiErrorResponse
 from ind_ops_mas.mqtt.broker import ThreadedMqttBroker, probe_tcp_port
 from ind_ops_mas.mqtt.live_stream import LiveTelemetryStream, MqttBrokerIngestSubscriber
+from ind_ops_mas.mqtt.watchdog import (
+    DEFAULT_OFFLINE_SWEEP_INTERVAL_SECONDS,
+    sweep_stale_devices_to_db,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -266,9 +272,35 @@ def create_app(
             )
             runtime.live_stream = stream
             stream.start()
+
+        async def _offline_watchdog_loop() -> None:
+            while True:
+                await asyncio.sleep(DEFAULT_OFFLINE_SWEEP_INTERVAL_SECONDS)
+                try:
+                    await anyio.to_thread.run_sync(
+                        lambda: sweep_stale_devices_to_db(
+                            runtime.session_factory,
+                            timeout_seconds=runtime.settings.device_offline_timeout_sec,
+                            include_simulated=False,
+                        )
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Unhandled error in device offline heartbeat watchdog sweep.")
+
+        watchdog_task = asyncio.create_task(
+            _offline_watchdog_loop(),
+            name="ind-ops-device-offline-watchdog",
+        )
+        runtime.offline_watchdog_task = watchdog_task
         try:
             yield
         finally:
+            watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watchdog_task
+            runtime.offline_watchdog_task = None
             if stream is not None:
                 stream.stop()
                 runtime.live_stream = None

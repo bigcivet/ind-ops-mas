@@ -101,6 +101,7 @@ const ALERT_CATEGORY_LABELS: Record<string, string> = {
   rpm_drop: "转速失速",
   overspeed: "超速越限",
   pressure_anomaly: "压力异常",
+  comm_loss: "通信离线",
   offline: "通信离线",
   anomaly: "运行异常",
   maintenance_required: "需停机检修",
@@ -1272,6 +1273,14 @@ export function DashboardView({
                             ? "text-amber-600 dark:text-amber-300"
                             : "text-amber-600/90 dark:text-amber-400/90",
                         )}
+                      >
+                        {opt.count}
+                      </span>
+                    )}
+                    {opt.id === "offline" && opt.count > 0 && (
+                      <span
+                        data-monitor-offline-count="true"
+                        className="relative z-10 font-mono text-[10px] tabular-nums text-[var(--text-muted)]"
                       >
                         {opt.count}
                       </span>

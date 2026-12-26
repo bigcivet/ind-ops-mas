@@ -21,6 +21,7 @@ _SQLITE_DEVICE_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("simulator_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ("rpm_min_threshold", "FLOAT"),
     ("rpm_max_threshold", "FLOAT"),
+    ("last_seen_at", "DATETIME"),
 )
 
 _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (

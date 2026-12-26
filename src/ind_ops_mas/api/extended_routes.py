@@ -813,13 +813,22 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
         mqtt_topic = payload.mqtt_topic or f"{prefix}/{payload.line_id}/{payload.device_id}/telemetry"
         now = utc_now()
         token = generate_ingest_token()
+        initial_status = (
+            payload.status.value
+            if "status" in payload.model_fields_set
+            else (
+                DeviceStatus.RUNNING.value
+                if payload.simulator_enabled
+                else DeviceStatus.OFFLINE.value
+            )
+        )
 
         device = Device(
             device_id=payload.device_id,
             name=payload.name,
             line_id=payload.line_id,
             device_type=payload.device_type,
-            status=payload.status.value,
+            status=initial_status,
             protocol=payload.protocol,
             ingest_token=token,
             mqtt_topic=mqtt_topic,
@@ -987,8 +996,16 @@ def update_device(
             device.status = payload.status.value
         if payload.protocol is not None:
             device.protocol = payload.protocol
+        was_simulator_enabled = bool(device.simulator_enabled)
         if payload.simulator_enabled is not None:
             device.simulator_enabled = payload.simulator_enabled
+            if (
+                payload.simulator_enabled is True
+                and not was_simulator_enabled
+                and "status" not in fields_set
+                and device.status == DeviceStatus.OFFLINE.value
+            ):
+                device.status = DeviceStatus.RUNNING.value
         if "mqtt_topic" in fields_set and payload.mqtt_topic is not None:
             device.mqtt_topic = payload.mqtt_topic
         if payload.temp_threshold is not None:
