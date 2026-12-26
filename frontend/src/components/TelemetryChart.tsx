@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import {
   Area,
@@ -319,7 +319,7 @@ interface TipDotProps {
   index?: number;
 }
 
-export function TelemetryChart({
+export const TelemetryChart = memo(function TelemetryChart({
   device,
   records,
   metrics,
@@ -371,10 +371,12 @@ export function TelemetryChart({
     );
   }, [activeMetricKey, visibleMetrics]);
 
-  // Keep the active metric tab scrolled into view inside the horizontal scroller (e.g. mobile 390px)
+  // Keep the active metric tab scrolled into view only when the horizontal scroller actually overflows (e.g. mobile 390px)
   useEffect(() => {
     const el = activeTabRef.current;
     if (!el || typeof el.scrollIntoView !== "function") return;
+    const scroller = el.closest("[data-metric-tab-scroller='true']");
+    if (scroller && scroller.scrollWidth <= scroller.clientWidth + 1) return;
     el.scrollIntoView({
       behavior: prefersReduced ? "auto" : "smooth",
       inline: "nearest",
@@ -1233,4 +1235,4 @@ export function TelemetryChart({
       </div>
     </div>
   );
-}
+});

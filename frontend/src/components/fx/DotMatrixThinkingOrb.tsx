@@ -72,10 +72,21 @@ export function DotMatrixThinkingOrb({
     canvas.height = size * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    const pointCount = SPHERE_POINTS.length;
+    const projX = new Float32Array(pointCount);
+    const projY = new Float32Array(pointCount);
+    const projZ = new Float32Array(pointCount);
+    const order = new Uint16Array(pointCount);
+    for (let i = 0; i < pointCount; i++) order[i] = i;
+
     let rafId = 0;
     let angleY = 0.45;
     let angleX = 0.32;
     let t = 0;
+    let lastDrawTime = 0;
+    let lastStepTime = 0;
+    let isVisible = true;
+    let isDocHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
 
     // Smoothly damped state (zero React setState)
     let pointerActive = false;
@@ -135,12 +146,12 @@ export function DotMatrixThinkingOrb({
         const haloR = baseR * (1.14 + wave * 0.14 * pulseEnergy);
         const grad = ctx.createRadialGradient(cx, cy, baseR * 0.25, cx, cy, haloR);
         if (isDark) {
-          grad.addColorStop(0, `rgba(220, 234, 255, ${(0.09 * pulseEnergy).toFixed(3)})`);
-          grad.addColorStop(0.6, `rgba(186, 214, 255, ${(0.045 * pulseEnergy).toFixed(3)})`);
+          grad.addColorStop(0, `rgba(220, 234, 255, ${(0.09 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(0.6, `rgba(186, 214, 255, ${(0.045 * pulseEnergy).toFixed(2)})`);
           grad.addColorStop(1, "rgba(255, 255, 255, 0)");
         } else {
-          grad.addColorStop(0, `rgba(24, 56, 130, ${(0.07 * pulseEnergy).toFixed(3)})`);
-          grad.addColorStop(0.6, `rgba(29, 29, 31, ${(0.03 * pulseEnergy).toFixed(3)})`);
+          grad.addColorStop(0, `rgba(24, 56, 130, ${(0.07 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(0.6, `rgba(29, 29, 31, ${(0.03 * pulseEnergy).toFixed(2)})`);
           grad.addColorStop(1, "rgba(29, 29, 31, 0)");
         }
         ctx.fillStyle = grad;
@@ -156,40 +167,54 @@ export function DotMatrixThinkingOrb({
       const cosX = Math.cos(effAngleX);
       const sinX = Math.sin(effAngleX);
 
-      // Project & depth-sort dots (back to front)
-      const projected = SPHERE_POINTS.map((p) => {
+      // Zero-allocation projection into pre-allocated TypedArrays
+      for (let i = 0; i < pointCount; i++) {
+        const p = SPHERE_POINTS[i];
         const calmBreathe = 0.025 * Math.sin(t * 1.15 + p.phase);
         const activeWave =
-          pulseEnergy *
-          (0.095 * Math.sin(t * 3.1 + p.phase) +
-            0.055 * Math.sin(t * 2.6 - p.y * 2.6));
+          pulseEnergy > 0.01
+            ? pulseEnergy *
+              (0.095 * Math.sin(t * 3.1 + p.phase) +
+                0.055 * Math.sin(t * 2.6 - p.y * 2.6))
+            : 0;
         const breathe = 1 + calmBreathe + activeWave;
 
         const px = p.x * breathe;
         const py = p.y * breathe;
         const pz = p.z * breathe;
 
-        // Rotate Y then X
         const x1 = px * cosY - pz * sinY;
         const z1 = px * sinY + pz * cosY;
-        const y2 = py * cosX - z1 * sinX;
-        const z2 = py * sinX + z1 * cosX;
+        projX[i] = x1;
+        projY[i] = py * cosX - z1 * sinX;
+        projZ[i] = py * sinX + z1 * cosX;
+      }
 
-        return { x: x1, y: y2, z: z2 };
-      });
+      // Insertion sort on near-sorted depth order (O(N), zero heap allocation)
+      for (let i = 1; i < pointCount; i++) {
+        const keyIdx = order[i];
+        const keyZ = projZ[keyIdx];
+        let j = i - 1;
+        while (j >= 0 && projZ[order[j]] > keyZ) {
+          order[j + 1] = order[j];
+          j--;
+        }
+        order[j + 1] = keyIdx;
+      }
 
-      projected.sort((a, b) => a.z - b.z);
+      const hasHover = hoverStrength > 0.01;
+      for (let k = 0; k < pointCount; k++) {
+        const idx = order[k];
+        const x = projX[idx];
+        const y = projY[idx];
+        const z = projZ[idx];
+        const depth = z <= -1.25 ? 0 : z >= 1.25 ? 1 : (z + 1.25) * 0.4;
+        const sx = cx + x * baseR;
+        const sy = cy + y * baseR;
 
-      for (const pt of projected) {
-        const depth = Math.min(1, Math.max(0, (pt.z + 1.25) / 2.5));
-        const sx = cx + pt.x * baseR;
-        const sy = cy + pt.y * baseR;
-
-        // Localized specular highlight on dots aligned with cursor direction
-        const ptrAlign =
-          hoverStrength > 0.01
-            ? Math.max(0, pt.x * ptrX + pt.y * ptrY) * hoverStrength * depth
-            : 0;
+        const ptrAlign = hasHover
+          ? Math.max(0, x * ptrX + y * ptrY) * hoverStrength * depth
+          : 0;
 
         const dotR =
           0.85 +
@@ -204,16 +229,16 @@ export function DotMatrixThinkingOrb({
         ctx.arc(sx, sy, dotR, 0, Math.PI * 2);
         if (isDark) {
           const coolShift = pulseEnergy * 0.85 + ptrAlign * 0.45;
-          const r = Math.round(244 - coolShift * (28 - depth * 36));
-          const g = Math.round(244 - coolShift * (12 - depth * 22));
+          const r = Math.min(255, Math.round(244 - coolShift * (28 - depth * 36)));
+          const g = Math.min(255, Math.round(244 - coolShift * (12 - depth * 22)));
           const b = Math.min(255, Math.round(248 + coolShift * 14));
-          ctx.fillStyle = `rgba(${Math.min(255, r)}, ${Math.min(255, g)}, ${b}, ${alpha.toFixed(3)})`;
+          ctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(2)})`;
         } else {
           const tintMix = Math.min(1, pulseEnergy * 0.85 + ptrAlign * 0.35);
           const r = Math.round(29 - tintMix * 5);
           const g = Math.round(29 + tintMix * 27);
           const b = Math.round(31 + tintMix * 99);
-          ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${(alpha * (0.88 + tintMix * 0.1)).toFixed(3)})`;
+          ctx.fillStyle = `rgba(${r},${g},${b},${(alpha * (0.88 + tintMix * 0.1)).toFixed(2)})`;
         }
         ctx.fill();
       }
@@ -233,7 +258,64 @@ export function DotMatrixThinkingOrb({
       window.addEventListener("scroll", markBoundsDirty, { passive: true, capture: true });
     }
 
-    const tick = () => {
+    const startLoop = () => {
+      if (rafId || isDocHidden || !isVisible) return;
+      lastStepTime = 0;
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const stopLoop = () => {
+      if (!rafId) return;
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    };
+
+    const handleVisibility = () => {
+      isDocHidden = document.visibilityState === "hidden";
+      if (isDocHidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          isVisible = Boolean(entry?.isIntersecting);
+          if (isVisible) startLoop();
+          else stopLoop();
+        },
+        { threshold: 0.01 },
+      );
+      observer.observe(canvas);
+    }
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (isDocHidden || !isVisible) return;
+
+      const isActiveMotion =
+        thinkingRef.current ||
+        focusedRef.current ||
+        pointerActive ||
+        pulseEnergy > 0.04 ||
+        hoverStrength > 0.02;
+      // 30fps calm breathing when idle, 60fps silky response when thinking/hovered (avoids 144Hz waste)
+      const minIntervalMs = isActiveMotion ? 16 : 33;
+      if (lastDrawTime > 0 && now - lastDrawTime < minIntervalMs) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      const dtFrames =
+        lastStepTime > 0 ? Math.min(3, (now - lastStepTime) / 16.667) : 1;
+      lastStepTime = now;
+      lastDrawTime = now;
+
       if (interactive && pointerActive) {
         if (boundsDirty) refreshBounds();
         const dx = (lastClientX - cachedCenterX) / cachedSpan;
@@ -247,24 +329,29 @@ export function DotMatrixThinkingOrb({
       const targetSpeed = thinkingRef.current ? 1 : focusedRef.current ? 0.42 : 0;
       const targetPulse = thinkingRef.current ? 1 : focusedRef.current ? 0.38 : 0;
 
-      // Damped Apple-smooth exponential interpolation
-      speedMix += (targetSpeed - speedMix) * 0.065;
-      pulseEnergy += (targetPulse - pulseEnergy) * 0.065;
-      ptrX += (targetPtrX - ptrX) * 0.075;
-      ptrY += (targetPtrY - ptrY) * 0.075;
-      hoverStrength += (targetHover - hoverStrength) * 0.075;
+      // Delta-time normalized damped exponential interpolation (consistent speed across 60/120/144Hz)
+      const smooth65 = 1 - Math.pow(1 - 0.065, dtFrames);
+      const smooth75 = 1 - Math.pow(1 - 0.075, dtFrames);
+      speedMix += (targetSpeed - speedMix) * smooth65;
+      pulseEnergy += (targetPulse - pulseEnergy) * smooth65;
+      ptrX += (targetPtrX - ptrX) * smooth75;
+      ptrY += (targetPtrY - ptrY) * smooth75;
+      hoverStrength += (targetHover - hoverStrength) * smooth75;
 
-      t += 0.012 + speedMix * 0.022;
-      angleY += 0.0062 + speedMix * 0.017;
+      t += (0.012 + speedMix * 0.022) * dtFrames;
+      angleY += (0.0062 + speedMix * 0.017) * dtFrames;
       angleX = 0.32 + Math.sin(t * 0.65) * (0.08 + speedMix * 0.16);
 
       drawFrame();
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    drawFrame();
+    startLoop();
     return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
+      stopLoop();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      observer?.disconnect();
       if (interactive) {
         window.removeEventListener("pointermove", handlePointerMove);
         document.removeEventListener("pointerleave", handlePointerLeave);

@@ -1374,7 +1374,7 @@ export function McpServersView({
                   data-builtin="true"
                   data-enabled={srv.enabled ? "true" : "false"}
                   className={cn(
-                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,filter,border-color] duration-300",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,border-color] duration-200",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
@@ -1631,7 +1631,7 @@ export function McpServersView({
                   data-enabled={srv.enabled ? "true" : "false"}
                   data-health-status={srv.last_health_status}
                   className={cn(
-                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,filter,border-color] duration-300",
+                    "apple-surface liquid-glass-elevated relative flex h-full flex-col overflow-hidden rounded-2xl p-5 sm:p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition-[opacity,border-color] duration-200",
                     !srv.enabled && "opacity-70 saturate-[0.65]",
                   )}
                 >
@@ -2043,7 +2043,7 @@ export function McpServersView({
                       setForm((prev) => ({ ...prev, permissionMode: "read_only" }))
                     }
                     className={cn(
-                      "rounded-xl border p-3 text-left transition-all cursor-pointer",
+                      "rounded-xl border p-3 text-left transition-[background-color,border-color] duration-150 cursor-pointer",
                       form.permissionMode === "read_only"
                         ? "border-sky-500/45 bg-sky-500/10"
                         : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)]",
@@ -2066,7 +2066,7 @@ export function McpServersView({
                       setForm((prev) => ({ ...prev, permissionMode: "hitl_write" }))
                     }
                     className={cn(
-                      "rounded-xl border p-3 text-left transition-all cursor-pointer",
+                      "rounded-xl border p-3 text-left transition-[background-color,border-color] duration-150 cursor-pointer",
                       form.permissionMode === "hitl_write"
                         ? "border-amber-500/45 bg-amber-500/10"
                         : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)]",

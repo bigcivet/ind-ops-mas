@@ -14,7 +14,7 @@ const rippleButtonVariants = cva(
         primary:
           "apple-cta-surface rounded-full bg-[#0071e3] dark:bg-[#0a84ff] text-white hover:bg-[#0077ed] dark:hover:bg-[#2393ff]",
         glass:
-          "rounded-full bg-[var(--glass-pill-bg)] backdrop-blur-md text-[var(--text-primary)] border border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
+          "rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-primary)] border border-[var(--glass-border)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
         approve:
           "apple-cta-surface rounded-full bg-[#1d1d1f] text-white hover:bg-[#323236] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-100",
         reject:

@@ -1463,14 +1463,14 @@ export function ApprovalsView({
                   return (
                     <motion.article
                       key={item.approval_id}
-                      layout
-                      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                      layout={prefersReduced ? false : "position"}
+                      initial={prefersReduced ? false : { opacity: 0, y: 8 }}
                       animate={{
                         opacity: 1,
                         y: 0,
                         transition: {
-                          duration: 0.24,
-                          delay: appleStaggerDelay(idx, 0.03),
+                          duration: 0.18,
+                          delay: appleStaggerDelay(idx, 0.02, 5),
                           ease: APPLE_EASE,
                         },
                       }}
@@ -1482,14 +1482,14 @@ export function ApprovalsView({
                               scale: 0.985,
                               y: -4,
                               transition: {
-                                duration: 0.14,
+                                duration: 0.12,
                                 delay: 0,
                                 ease: APPLE_EASE_EXIT,
                               },
                             }
                       }
                       transition={{
-                        layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
+                        layout: { duration: 0.2, delay: 0, ease: APPLE_EASE },
                       }}
                       onPointerMove={cardSpotlight.onPointerMove}
                       onPointerLeave={cardSpotlight.onPointerLeave}
@@ -1504,8 +1504,7 @@ export function ApprovalsView({
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
-                            filter: "blur(16px)",
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.11) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
                           }}
                         />
                       )}
@@ -2002,14 +2001,14 @@ export function ApprovalsView({
                   return (
                     <motion.article
                       key={wo.workorder_id}
-                      layout
-                      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+                      layout={prefersReduced ? false : "position"}
+                      initial={prefersReduced ? false : { opacity: 0, y: 8 }}
                       animate={{
                         opacity: 1,
                         y: 0,
                         transition: {
-                          duration: 0.24,
-                          delay: appleStaggerDelay(idx, 0.03),
+                          duration: 0.18,
+                          delay: appleStaggerDelay(idx, 0.02, 5),
                           ease: APPLE_EASE,
                         },
                       }}
@@ -2021,14 +2020,14 @@ export function ApprovalsView({
                               scale: 0.985,
                               y: -4,
                               transition: {
-                                duration: 0.14,
+                                duration: 0.12,
                                 delay: 0,
                                 ease: APPLE_EASE_EXIT,
                               },
                             }
                       }
                       transition={{
-                        layout: { duration: 0.24, delay: 0, ease: APPLE_EASE },
+                        layout: { duration: 0.2, delay: 0, ease: APPLE_EASE },
                       }}
                       onPointerMove={cardSpotlight.onPointerMove}
                       onPointerLeave={cardSpotlight.onPointerLeave}
@@ -2043,8 +2042,7 @@ export function ApprovalsView({
                           className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
                           style={{
                             background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.18) 35%, rgba(244,114,182,0.16) 55%, rgba(52,211,153,0.18) 72%, transparent 100%)",
-                            filter: "blur(16px)",
+                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.11) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
                           }}
                         />
                       )}

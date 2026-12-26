@@ -469,9 +469,15 @@ export function AssetIngestView({
           apiClient.listDevices({ signal: controller.signal }),
         ]);
         if (disposed || controller.signal.aborted) return;
-        setIngestStatus(statusRes);
-        setLines(linesRes.lines);
-        setDevices(devRes.devices);
+        setIngestStatus((prev) =>
+          JSON.stringify(prev) === JSON.stringify(statusRes) ? prev : statusRes,
+        );
+        setLines((prev) =>
+          JSON.stringify(prev) === JSON.stringify(linesRes.lines) ? prev : linesRes.lines,
+        );
+        setDevices((prev) =>
+          JSON.stringify(prev) === JSON.stringify(devRes.devices) ? prev : devRes.devices,
+        );
       } catch (err) {
         if (!isAbortError(err)) {
           // Keep existing snapshot silently
