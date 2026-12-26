@@ -33,6 +33,7 @@ _SQLITE_DEVICE_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
     ("simulator_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
     ("rpm_min_threshold", "FLOAT"),
     ("rpm_max_threshold", "FLOAT"),
+    ("last_seen_at", "DATETIME"),
 )
 
 _SQLITE_WORKORDER_MIGRATION_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
@@ -111,6 +112,7 @@ def _rebuild_sqlite_devices_table(engine: Engine) -> None:
                             current_threshold FLOAT NOT NULL,
                             rpm_min_threshold FLOAT,
                             rpm_max_threshold FLOAT,
+                            last_seen_at DATETIME,
                             created_at DATETIME NOT NULL,
                             updated_at DATETIME NOT NULL,
                             CONSTRAINT ck_devices_status CHECK (
@@ -149,7 +151,7 @@ def _rebuild_sqlite_devices_table(engine: Engine) -> None:
                         "http_pull_url, http_pull_interval_sec, http_pull_headers_json, "
                         "simulator_enabled, temp_threshold, vibration_threshold, "
                         "current_threshold, rpm_min_threshold, rpm_max_threshold, "
-                        "created_at, updated_at"
+                        "last_seen_at, created_at, updated_at"
                         ") SELECT "
                         "device_id, name, line_id, device_type, status, "
                         "CASE WHEN protocol IN ('mqtt', 'http', 'http_pull') THEN protocol ELSE 'mqtt' END, "
@@ -166,7 +168,8 @@ def _rebuild_sqlite_devices_table(engine: Engine) -> None:
                         "COALESCE(http_pull_headers_json, '{}'), "
                         "COALESCE(simulator_enabled, 1), "
                         "temp_threshold, vibration_threshold, current_threshold, "
-                        "rpm_min_threshold, rpm_max_threshold, created_at, updated_at "
+                        "rpm_min_threshold, rpm_max_threshold, last_seen_at, "
+                        "created_at, updated_at "
                         "FROM devices"
                     )
                 )

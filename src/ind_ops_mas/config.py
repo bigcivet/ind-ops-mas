@@ -113,6 +113,15 @@ class Settings(BaseSettings):
         le=5000,
         description="Rolling window cap on telemetry_records rows retained per device.",
     )
+    device_offline_timeout_sec: int = Field(
+        default=30,
+        ge=10,
+        le=3600,
+        description=(
+            "Heartbeat staleness timeout in seconds before a silent external device "
+            "is automatically marked offline by the background watchdog."
+        ),
+    )
 
     # MCP server feature toggles (hot-plug)
     mcp_telemetry_enabled: bool = Field(default=True)

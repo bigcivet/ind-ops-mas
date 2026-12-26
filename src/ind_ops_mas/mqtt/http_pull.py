@@ -537,11 +537,9 @@ class HttpPullPoller:
                 if dev_row is None:
                     raise LookupError(f"Device '{device_id}' no longer exists.")
 
-                # Recover offline device back to running on valid pull (never override maintenance)
-                if dev_row.status == DeviceStatus.OFFLINE.value:
-                    dev_row.status = DeviceStatus.RUNNING.value
-                    dev_row.updated_at = ts
-
+                # Unified ingest pipeline updates last_seen_at (UTC-normalized), recovers
+                # offline devices to running/warning/fault (never overriding maintenance),
+                # and auto-resolves active comm_loss alerts.
                 res = self._ingestor.ingest_http_telemetry(
                     session,
                     dev_row,

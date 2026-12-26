@@ -214,6 +214,78 @@ async function runTests() {
   });
   assert.equal(onlineDevices.length, 17);
 
+  // Offline device WITH open alerts (e.g., prior over_temperature + comm_loss after shutdown)
+  // MUST still be classified into the "offline" partition, excluded from "online", and deducted
+  // from line online_count / total onlineCount across both Dashboard and Assets views.
+  const devicesWithAlertingOffline = [
+    ...devices18,
+    makeDevice(19, {
+      device_id: "ext-mqtt-stopped-01",
+      name: "外部停机告警设备 01",
+      line_id: "line-08",
+      protocol: "mqtt",
+      simulator_enabled: false,
+      status: "offline",
+    }),
+  ];
+  const alertsWithOfflineCommLoss = [
+    ...alerts,
+    makeAlert(6, "ext-mqtt-stopped-01", "line-08", "open"),
+    {
+      ...makeAlert(7, "ext-mqtt-stopped-01", "line-08", "open"),
+      category: "comm_loss",
+      message: "设备心跳超时，已自动判定为 offline。",
+    },
+  ];
+  const activeAlertsWithOfflineIds = new Set([
+    ...activeAlertDeviceIds,
+    "ext-mqtt-stopped-01",
+  ]);
+  const offlinePartitionWithAlerts = helper.filterDevices({
+    devices: devicesWithAlertingOffline,
+    lineFilter: "all",
+    statusFilter: "offline",
+    query: "",
+    activeAlertDeviceIds: activeAlertsWithOfflineIds,
+    lineNameById,
+  });
+  assert.ok(
+    offlinePartitionWithAlerts.some((d) => d.device_id === "ext-mqtt-stopped-01"),
+    "offline device with open alerts must be included in offline partition",
+  );
+  const onlinePartitionWithAlerts = helper.filterDevices({
+    devices: devicesWithAlertingOffline,
+    lineFilter: "all",
+    statusFilter: "online",
+    query: "",
+    activeAlertDeviceIds: activeAlertsWithOfflineIds,
+    lineNameById,
+  });
+  assert.ok(
+    !onlinePartitionWithAlerts.some((d) => d.device_id === "ext-mqtt-stopped-01"),
+    "offline device with open alerts must NOT appear in online partition",
+  );
+  const summariesWithOffline = helper.buildLineSummaries(
+    lines12,
+    devicesWithAlertingOffline,
+    alertsWithOfflineCommLoss,
+  );
+  const line08Before = summaries.find((l) => l.line_id === "line-08");
+  const line08After = summariesWithOffline.find((l) => l.line_id === "line-08");
+  assert.equal(line08After.device_count, line08Before.device_count + 1);
+  assert.equal(
+    line08After.online_count,
+    line08Before.online_count,
+    "offline device must not increase line online_count",
+  );
+  const totalsWithOffline = helper.getLineTotalStats(
+    summariesWithOffline,
+    devicesWithAlertingOffline,
+    alertsWithOfflineCommLoss,
+  );
+  assert.equal(totalsWithOffline.deviceCount, 19);
+  assert.equal(totalsWithOffline.onlineCount, 17);
+
   const httpPumps = helper.filterDevices({
     devices: devices18,
     lineFilter: "all",
@@ -398,6 +470,8 @@ async function runTests() {
   assert.match(dashboardSrc, /reconcileSelectedLineFilter\(/);
   assert.match(dashboardSrc, /const\s+canDiagnose\s*=\s*userRole\s*===\s*"admin"\s*\|\|\s*userRole\s*===\s*"operator"/);
   assert.match(dashboardSrc, /LIVE_POLL_INTERVAL_MS/);
+  assert.match(dashboardSrc, /comm_loss:\s*"通信离线"/);
+  assert.match(dashboardSrc, /data-monitor-offline-count="true"/);
 
   const monitorTargetResolveEffect = extractBetween(
     dashboardSrc,

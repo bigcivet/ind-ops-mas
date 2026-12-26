@@ -1068,6 +1068,16 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
         mqtt_topic = payload.mqtt_topic or f"{prefix}/{payload.line_id}/{payload.device_id}/telemetry"
         now = utc_now()
         token = generate_ingest_token()
+        eff_simulator = False if payload.protocol == "http_pull" else bool(payload.simulator_enabled)
+        initial_status = (
+            payload.status.value
+            if "status" in payload.model_fields_set
+            else (
+                DeviceStatus.RUNNING.value
+                if eff_simulator
+                else DeviceStatus.OFFLINE.value
+            )
+        )
 
         # SSRF & target validation for custom external MQTT broker and HTTP Pull
         eff_broker_mode: MqttBrokerMode = (
@@ -1144,14 +1154,12 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
                 )
                 eff_pull_headers_json = json.dumps(enc_headers, ensure_ascii=False, sort_keys=True)
 
-        eff_simulator = False if payload.protocol == "http_pull" else bool(payload.simulator_enabled)
-
         device = Device(
             device_id=payload.device_id,
             name=payload.name,
             line_id=payload.line_id,
             device_type=payload.device_type,
-            status=payload.status.value,
+            status=initial_status,
             protocol=payload.protocol,
             ingest_token=token,
             mqtt_topic=mqtt_topic,
@@ -1333,8 +1341,19 @@ def update_device(
             device.status = payload.status.value
         if payload.protocol is not None:
             device.protocol = payload.protocol
+        was_simulator_enabled = bool(device.simulator_enabled)
+        woke_offline_for_simulator = False
         if payload.simulator_enabled is not None:
             device.simulator_enabled = payload.simulator_enabled
+            if (
+                payload.simulator_enabled is True
+                and not was_simulator_enabled
+                and _normalize_device_protocol(device.protocol) != "http_pull"
+                and "status" not in fields_set
+                and device.status == DeviceStatus.OFFLINE.value
+            ):
+                device.status = DeviceStatus.RUNNING.value
+                woke_offline_for_simulator = True
         if "mqtt_topic" in fields_set and payload.mqtt_topic is not None:
             device.mqtt_topic = payload.mqtt_topic
 
@@ -1472,6 +1491,12 @@ def update_device(
         device.rpm_max_threshold = next_rpm_max
         now = utc_now()
         device.updated_at = now
+        if woke_offline_for_simulator:
+            MqttTelemetryIngestor.resolve_active_comm_loss_alerts(
+                session,
+                device_id=device.device_id,
+                resolved_at=now,
+            )
 
         if threshold_changes:
             existing_builtin_metrics = list(

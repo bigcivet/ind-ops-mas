@@ -1313,6 +1313,7 @@ class ApiRuntime:
         ingest_stats: IngestStats | None = None,
         embedded_broker: Any | None = None,
         mqtt_subscriber: Any | None = None,
+        offline_watchdog_task: Any | None = None,
         external_mqtt_manager: ExternalMqttManager | None = None,
         http_pull_poller: HttpPullPoller | None = None,
     ) -> None:
@@ -1334,6 +1335,7 @@ class ApiRuntime:
         )
         self.embedded_broker = embedded_broker
         self.mqtt_subscriber = mqtt_subscriber
+        self.offline_watchdog_task = offline_watchdog_task
         self.external_mqtt_manager = external_mqtt_manager or ExternalMqttManager(
             session_factory,
             settings=settings,

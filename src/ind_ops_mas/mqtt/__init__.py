@@ -60,14 +60,23 @@ from ind_ops_mas.mqtt.simulator import (
     SimulationBatchReport,
     simulate_batch_to_db,
 )
+from ind_ops_mas.mqtt.watchdog import (
+    DEFAULT_DEVICE_OFFLINE_TIMEOUT_SECONDS,
+    DEFAULT_OFFLINE_SWEEP_INTERVAL_SECONDS,
+    OfflineSweepResult,
+    sweep_stale_devices,
+    sweep_stale_devices_to_db,
+)
 
 __all__ = [
+    "DEFAULT_DEVICE_OFFLINE_TIMEOUT_SECONDS",
     "DEFAULT_DEVICE_PROFILES",
     "DEFAULT_LIVE_FAULT_SCENARIOS",
     "DEFAULT_LIVE_INTERVAL_SECONDS",
     "DEFAULT_MAX_PACKET_BYTES",
     "DEFAULT_MAX_RECORDS_PER_DEVICE",
     "DEFAULT_NOMINAL_RPM_BY_TYPE",
+    "DEFAULT_OFFLINE_SWEEP_INTERVAL_SECONDS",
     "DEFAULT_THRESHOLDS_BY_TYPE",
     "HTTP_PULL_CONNECT_TIMEOUT_SECONDS",
     "HTTP_PULL_DEFAULT_INTERVAL_SECONDS",
@@ -94,6 +103,7 @@ __all__ = [
     "MqttProtocolError",
     "MqttPublishResult",
     "MqttTelemetryIngestor",
+    "OfflineSweepResult",
     "SimpleMqttClient",
     "SimulatedMqttMessage",
     "SimulationBatchReport",
@@ -108,4 +118,6 @@ __all__ = [
     "prune_telemetry_history",
     "safe_http_pull_get",
     "simulate_batch_to_db",
+    "sweep_stale_devices",
+    "sweep_stale_devices_to_db",
 ]

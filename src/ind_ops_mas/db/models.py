@@ -195,6 +195,11 @@ class Device(Base):
     current_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=45.0)
     rpm_min_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     rpm_max_threshold: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    last_seen_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+        default=None,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,

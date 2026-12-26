@@ -8,10 +8,10 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Final
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -67,6 +67,13 @@ DEFAULT_THRESHOLDS_BY_TYPE: Final[dict[str, tuple[float, float, float]]] = {
 _FALLBACK_THRESHOLDS: Final[tuple[float, float, float]] = (80.0, 7.5, 45.0)
 _LINE_ID_RE = re.compile(LINE_ID_PATTERN)
 _DEVICE_ID_RE = re.compile(DEVICE_ID_PATTERN)
+
+
+def _ensure_utc(ts: datetime) -> datetime:
+    """Normalize naive datetimes as UTC and convert aware datetimes to UTC."""
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
 
 
 def default_thresholds_for_device_type(device_type: str) -> tuple[float, float, float]:
@@ -810,6 +817,38 @@ class MqttTelemetryIngestor:
         return alert.alert_id, True
 
     @staticmethod
+    def _touch_device_last_seen(device: Device, ts: datetime) -> None:
+        """Advance ``device.last_seen_at`` monotonically on incoming device activity."""
+        normalized_ts = _ensure_utc(ts)
+        current_last_seen = (
+            _ensure_utc(device.last_seen_at) if device.last_seen_at is not None else None
+        )
+        if current_last_seen is None or normalized_ts >= current_last_seen:
+            device.last_seen_at = normalized_ts
+
+    @staticmethod
+    def resolve_active_comm_loss_alerts(
+        session: Session,
+        *,
+        device_id: str,
+        resolved_at: datetime,
+    ) -> int:
+        """Auto-resolve active ``comm_loss`` alerts when a previously offline device recovers."""
+        res = session.execute(
+            update(Alert)
+            .where(
+                Alert.device_id == device_id,
+                Alert.category == "comm_loss",
+                Alert.status.in_((AlertStatus.OPEN.value, AlertStatus.ACKNOWLEDGED.value)),
+            )
+            .values(
+                status=AlertStatus.RESOLVED.value,
+                resolved_at=_ensure_utc(resolved_at),
+            )
+        )
+        return int(res.rowcount or 0)
+
+    @staticmethod
     def _enforce_mqtt_protocol(device: Device, *, channel: MqttChannel) -> None:
         proto = (device.protocol or "mqtt").strip().lower()
         if proto != "mqtt":
@@ -974,6 +1013,9 @@ class MqttTelemetryIngestor:
                     )
                 )
 
+        was_offline = device.status == DeviceStatus.OFFLINE.value
+        eval_status = DeviceStatus.RUNNING if was_offline else device.status
+
         assessment = compute_health_and_anomaly(
             temperature=payload.temperature,
             vibration=payload.vibration,
@@ -985,7 +1027,7 @@ class MqttTelemetryIngestor:
             nominal_rpm=nominal_rpm,
             rpm_min_threshold=device.rpm_min_threshold,
             rpm_max_threshold=device.rpm_max_threshold,
-            device_status=device.status,
+            device_status=eval_status,
             custom_metrics=custom_readings,
             evaluated_core_metrics=evaluated_core_metrics,
         )
@@ -1010,6 +1052,7 @@ class MqttTelemetryIngestor:
             extra_json=json.dumps(persisted_extra, ensure_ascii=False, sort_keys=True),
         )
         session.add(record)
+        self._touch_device_last_seen(device, payload.ts)
         session.flush()
 
         result = MqttIngestResult(
@@ -1036,7 +1079,7 @@ class MqttTelemetryIngestor:
                 else:
                     result.alerts_updated.append(alert_id)
 
-            if device.status not in (DeviceStatus.MAINTENANCE.value, DeviceStatus.OFFLINE.value):
+            if device.status != DeviceStatus.MAINTENANCE.value:
                 target_status = (
                     DeviceStatus.FAULT.value
                     if assessment.severity == AlertSeverity.CRITICAL
@@ -1046,7 +1089,23 @@ class MqttTelemetryIngestor:
                     device.status = target_status
                     device.updated_at = payload.ts
                     result.device_status_updated = True
-                    session.flush()
+                if was_offline:
+                    self.resolve_active_comm_loss_alerts(
+                        session,
+                        device_id=device.device_id,
+                        resolved_at=payload.ts,
+                    )
+                session.flush()
+        elif was_offline:
+            device.status = DeviceStatus.RUNNING.value
+            device.updated_at = payload.ts
+            result.device_status_updated = True
+            self.resolve_active_comm_loss_alerts(
+                session,
+                device_id=device.device_id,
+                resolved_at=payload.ts,
+            )
+            session.flush()
 
         return result
 
@@ -1081,10 +1140,19 @@ class MqttTelemetryIngestor:
             session.flush()
             return result
 
+        was_offline = device.status == DeviceStatus.OFFLINE.value
         if device.status != payload.status.value:
             device.status = payload.status.value
             result.device_status_updated = True
         device.updated_at = payload.ts
+        if payload.status != DeviceStatus.OFFLINE:
+            self._touch_device_last_seen(device, payload.ts)
+            if was_offline:
+                self.resolve_active_comm_loss_alerts(
+                    session,
+                    device_id=device.device_id,
+                    resolved_at=payload.ts,
+                )
         session.flush()
 
         if payload.status == DeviceStatus.OFFLINE:
@@ -1140,6 +1208,12 @@ class MqttTelemetryIngestor:
             result.alerts_created.append(alert_id)
         else:
             result.alerts_updated.append(alert_id)
+
+        if not (
+            device.status == DeviceStatus.OFFLINE.value and payload.category == "comm_loss"
+        ):
+            self._touch_device_last_seen(device, payload.ts)
+            session.flush()
 
         if device.status not in (DeviceStatus.MAINTENANCE.value, DeviceStatus.OFFLINE.value):
             if payload.severity == AlertSeverity.CRITICAL and device.status != DeviceStatus.FAULT.value:
