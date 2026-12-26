@@ -130,19 +130,35 @@ export function SmartLineSelector({
     };
   }, []);
 
+  const closePopover = useCallback((restoreFocus = false) => {
+    setOpen(false);
+    setSearchQuery("");
+    setActiveIndex(0);
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+    if (restoreFocus) {
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
+        triggerRef.current?.focus();
+      });
+    }
+  }, []);
+
   // Automatically close popover if switching back to segmented mode
   useEffect(() => {
     if (!useCombobox && open) {
-      setOpen(false);
+      closePopover(false);
     }
-  }, [open, useCombobox]);
+  }, [closePopover, open, useCombobox]);
 
   const updatePosition = useCallback(() => {
     const triggerEl = triggerRef.current;
     if (!triggerEl) return;
     const rect = triggerEl.getBoundingClientRect();
     if (isTriggerOutsideViewport(rect)) {
-      setOpen(false);
+      closePopover(false);
       return;
     }
     const measuredWidth = Math.max(
@@ -162,22 +178,7 @@ export function SmartLineSelector({
         minMenuWidth: MIN_POPOVER_WIDTH,
       }),
     );
-  }, []);
-
-  const closePopover = useCallback((restoreFocus = false) => {
-    setOpen(false);
-    setSearchQuery("");
-    if (focusRafRef.current !== null) {
-      cancelAnimationFrame(focusRafRef.current);
-      focusRafRef.current = null;
-    }
-    if (restoreFocus) {
-      focusRafRef.current = requestAnimationFrame(() => {
-        focusRafRef.current = null;
-        triggerRef.current?.focus();
-      });
-    }
-  }, []);
+  }, [closePopover]);
 
   const openPopover = useCallback(() => {
     setSearchQuery("");
@@ -205,7 +206,7 @@ export function SmartLineSelector({
     setOpen(true);
   }, [sortedLines, value]);
 
-  // Focus search input and track position while open
+  // Bind window resize/scroll listeners and focus search input only on open
   useLayoutEffect(() => {
     if (!open) return;
     updatePosition();
@@ -213,13 +214,25 @@ export function SmartLineSelector({
       updatePosition();
       searchInputRef.current?.focus();
     });
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) {
+        return;
+      }
+      updatePosition();
+    };
     window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", updatePosition, true);
+    window.addEventListener("scroll", handleScroll, true);
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", updatePosition, true);
+      window.removeEventListener("scroll", handleScroll, true);
     };
+  }, [open, updatePosition]);
+
+  // Lightweight position refresh when filtered option count changes (no listener rebind or focus steal)
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
   }, [open, filteredLines.length, updatePosition]);
 
   // Keep activeIndex in bounds when search filters options
@@ -236,10 +249,10 @@ export function SmartLineSelector({
     optionRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
   }, [activeIndex, open]);
 
-  // Outside click and Escape key handling
+  // Outside pointer interaction and Escape key handling
   useEffect(() => {
     if (!open) return;
-    const handlePointerDown = (e: MouseEvent) => {
+    const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
       if (
@@ -259,10 +272,10 @@ export function SmartLineSelector({
       }
     };
 
-    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("pointerdown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [closePopover, open]);
@@ -375,6 +388,10 @@ export function SmartLineSelector({
   const selectedAlertCount = selectedLine
     ? Math.max(selectedLine.alert_count, selectedLine.fault_count)
     : 0;
+  const activeOptionId =
+    open && selectableValues[activeIndex] !== undefined
+      ? `${listboxId}-opt-${activeIndex}`
+      : undefined;
 
   return (
     <div
@@ -415,6 +432,7 @@ export function SmartLineSelector({
           aria-haspopup="listbox"
           aria-expanded={open}
           aria-controls={open ? listboxId : undefined}
+          aria-activedescendant={activeOptionId}
           data-line-combobox-trigger="true"
           onClick={() => {
             if (open) closePopover(false);
@@ -550,6 +568,11 @@ export function SmartLineSelector({
                   <input
                     ref={searchInputRef}
                     type="text"
+                    role="combobox"
+                    aria-expanded={open}
+                    aria-autocomplete="list"
+                    aria-controls={listboxId}
+                    aria-activedescendant={activeOptionId}
                     value={searchQuery}
                     onChange={(e) => {
                       setSearchQuery(e.target.value);
@@ -588,6 +611,7 @@ export function SmartLineSelector({
                       ref={(el) => {
                         optionRefs.current[0] = el;
                       }}
+                      id={`${listboxId}-opt-0`}
                       type="button"
                       role="option"
                       aria-selected={value === "all"}
@@ -652,6 +676,7 @@ export function SmartLineSelector({
                             ref={(el) => {
                               optionRefs.current[optionIndex] = el;
                             }}
+                            id={`${listboxId}-opt-${optionIndex}`}
                             type="button"
                             role="option"
                             aria-selected={isSelected}

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const helperEntry = path.resolve(__dirname, "../src/lib/lineDeviceLayout.ts");
@@ -10,17 +9,40 @@ const selectorPath = path.resolve(__dirname, "../src/components/ui/SmartLineSele
 const dashboardPath = path.resolve(__dirname, "../src/components/DashboardView.tsx");
 const assetsPath = path.resolve(__dirname, "../src/components/AssetIngestView.tsx");
 
+/**
+ * Loads the pure TypeScript helper module directly via Node native TS execution
+ * (zero dependency on node_modules/esbuild on Node >= 22.6), falling back to
+ * esbuild only on older Node runtimes that lack native TS type-stripping.
+ */
 async function loadHelperModule() {
-  const result = await build({
-    entryPoints: [helperEntry],
-    bundle: true,
-    format: "esm",
-    platform: "browser",
-    write: false,
-  });
-  const code = result.outputFiles[0].text;
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
-  return import(dataUrl);
+  try {
+    return await import(pathToFileURL(helperEntry).href);
+  } catch (err) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ERR_UNKNOWN_FILE_EXTENSION") {
+      const { build } = await import("esbuild");
+      const result = await build({
+        entryPoints: [helperEntry],
+        bundle: true,
+        format: "esm",
+        platform: "browser",
+        write: false,
+      });
+      const code = result.outputFiles[0].text;
+      const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
+      return import(dataUrl);
+    }
+    throw err;
+  }
+}
+
+function extractBetween(text, startPattern, endPattern) {
+  const startMatch = text.match(startPattern);
+  assert.ok(startMatch, `Start pattern not found: ${startPattern}`);
+  const startIdx = startMatch.index;
+  const rest = text.slice(startIdx);
+  const endMatch = rest.match(endPattern);
+  assert.ok(endMatch, `End pattern not found: ${endPattern}`);
+  return rest.slice(0, endMatch.index + endMatch[0].length);
 }
 
 function makeLine(index, overrides = {}) {
@@ -136,7 +158,6 @@ async function runTests() {
   assert.equal(sorted[1].line_id, "line-03", "line with 1 alert must sort second");
   assert.equal(sorted[2].line_id, "line-01", "healthy lines follow in lexicographical order");
 
-  // Fuzzy search by name, line_id, location, and multi-token
   assert.deepEqual(
     helper.filterLinesByQuery(sorted, "line-08").map((l) => l.line_id),
     ["line-08"],
@@ -204,7 +225,6 @@ async function runTests() {
   assert.equal(httpPumps.length, 9);
   assert.ok(httpPumps.every((d) => d.protocol === "http" && d.device_type === "hydraulic_pump"));
 
-  // Search by resolved Chinese line name
   const byLineName = helper.filterDevices({
     devices: devices18,
     lineFilter: "all",
@@ -222,21 +242,18 @@ async function runTests() {
   assert.equal(monitorPage1.totalPages, 2);
   assert.equal(monitorPage1.items.length, 12);
 
-  // Overshooting page index clamps cleanly to last valid page
   const monitorClamped = helper.paginateItems(devices18, 9, helper.MONITOR_PAGE_SIZE);
   assert.equal(monitorClamped.page, 2);
   assert.equal(monitorClamped.items.length, 6);
   assert.equal(monitorClamped.startIndex, 12);
   assert.equal(monitorClamped.endIndex, 18);
 
-  // Shrinking filtered set clamps page back to 1
   const shrunk = helper.paginateItems(devices18.slice(0, 5), 4, helper.ASSET_PAGE_SIZE);
   assert.equal(shrunk.page, 1);
   assert.equal(shrunk.totalPages, 1);
   assert.equal(shrunk.hasPagination, false);
   assert.equal(shrunk.items.length, 5);
 
-  // Empty set clamps safely to page 1
   const emptyPage = helper.paginateItems([], 3, helper.ASSET_PAGE_SIZE);
   assert.equal(emptyPage.page, 1);
   assert.equal(emptyPage.totalPages, 1);
@@ -261,7 +278,7 @@ async function runTests() {
   );
 
   // -------------------------------------------------------------------------
-  // 6. monitorTarget cross-page jump clears blocking filters & flips to target page
+  // 6. monitorTarget cross-page jump + P1-2 missing device guard
   // -------------------------------------------------------------------------
   const jumpOnPage2 = helper.resolveMonitorTargetNavigation({
     targetDeviceId: "dev-15",
@@ -281,7 +298,6 @@ async function runTests() {
   assert.equal(jumpOnPage2.nextPage, 2, "dev-15 (index 14) must resolve to page 2 at pageSize 12");
   assert.equal(jumpOnPage2.filtersCleared, true);
 
-  // Explicit targetLineId aligns cleanly even if stale lineId conflicts with device's true line
   const jumpWithConflictLine = helper.resolveMonitorTargetNavigation({
     targetDeviceId: "dev-15",
     targetLineId: "line-01",
@@ -298,25 +314,81 @@ async function runTests() {
   assert.equal(jumpWithConflictLine.nextStatusFilter, "all");
   assert.equal(jumpWithConflictLine.nextPage, 1);
 
+  // P1-2: Missing / deleted target device when devices are loaded must return resolvedDeviceId: null
+  const jumpMissingDevice = helper.resolveMonitorTargetNavigation({
+    targetDeviceId: "dev-deleted-999",
+    targetLineId: "line-05",
+    devices: devices18,
+    currentLineFilter: "all",
+    currentSearchQuery: "old",
+    currentStatusFilter: "offline",
+    pageSize: helper.MONITOR_PAGE_SIZE,
+    activeAlertDeviceIds,
+    lineNameById,
+  });
+  assert.equal(
+    jumpMissingDevice.resolvedDeviceId,
+    null,
+    "P1-2: missing device when devices are loaded must resolve to null (never dangling ID)",
+  );
+  assert.equal(jumpMissingDevice.nextLineFilter, "line-05");
+  assert.equal(jumpMissingDevice.nextSearchQuery, "");
+  assert.equal(jumpMissingDevice.nextStatusFilter, "all");
+  assert.equal(jumpMissingDevice.nextPage, 1);
+
   // -------------------------------------------------------------------------
-  // 7. Static structural, Portal, RBAC & accessibility invariants
+  // 7. Static structural, Portal, P1/P2, RBAC & accessibility invariants
   // -------------------------------------------------------------------------
   const selectorSrc = fs.readFileSync(selectorPath, "utf8");
   const dashboardSrc = fs.readFileSync(dashboardPath, "utf8");
   const assetsSrc = fs.readFileSync(assetsPath, "utf8");
 
-  // SmartLineSelector invariants
+  // SmartLineSelector invariants + P1-1 + P2-3
   assert.match(selectorSrc, /shouldUseLineCombobox\(lines\.length\)/);
   assert.match(selectorSrc, /createPortal\(/);
   assert.match(selectorSrc, /computeFloatingCoords\(/);
   assert.match(selectorSrc, /sortLinesAlertFirst\(lines\)/);
   assert.match(selectorSrc, /flex-nowrap[\s\S]*?rounded-full bg-\[var\(--glass-pill-bg\)\]/);
   assert.match(selectorSrc, /e\.key\s*===\s*"Escape"/);
-  assert.match(selectorSrc, /document\.addEventListener\("mousedown"/);
+  assert.match(selectorSrc, /document\.addEventListener\("pointerdown"/, "P2-3: outside close must use pointerdown");
+  assert.doesNotMatch(selectorSrc, /document\.addEventListener\("mousedown"/);
   assert.match(selectorSrc, /data-line-combobox-clear="true"/);
   assert.match(selectorSrc, /canDelete\s*&&\s*onRequestDeleteLine/);
 
-  // DashboardView invariants
+  // P1-1: out-of-viewport closes via closePopover(false); capture scroll ignores internal popover scroll; focus effect does not depend on filteredLines.length
+  const updatePosBlock = extractBetween(selectorSrc, /const\s+updatePosition\s*=\s*useCallback\(/, /\[\s*closePopover\s*\]\s*\);/);
+  assert.match(updatePosBlock, /if\s*\(isTriggerOutsideViewport\(rect\)\)\s*\{\s*closePopover\(false\);/);
+  assert.doesNotMatch(updatePosBlock, /\bsetOpen\(false\)/);
+
+  const focusAndListenersEffect = extractBetween(
+    selectorSrc,
+    /\/\/\s*Bind window resize\/scroll listeners and focus search input only on open/,
+    /\[\s*open,\s*updatePosition\s*\]\s*\);/,
+  );
+  assert.match(
+    focusAndListenersEffect,
+    /event\.target\s+instanceof\s+Node\s*&&\s*popoverRef\.current\?\.contains\(event\.target\)/,
+    "P1-1: capture scroll listener must ignore scroll events inside popoverRef",
+  );
+  assert.match(focusAndListenersEffect, /searchInputRef\.current\?\.focus\(\)/);
+  assert.doesNotMatch(focusAndListenersEffect, /filteredLines\.length/);
+
+  const filterPositionEffect = extractBetween(
+    selectorSrc,
+    /\/\/\s*Lightweight position refresh when filtered option count changes/,
+    /\[\s*open,\s*filteredLines\.length,\s*updatePosition\s*\]\s*\);/,
+  );
+  assert.match(filterPositionEffect, /updatePosition\(\);/);
+  assert.doesNotMatch(filterPositionEffect, /focus\(|addEventListener/);
+
+  // P2-3: combobox search input ARIA wiring & option IDs
+  const searchInputBlock = extractBetween(selectorSrc, /<input[\s\S]*?ref=\{searchInputRef\}/, /\/>/);
+  assert.match(searchInputBlock, /aria-controls=\{listboxId\}/);
+  assert.match(searchInputBlock, /aria-activedescendant=\{activeOptionId\}/);
+  assert.match(selectorSrc, /id=\{`\$\{listboxId\}-opt-0`\}/);
+  assert.match(selectorSrc, /id=\{`\$\{listboxId\}-opt-\$\{optionIndex\}`\}/);
+
+  // DashboardView invariants + P1-2
   assert.match(dashboardSrc, /<SmartLineSelector[\s\S]*?mode="auto"/);
   assert.match(dashboardSrc, /data-monitor-device-search="true"/);
   assert.match(dashboardSrc, /data-monitor-status-filter="true"/);
@@ -327,7 +399,16 @@ async function runTests() {
   assert.match(dashboardSrc, /const\s+canDiagnose\s*=\s*userRole\s*===\s*"admin"\s*\|\|\s*userRole\s*===\s*"operator"/);
   assert.match(dashboardSrc, /LIVE_POLL_INTERVAL_MS/);
 
-  // AssetIngestView invariants
+  const monitorTargetResolveEffect = extractBetween(
+    dashboardSrc,
+    /\/\/\s*Resolve pending monitorTarget once devices arrive/,
+    /\]\s*\);/,
+  );
+  assert.match(monitorTargetResolveEffect, /\binitialDeviceId\b/, "P1-2: monitorTarget effect must include initialDeviceId");
+  assert.match(monitorTargetResolveEffect, /\binitialLineFilter\b/, "P1-2: monitorTarget effect must include initialLineFilter");
+  assert.match(monitorTargetResolveEffect, /\binitialSelectSeq\b/, "P1-2: monitorTarget effect must include initialSelectSeq");
+
+  // AssetIngestView invariants + P1-3 + P2-1 + P2-2 + P2-4
   assert.match(assetsSrc, /data-ingest-status-bar="true"/);
   assert.match(assetsSrc, /data-ingest-mqtt-count="true"/);
   assert.match(assetsSrc, /data-ingest-http-count="true"/);
@@ -346,14 +427,60 @@ async function runTests() {
   assert.match(assetsSrc, /data-assets-pagination="true"/);
   assert.match(assetsSrc, /resolveSelectedLineAfterDeletion\(/);
   assert.match(assetsSrc, /reconcileSelectedLineFilter\(/);
+
+  // P1-3: Desktop Master sidebar rows must NOT nest interactive <button> inside <div role="button">
+  const desktopLineListBlock = extractBetween(
+    assetsSrc,
+    /data-assets-line-list="true"/,
+    /<\/AppleSurface>\s*<\/aside>/,
+  );
+  assert.doesNotMatch(
+    desktopLineListBlock,
+    /role="button"/,
+    "P1-3: desktop line list must not use <div role='button'> wrapping nested buttons",
+  );
+  assert.match(
+    desktopLineListBlock,
+    /<button[\s\S]*?data-line-nav-item=\{line\.line_id\}[\s\S]*?<\/button>[\s\S]*?\{canDelete\s*&&\s*\([\s\S]*?<button[\s\S]*?data-line-delete-btn=\{line\.line_id\}/,
+    "P1-3: select line button and admin delete line button must be siblings",
+  );
+
+  // P2-1: Reconcile devLineInput while device modal is open
+  const reconcileModalLineEffect = extractBetween(
+    assetsSrc,
+    /\/\/\s*Reconcile devLineInput if the selected line is deleted while the device modal is open/,
+    /\[\s*devLineInput,\s*deviceModalMode,\s*lines\s*\]\s*\);/,
+  );
+  assert.match(reconcileModalLineEffect, /if\s*\(deviceModalMode\s*===\s*null\)\s*return;/);
+  assert.match(reconcileModalLineEffect, /setDevLineInput\(lines\[0\]\.line_id\)/);
+
+  // P2-2: Empty state separates hasDeviceFilters clear button and selectedLineFilter reset button
+  const emptyDevicesBlock = extractBetween(
+    assetsSrc,
+    /data-assets-empty-devices="true"/,
+    /data-assets-device-list="true"/,
+  );
+  assert.match(emptyDevicesBlock, /\{hasDeviceFilters\s*&&\s*\([\s\S]*?data-assets-clear-filters-btn="true"/);
+  assert.match(
+    emptyDevicesBlock,
+    /\{selectedLineFilter\s*!==\s*"all"\s*&&\s*\([\s\S]*?data-assets-empty-reset-line-btn="true"[\s\S]*?setSelectedLineFilter\("all"\)/,
+  );
+
+  // P2-4: RBAC runtime downgrade clears justCreatedConn, banner requires canWrite, openConnectionModal guards canWriteRef
   assert.match(assetsSrc, /const\s+canWrite\s*=\s*userRole\s*===\s*"admin"\s*\|\|\s*userRole\s*===\s*"operator"/);
   assert.match(assetsSrc, /const\s+canDelete\s*=\s*userRole\s*===\s*"admin"/);
   assert.match(assetsSrc, /const\s+canEditThresholds\s*=\s*userRole\s*===\s*"admin"/);
-  assert.match(assetsSrc, /if\s*\(!canDelete\)\s*\{[\s\S]*?setDeleteLineTarget\(null\);[\s\S]*?setDeleteDeviceTarget\(null\);/);
-  assert.match(assetsSrc, /if\s*\(!canWriteRef\.current/);
-  assert.match(assetsSrc, /if\s*\(!canDeleteRef\.current/);
+  const roleDowngradeEffect = extractBetween(
+    assetsSrc,
+    /if\s*\(!canDelete\)\s*\{/,
+    /\[\s*canDelete,\s*canWrite\s*\]\s*\);/,
+  );
+  assert.match(roleDowngradeEffect, /setJustCreatedConn\(null\);/, "P2-4: !canWrite must clear justCreatedConn token cache");
+  assert.match(assetsSrc, /\{canWrite\s*&&\s*justCreatedConn\s*&&\s*\(/, "P2-4: justCreatedConn banner must gate on canWrite");
+  const openConnBlock = extractBetween(assetsSrc, /const\s+openConnectionModal\s*=\s*async/, /setConnModalOpen\(true\);/);
+  assert.match(openConnBlock, /if\s*\(!canWriteRef\.current\)\s*return;/, "P2-4: openConnectionModal must guard on canWriteRef");
 
-  console.log("PASS: scalable lines & devices layout tests (threshold, search, master-detail, delete fallback, pagination clamp, RBAC & monitorTarget)");
+  console.log("PASS: scalable lines & devices layout tests (P1-1..P1-3, P2-1..P2-4, threshold, search, master-detail, delete fallback, pagination clamp, RBAC & monitorTarget)");
 }
 
 runTests().catch((err) => {

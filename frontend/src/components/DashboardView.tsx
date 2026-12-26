@@ -262,9 +262,7 @@ export function DashboardView({
   const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
   const [density, setDensity] = useState<MonitorDensity>("standard");
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
-    initialDeviceId ?? null,
-  );
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [deviceMetrics, setDeviceMetrics] = useState<DeviceMetricItem[]>([]);
   const [metricsLoadedForDevice, setMetricsLoadedForDevice] = useState<string | null>(null);
@@ -337,9 +335,7 @@ export function DashboardView({
       deviceId: initialDeviceId ?? null,
       seq,
     };
-    if (initialDeviceId) {
-      setSelectedDeviceId(initialDeviceId);
-    } else if (initialLineFilter) {
+    if (!initialDeviceId && initialLineFilter) {
       setLineFilter(initialLineFilter);
       setCurrentPage(1);
     }
@@ -543,6 +539,10 @@ export function DashboardView({
           setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
+          const pendingId = pendingTargetRef.current?.deviceId;
+          if (pendingId && devRes.devices.some((d) => d.device_id === pendingId)) {
+            return pendingId;
+          }
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
           const prioritized =
             devRes.devices.find((d) => d.status === "fault" || d.status === "warning") ??
@@ -730,6 +730,10 @@ export function DashboardView({
           setMetricsLoadedForDevice(targetDeviceId);
         }
         setSelectedDeviceId((prev) => {
+          const pendingId = pendingTargetRef.current?.deviceId;
+          if (pendingId && devRes.devices.some((d) => d.device_id === pendingId)) {
+            return pendingId;
+          }
           if (prev && devRes.devices.some((d) => d.device_id === prev)) return prev;
           const prioritized =
             devRes.devices.find((d) => d.status === "fault" || d.status === "warning") ??
@@ -858,7 +862,7 @@ export function DashboardView({
     setLineFilter((prev) => reconcileSelectedLineFilter(prev, lineSummaries));
   }, [lineSummaries]);
 
-  // Resolve pending monitorTarget once devices arrive (clears blocking filters & jumps to target page)
+  // Resolve pending monitorTarget once devices arrive or when a new initialSelectSeq arrives
   useEffect(() => {
     const pending = pendingTargetRef.current;
     if (!pending) return;
@@ -891,10 +895,15 @@ export function DashboardView({
     setCurrentPage(resolution.nextPage);
     if (resolution.resolvedDeviceId) {
       setSelectedDeviceId(resolution.resolvedDeviceId);
+    } else if (pending.deviceId && selectedDeviceIdRef.current === pending.deviceId) {
+      setSelectedDeviceId(null);
     }
   }, [
     activeAlertDeviceIds,
     devices,
+    initialDeviceId,
+    initialLineFilter,
+    initialSelectSeq,
     lineFilter,
     lineNameById,
     searchQuery,

@@ -402,7 +402,8 @@ export function resolveMonitorTargetNavigation({
     nextSearchQuery,
     nextStatusFilter,
     nextPage: 1,
-    resolvedDeviceId: targetDeviceId ?? null,
+    // When devices are loaded but targetDeviceId was not found, do not return a dangling ID
+    resolvedDeviceId: devices.length > 0 ? null : (targetDeviceId ?? null),
     filtersCleared,
   };
 }

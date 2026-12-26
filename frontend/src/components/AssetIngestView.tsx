@@ -244,7 +244,7 @@ export function AssetIngestView({
     };
   }, []);
 
-  // Guard open write/delete modals if role downgrades at runtime
+  // Guard open write/delete modals & cached tokens if role downgrades at runtime
   useEffect(() => {
     if (!canDelete) {
       setDeleteLineTarget(null);
@@ -254,6 +254,7 @@ export function AssetIngestView({
       setCreateLineOpen(false);
       setDeviceModalMode(null);
       setEditingDevice(null);
+      setJustCreatedConn(null);
       connAbortRef.current?.abort();
       connAbortRef.current = null;
       connActiveDeviceIdRef.current = null;
@@ -262,6 +263,18 @@ export function AssetIngestView({
       setShowToken(false);
     }
   }, [canDelete, canWrite]);
+
+  // Reconcile devLineInput if the selected line is deleted while the device modal is open
+  useEffect(() => {
+    if (deviceModalMode === null) return;
+    if (lines.length === 0) {
+      if (devLineInput !== "") setDevLineInput("");
+      return;
+    }
+    if (!lines.some((line) => line.line_id === devLineInput)) {
+      setDevLineInput(lines[0].line_id);
+    }
+  }, [devLineInput, deviceModalMode, lines]);
 
   const loadAll = useCallback(async (manual = false) => {
     loadAbortRef.current?.abort();
@@ -818,6 +831,7 @@ export function AssetIngestView({
     device: DeviceItem,
     preloaded?: DeviceConnectionResponse,
   ) => {
+    if (!canWriteRef.current) return;
     connAbortRef.current?.abort();
     connAbortRef.current = null;
     connActiveDeviceIdRef.current = device.device_id;
@@ -1225,7 +1239,7 @@ export function AssetIngestView({
         </div>
       )}
 
-      {justCreatedConn && (
+      {canWrite && justCreatedConn && (
         <div
           data-just-created-banner="true"
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-4 py-3 text-xs"
@@ -1452,30 +1466,26 @@ export function AssetIngestView({
                 return (
                   <div
                     key={line.line_id}
-                    role="button"
-                    tabIndex={0}
                     data-line-card={line.line_id}
-                    data-line-nav-item={line.line_id}
                     data-selected={isSelected ? "true" : undefined}
-                    onClick={() => {
-                      setSelectedLineFilter(line.line_id);
-                      setCurrentPage(1);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedLineFilter(line.line_id);
-                        setCurrentPage(1);
-                      }
-                    }}
                     className={cn(
-                      "group relative flex items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      "group relative flex items-start gap-1 rounded-xl p-1 transition-colors",
                       isSelected
                         ? "bg-black/[0.06] dark:bg-white/[0.09] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
                         : "hover:bg-[var(--surface-subtle)]",
                     )}
                   >
-                    <div className="min-w-0 flex-1">
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      data-line-nav-item={line.line_id}
+                      data-selected={isSelected ? "true" : undefined}
+                      onClick={() => {
+                        setSelectedLineFilter(line.line_id);
+                        setCurrentPage(1);
+                      }}
+                      className="min-w-0 flex-1 rounded-lg px-1.5 py-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                    >
                       <div className="flex items-center gap-1.5">
                         {hasAlert && (
                           <span
@@ -1510,18 +1520,15 @@ export function AssetIngestView({
                           告警 {line.alert_count}
                         </span>
                       </div>
-                    </div>
+                    </button>
 
                     {canDelete && (
                       <button
                         type="button"
                         aria-label={`删除产线 ${line.line_id}`}
                         data-line-delete-btn={line.line_id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          requestDeleteLineFromSummary(line);
-                        }}
-                        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 focus-visible:opacity-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                        onClick={() => requestDeleteLineFromSummary(line)}
+                        className="mt-1 mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 focus-visible:opacity-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -1734,9 +1741,15 @@ export function AssetIngestView({
                 data-assets-empty-devices="true"
                 className="py-12 text-center text-xs text-[var(--text-muted)]"
               >
-                <div>当前筛选条件下暂无设备。</div>
+                <div>
+                  {hasDeviceFilters
+                    ? "当前筛选条件下暂无匹配设备。"
+                    : selectedLineFilter !== "all"
+                      ? "当前产线下暂未接入设备。"
+                      : "当前暂无已接入设备。"}
+                </div>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                  {(hasDeviceFilters || selectedLineFilter !== "all") && (
+                  {hasDeviceFilters && (
                     <RippleButton
                       variant="glass"
                       size="xs"
@@ -1750,6 +1763,20 @@ export function AssetIngestView({
                     >
                       <X className="h-3 w-3" />
                       <span>清空设备筛选</span>
+                    </RippleButton>
+                  )}
+                  {selectedLineFilter !== "all" && (
+                    <RippleButton
+                      variant="glass"
+                      size="xs"
+                      data-assets-empty-reset-line-btn="true"
+                      onClick={() => {
+                        setSelectedLineFilter("all");
+                        setCurrentPage(1);
+                      }}
+                    >
+                      <Factory className="h-3 w-3" />
+                      <span>查看全部产线</span>
                     </RippleButton>
                   )}
                   {canWrite && (
