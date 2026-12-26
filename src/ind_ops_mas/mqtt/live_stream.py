@@ -900,7 +900,11 @@ class LiveTelemetryStream:
                 devices = list(
                     session.scalars(
                         select(Device)
-                        .where(Device.simulator_enabled.is_(True))
+                        .where(
+                            Device.simulator_enabled.is_(True),
+                            Device.protocol.in_(("mqtt", "http")),
+                            Device.mqtt_broker_mode != "custom",
+                        )
                         .order_by(Device.device_id)
                     ).all()
                 )

@@ -65,9 +65,15 @@ def _append_vary_headers(headers: MutableHeaders, tokens: tuple[str, ...]) -> No
 def _is_sensitive_no_store_route(path: str, method: str) -> bool:
     if path == "/api/auth" or path.startswith("/api/auth/"):
         return True
-    if path == "/api/devices" and method == "POST":
+    if path == "/api/ingest/public-endpoints":
         return True
-    return path.startswith("/api/devices/") and path.endswith(("/connection", "/rotate-token"))
+    if path == "/api/devices" and method in ("GET", "POST"):
+        return True
+    if path.startswith("/api/devices/") and method == "PATCH":
+        return True
+    return path.startswith("/api/devices/") and path.endswith(
+        ("/connection", "/rotate-token", "/pull-now")
+    )
 
 
 def _apply_no_store_headers(headers: MutableHeaders) -> None:
@@ -266,9 +272,14 @@ def create_app(
             )
             runtime.live_stream = stream
             stream.start()
+
+        runtime.external_mqtt_manager.start()
+        runtime.http_pull_poller.start()
         try:
             yield
         finally:
+            runtime.http_pull_poller.stop(timeout=3.0)
+            runtime.external_mqtt_manager.stop(timeout=3.0)
             if stream is not None:
                 stream.stop()
                 runtime.live_stream = None

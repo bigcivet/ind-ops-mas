@@ -35,16 +35,21 @@ from ind_ops_mas.contracts.api import (
     DeviceProtocol,
     DeviceTokenRotateResponse,
     DeviceUpdateRequest,
+    HttpPullNowResponse,
     HttpTelemetryIngestRequest,
     HttpTelemetryIngestResponse,
     IngestStatusResponse,
     LoginRequest,
     LoginResponse,
     LogoutResponse,
+    MqttBrokerMode,
     ProductionLineCreateRequest,
     ProductionLineDeleteResponse,
     ProductionLineItem,
     ProductionLineListResponse,
+    PublicEndpointSource,
+    PublicIngestEndpointsResponse,
+    PublicIngestEndpointsUpdateRequest,
     UserCreateRequest,
     UserDeleteResponse,
     UserItem,
@@ -63,6 +68,7 @@ from ind_ops_mas.db.models import (
     AuditLog,
     Device,
     DeviceMetric,
+    PlatformIngestConfig,
     ProductionLine,
     TelemetryRecord,
     User,
@@ -75,11 +81,21 @@ from ind_ops_mas.mqtt.ingestor import (
 )
 from ind_ops_mas.mqtt.live_stream import prune_telemetry_history
 from ind_ops_mas.security import (
+    SsrfValidationError,
     UserRole,
     constant_time_equals,
+    decrypt_headers_dict,
+    encrypt_headers_dict,
+    encrypt_secret,
     generate_ingest_token,
     hash_password,
+    mask_headers_for_display,
+    merge_masked_headers,
     permissions_for_role,
+    resolve_master_key,
+    validate_safe_http_url,
+    validate_safe_network_target,
+    validate_strict_network_hostname,
     verify_password,
 )
 from ind_ops_mas.thing_model import BUILTIN_METRIC_KEYS
@@ -116,8 +132,75 @@ def _user_to_item(user: User) -> UserItem:
     )
 
 
-def _device_to_item(dev: Device, *, latest_health_score: float | None = None) -> DeviceItem:
-    proto = cast(DeviceProtocol, "http" if (dev.protocol or "").lower() == "http" else "mqtt")
+def _master_key(runtime: ApiRuntime) -> bytes:
+    return resolve_master_key(
+        secret_key=runtime.settings.secret_key,
+        key_file=runtime.settings.local_key_path,
+    )
+
+
+def _normalize_device_protocol(raw: str | None) -> DeviceProtocol:
+    lowered = (raw or "mqtt").strip().lower()
+    if lowered == "http":
+        return "http"
+    if lowered == "http_pull":
+        return "http_pull"
+    return "mqtt"
+
+
+def _normalize_mqtt_broker_mode(raw: str | None) -> MqttBrokerMode:
+    return "custom" if (raw or "platform").strip().lower() == "custom" else "platform"
+
+
+def _load_masked_pull_headers(dev: Device, runtime: ApiRuntime) -> dict[str, str]:
+    raw_json = (dev.http_pull_headers_json or "").strip()
+    if not raw_json or raw_json == "{}":
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    try:
+        decrypted = decrypt_headers_dict(parsed, master_key=_master_key(runtime))
+    except ValueError:
+        # If local master key rotated, return safe masks without crashing device listing
+        return {str(k): "••••" for k in parsed}
+    return mask_headers_for_display(decrypted)
+
+
+def _load_decrypted_pull_headers(dev: Device, runtime: ApiRuntime) -> dict[str, str]:
+    raw_json = (dev.http_pull_headers_json or "").strip()
+    if not raw_json or raw_json == "{}":
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return decrypt_headers_dict(parsed, master_key=_master_key(runtime))
+
+
+def device_to_item(
+    dev: Device,
+    *,
+    runtime: ApiRuntime,
+    latest_health_score: float | None = None,
+) -> DeviceItem:
+    proto = _normalize_device_protocol(dev.protocol)
+    broker_mode = _normalize_mqtt_broker_mode(dev.mqtt_broker_mode)
+    ext_status = (
+        runtime.external_mqtt_manager.get_device_status(dev.device_id)
+        if proto == "mqtt" and broker_mode == "custom"
+        else None
+    )
+    pull_status = (
+        runtime.http_pull_poller.get_device_status(dev.device_id)
+        if proto == "http_pull"
+        else None
+    )
     return DeviceItem(
         device_id=dev.device_id,
         name=dev.name,
@@ -126,7 +209,27 @@ def _device_to_item(dev: Device, *, latest_health_score: float | None = None) ->
         status=DeviceStatus(dev.status),
         protocol=proto,
         mqtt_topic=dev.mqtt_topic or f"factory/{dev.line_id}/{dev.device_id}/telemetry",
-        simulator_enabled=bool(dev.simulator_enabled),
+        mqtt_broker_mode=broker_mode,
+        mqtt_broker_host=dev.mqtt_broker_host,
+        mqtt_broker_port=dev.mqtt_broker_port,
+        mqtt_use_tls=bool(dev.mqtt_use_tls),
+        mqtt_username=dev.mqtt_username,
+        has_mqtt_password=bool(dev.mqtt_password and dev.mqtt_password.strip()),
+        external_mqtt_status=ext_status.status if ext_status is not None else None,
+        external_mqtt_error=ext_status.last_error if ext_status is not None else None,
+        http_pull_url=dev.http_pull_url,
+        http_pull_interval_sec=int(dev.http_pull_interval_sec or 5),
+        http_pull_headers=_load_masked_pull_headers(dev, runtime),
+        http_pull_last_at=pull_status.last_pull_at if pull_status is not None else None,
+        http_pull_last_status_code=(
+            pull_status.last_status_code if pull_status is not None else None
+        ),
+        http_pull_last_latency_ms=(
+            pull_status.last_latency_ms if pull_status is not None else None
+        ),
+        http_pull_last_ok=pull_status.last_ok if pull_status is not None else None,
+        http_pull_last_error=pull_status.last_error if pull_status is not None else None,
+        simulator_enabled=bool(dev.simulator_enabled) and proto != "http_pull",
         temp_threshold=dev.temp_threshold,
         vibration_threshold=dev.vibration_threshold,
         current_threshold=dev.current_threshold,
@@ -135,6 +238,15 @@ def _device_to_item(dev: Device, *, latest_health_score: float | None = None) ->
         latest_health_score=latest_health_score,
         updated_at=dev.updated_at,
     )
+
+
+def _device_to_item(
+    dev: Device,
+    *,
+    runtime: ApiRuntime,
+    latest_health_score: float | None = None,
+) -> DeviceItem:
+    return device_to_item(dev, runtime=runtime, latest_health_score=latest_health_score)
 
 
 _HOSTNAME_LABEL_RE: Final[re.Pattern[str]] = re.compile(
@@ -264,8 +376,85 @@ def _is_trusted_proxy(request: Request, runtime: ApiRuntime) -> bool:
     return False
 
 
-def _resolve_external_base_url(request: Request, runtime: ApiRuntime) -> str:
-    """Resolve external base URL using public_base_url first, then trusted proxy headers."""
+def _load_platform_ingest_config(session: Session) -> PlatformIngestConfig | None:
+    return session.scalar(
+        select(PlatformIngestConfig).where(PlatformIngestConfig.config_id == "default")
+    )
+
+
+def _resolve_public_endpoints_response(
+    request: Request,
+    runtime: ApiRuntime,
+    row: PlatformIngestConfig | None,
+) -> PublicIngestEndpointsResponse:
+    stats = runtime.ingest_stats.snapshot()
+    default_http = _resolve_external_base_url(request, runtime, db_config=None)
+    default_mqtt_host = str(stats["mqtt_host"])
+    default_mqtt_port = int(stats["mqtt_port"])
+
+    custom_http = (
+        _normalize_public_base_url(row.public_http_base_url)
+        if row is not None and row.public_http_base_url
+        else None
+    )
+    custom_mqtt_host = (
+        row.public_mqtt_host.strip()
+        if row is not None and row.public_mqtt_host and row.public_mqtt_host.strip()
+        else None
+    )
+    custom_mqtt_port = (
+        int(row.public_mqtt_port)
+        if row is not None and row.public_mqtt_port is not None
+        else None
+    )
+    custom_mqtt_tls = bool(row.public_mqtt_use_tls) if row is not None else False
+
+    has_custom = any(
+        (
+            custom_http is not None,
+            custom_mqtt_host is not None,
+            custom_mqtt_port is not None,
+            custom_mqtt_tls,
+        )
+    )
+    has_env_public = _normalize_public_base_url(runtime.settings.public_base_url) is not None
+    source: PublicEndpointSource = (
+        "custom" if has_custom else ("env" if has_env_public else "default")
+    )
+
+    eff_mqtt_port = (
+        custom_mqtt_port
+        if custom_mqtt_port is not None
+        else (8883 if custom_mqtt_tls and custom_mqtt_host else default_mqtt_port)
+    )
+
+    return PublicIngestEndpointsResponse(
+        public_http_base_url=custom_http,
+        public_mqtt_host=custom_mqtt_host,
+        public_mqtt_port=custom_mqtt_port,
+        public_mqtt_use_tls=custom_mqtt_tls,
+        effective_http_base_url=custom_http or default_http,
+        effective_mqtt_host=custom_mqtt_host or default_mqtt_host,
+        effective_mqtt_port=eff_mqtt_port,
+        effective_mqtt_use_tls=custom_mqtt_tls,
+        source=source,
+        updated_by=row.updated_by if row is not None else None,
+        updated_at=row.updated_at if row is not None else None,
+    )
+
+
+def _resolve_external_base_url(
+    request: Request,
+    runtime: ApiRuntime,
+    *,
+    db_config: PlatformIngestConfig | None = None,
+) -> str:
+    """Resolve external base URL: DB public endpoint -> env public_base_url -> trusted proxy."""
+    if db_config is not None and db_config.public_http_base_url:
+        db_public = _normalize_public_base_url(db_config.public_http_base_url)
+        if db_public is not None:
+            return db_public
+
     configured_public = _normalize_public_base_url(runtime.settings.public_base_url)
     if configured_public is not None:
         return configured_public
@@ -301,15 +490,41 @@ def _build_device_connection(
     request: Request,
     runtime: ApiRuntime,
     dev: Device,
+    *,
+    session: Session | None = None,
 ) -> DeviceConnectionResponse:
-    base_url = _resolve_external_base_url(request, runtime)
+    if session is not None:
+        db_cfg = _load_platform_ingest_config(session)
+    else:
+        with runtime.session_factory() as tmp_session:
+            db_cfg = _load_platform_ingest_config(tmp_session)
 
+    endpoints = _resolve_public_endpoints_response(request, runtime, db_cfg)
+    base_url = endpoints.effective_http_base_url
     http_url = f"{base_url}/api/ingest/http/{dev.device_id}"
-    stats = runtime.ingest_stats.snapshot()
-    mqtt_host = str(stats["mqtt_host"])
-    mqtt_port = int(stats["mqtt_port"])
-    mqtt_topic = dev.mqtt_topic or f"{runtime.settings.mqtt_topic_prefix}/{dev.line_id}/{dev.device_id}/telemetry"
-    proto = cast(DeviceProtocol, "http" if (dev.protocol or "").lower() == "http" else "mqtt")
+
+    proto = _normalize_device_protocol(dev.protocol)
+    broker_mode = _normalize_mqtt_broker_mode(dev.mqtt_broker_mode)
+    mqtt_topic = (
+        dev.mqtt_topic
+        or f"{runtime.settings.mqtt_topic_prefix}/{dev.line_id}/{dev.device_id}/telemetry"
+    )
+    has_mqtt_password = bool(dev.mqtt_password and dev.mqtt_password.strip())
+
+    if proto == "mqtt" and broker_mode == "custom" and dev.mqtt_broker_host:
+        mqtt_host = dev.mqtt_broker_host.strip()
+        mqtt_use_tls = bool(dev.mqtt_use_tls)
+        mqtt_port = (
+            int(dev.mqtt_broker_port)
+            if dev.mqtt_broker_port is not None
+            else (8883 if mqtt_use_tls else 1883)
+        )
+        mqtt_username = dev.mqtt_username
+    else:
+        mqtt_host = endpoints.effective_mqtt_host
+        mqtt_port = endpoints.effective_mqtt_port
+        mqtt_use_tls = endpoints.effective_mqtt_use_tls
+        mqtt_username = None
 
     sample_payload = {
         "temperature": 68.5,
@@ -337,9 +552,30 @@ def _build_device_connection(
         "with urllib.request.urlopen(req, timeout=5) as resp:\n"
         "    print(resp.status, resp.read().decode())"
     )
-    mqtt_example = (
-        f"mosquitto_pub -h {shlex.quote(mqtt_host)} -p {mqtt_port} "
-        f"-t {shlex.quote(mqtt_topic)} -m {shlex.quote(sample_json)}"
+    mqtt_cmd_parts = [
+        "mosquitto_pub",
+        f"-h {shlex.quote(mqtt_host)}",
+        f"-p {mqtt_port}",
+    ]
+    if mqtt_use_tls:
+        mqtt_cmd_parts.append("--capath /etc/ssl/certs")
+    if mqtt_username:
+        mqtt_cmd_parts.append(f"-u {shlex.quote(mqtt_username)}")
+    if proto == "mqtt" and broker_mode == "custom" and has_mqtt_password:
+        mqtt_cmd_parts.append("-P '<MQTT_PASSWORD>'")
+    mqtt_cmd_parts.append(f"-t {shlex.quote(mqtt_topic)}")
+    mqtt_cmd_parts.append(f"-m {shlex.quote(sample_json)}")
+    mqtt_example = " ".join(mqtt_cmd_parts)
+
+    ext_status = (
+        runtime.external_mqtt_manager.get_device_status(dev.device_id)
+        if proto == "mqtt" and broker_mode == "custom"
+        else None
+    )
+    pull_status = (
+        runtime.http_pull_poller.get_device_status(dev.device_id)
+        if proto == "http_pull"
+        else None
     )
 
     return DeviceConnectionResponse(
@@ -351,6 +587,25 @@ def _build_device_connection(
         mqtt_host=mqtt_host,
         mqtt_port=mqtt_port,
         mqtt_topic=mqtt_topic,
+        mqtt_broker_mode=broker_mode,
+        mqtt_use_tls=mqtt_use_tls,
+        mqtt_username=mqtt_username,
+        has_mqtt_password=has_mqtt_password,
+        external_mqtt_status=ext_status.status if ext_status is not None else None,
+        external_mqtt_error=ext_status.last_error if ext_status is not None else None,
+        http_pull_url=dev.http_pull_url,
+        http_pull_interval_sec=int(dev.http_pull_interval_sec or 5),
+        http_pull_headers=_load_masked_pull_headers(dev, runtime),
+        http_pull_last_at=pull_status.last_pull_at if pull_status is not None else None,
+        http_pull_last_status_code=(
+            pull_status.last_status_code if pull_status is not None else None
+        ),
+        http_pull_last_latency_ms=(
+            pull_status.last_latency_ms if pull_status is not None else None
+        ),
+        http_pull_last_ok=pull_status.last_ok if pull_status is not None else None,
+        http_pull_last_error=pull_status.last_error if pull_status is not None else None,
+        public_endpoints_source=endpoints.source,
         curl_example=curl_example,
         python_http_example=python_http_example,
         mqtt_example=mqtt_example,
@@ -814,6 +1069,83 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
         now = utc_now()
         token = generate_ingest_token()
 
+        # SSRF & target validation for custom external MQTT broker and HTTP Pull
+        eff_broker_mode: MqttBrokerMode = (
+            payload.mqtt_broker_mode if payload.protocol == "mqtt" else "platform"
+        )
+        eff_broker_host = payload.mqtt_broker_host if eff_broker_mode == "custom" else None
+        eff_broker_port = (
+            payload.mqtt_broker_port
+            if eff_broker_mode == "custom"
+            else None
+        )
+        eff_use_tls = bool(payload.mqtt_use_tls) if eff_broker_mode == "custom" else False
+        eff_mqtt_username = (
+            (payload.mqtt_username or None) if eff_broker_mode == "custom" else None
+        )
+        eff_mqtt_password_enc: str | None = None
+        if eff_broker_mode == "custom":
+            if not eff_broker_host:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "自定义外部 MQTT Broker 模式必须填写 Broker 主机地址。",
+                    detail={"field": "mqtt_broker_host"},
+                )
+            eff_broker_port = eff_broker_port or (8883 if eff_use_tls else 1883)
+            try:
+                validate_safe_network_target(
+                    eff_broker_host,
+                    eff_broker_port,
+                    allow_private_and_loopback=runtime.settings.allow_private_pull_targets,
+                    resolve_dns=True,
+                )
+            except SsrfValidationError as exc:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    str(exc),
+                    detail={"field": "mqtt_broker_host", "reason": "ssrf_guardrail"},
+                ) from exc
+            if payload.mqtt_password:
+                eff_mqtt_password_enc = encrypt_secret(
+                    payload.mqtt_password,
+                    master_key=_master_key(runtime),
+                )
+
+        eff_pull_url: str | None = None
+        eff_pull_headers_json = "{}"
+        eff_pull_interval = int(payload.http_pull_interval_sec or 5)
+        if payload.protocol == "http_pull":
+            if not payload.http_pull_url:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "HTTP Pull 主动拉取模式必须填写目标数据接口 URL。",
+                    detail={"field": "http_pull_url"},
+                )
+            try:
+                eff_pull_url = validate_safe_http_url(
+                    payload.http_pull_url,
+                    allow_private_and_loopback=runtime.settings.allow_private_pull_targets,
+                    resolve_dns=True,
+                )
+            except SsrfValidationError as exc:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    str(exc),
+                    detail={"field": "http_pull_url", "reason": "ssrf_guardrail"},
+                ) from exc
+            if payload.http_pull_headers:
+                enc_headers = encrypt_headers_dict(
+                    payload.http_pull_headers,
+                    master_key=_master_key(runtime),
+                )
+                eff_pull_headers_json = json.dumps(enc_headers, ensure_ascii=False, sort_keys=True)
+
+        eff_simulator = False if payload.protocol == "http_pull" else bool(payload.simulator_enabled)
+
         device = Device(
             device_id=payload.device_id,
             name=payload.name,
@@ -823,7 +1155,16 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
             protocol=payload.protocol,
             ingest_token=token,
             mqtt_topic=mqtt_topic,
-            simulator_enabled=payload.simulator_enabled,
+            mqtt_broker_mode=eff_broker_mode,
+            mqtt_broker_host=eff_broker_host,
+            mqtt_broker_port=eff_broker_port,
+            mqtt_use_tls=eff_use_tls,
+            mqtt_username=eff_mqtt_username,
+            mqtt_password=eff_mqtt_password_enc,
+            http_pull_url=eff_pull_url,
+            http_pull_interval_sec=eff_pull_interval,
+            http_pull_headers_json=eff_pull_headers_json,
+            simulator_enabled=eff_simulator,
             temp_threshold=(
                 payload.temp_threshold if payload.temp_threshold is not None else default_temp
             ),
@@ -881,8 +1222,13 @@ def create_device(request: Request, payload: DeviceCreateRequest) -> DeviceCreat
 
         session.commit()
 
-        item = _device_to_item(device, latest_health_score=None)
-        conn = _build_device_connection(request, runtime, device)
+        if device.protocol == "mqtt" and device.mqtt_broker_mode == "custom":
+            runtime.external_mqtt_manager.sync_device(device.device_id)
+        if device.protocol == "http_pull":
+            runtime.http_pull_poller.sync_device(device.device_id)
+
+        item = _device_to_item(device, runtime=runtime, latest_health_score=None)
+        conn = _build_device_connection(request, runtime, device, session=session)
         return DeviceCreatedResponse(device=item, ingest_token=token, connection=conn)
 
 
@@ -991,6 +1337,113 @@ def update_device(
             device.simulator_enabled = payload.simulator_enabled
         if "mqtt_topic" in fields_set and payload.mqtt_topic is not None:
             device.mqtt_topic = payload.mqtt_topic
+
+        # External MQTT broker configuration updates
+        if payload.mqtt_broker_mode is not None:
+            device.mqtt_broker_mode = payload.mqtt_broker_mode
+        if "mqtt_broker_host" in fields_set:
+            device.mqtt_broker_host = payload.mqtt_broker_host
+        if "mqtt_broker_port" in fields_set:
+            device.mqtt_broker_port = payload.mqtt_broker_port
+        if payload.mqtt_use_tls is not None:
+            device.mqtt_use_tls = bool(payload.mqtt_use_tls)
+        if "mqtt_username" in fields_set:
+            device.mqtt_username = payload.mqtt_username or None
+        if payload.clear_mqtt_password:
+            device.mqtt_password = None
+        elif payload.mqtt_password:
+            device.mqtt_password = encrypt_secret(
+                payload.mqtt_password,
+                master_key=_master_key(runtime),
+            )
+
+        # HTTP Pull configuration updates
+        if "http_pull_url" in fields_set:
+            device.http_pull_url = payload.http_pull_url
+        if payload.http_pull_interval_sec is not None:
+            device.http_pull_interval_sec = int(payload.http_pull_interval_sec)
+        if "http_pull_headers" in fields_set:
+            if not payload.http_pull_headers:
+                device.http_pull_headers_json = "{}"
+            else:
+                try:
+                    existing_headers = _load_decrypted_pull_headers(device, runtime)
+                except ValueError as exc:
+                    if any("••••" in v for v in payload.http_pull_headers.values()):
+                        raise ApiServiceError(
+                            409,
+                            "CREDENTIAL_DECRYPT_FAILED",
+                            "既有 HTTP Pull 请求头凭据解密失败（本地主密钥可能已变更或密文已损坏），"
+                            "为防止掩码覆盖真实凭据，请重新输入完整敏感请求头值或先清空后重试。",
+                            detail={
+                                "field": "http_pull_headers",
+                                "reason": "credential_decrypt_failed",
+                            },
+                        ) from exc
+                    existing_headers = {}
+                merged_headers = merge_masked_headers(
+                    payload.http_pull_headers,
+                    existing_headers,
+                )
+                enc_headers = encrypt_headers_dict(
+                    merged_headers,
+                    master_key=_master_key(runtime),
+                )
+                device.http_pull_headers_json = json.dumps(
+                    enc_headers,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+
+        # Validate resulting protocol-specific fields & SSRF boundaries
+        eff_proto = _normalize_device_protocol(device.protocol)
+        eff_broker_mode = _normalize_mqtt_broker_mode(device.mqtt_broker_mode)
+        if eff_proto == "mqtt" and eff_broker_mode == "custom":
+            if not device.mqtt_broker_host or not device.mqtt_broker_host.strip():
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "自定义外部 MQTT Broker 模式必须填写 Broker 主机地址。",
+                    detail={"field": "mqtt_broker_host"},
+                )
+            if device.mqtt_broker_port is None:
+                device.mqtt_broker_port = 8883 if device.mqtt_use_tls else 1883
+            try:
+                validate_safe_network_target(
+                    device.mqtt_broker_host,
+                    int(device.mqtt_broker_port),
+                    allow_private_and_loopback=runtime.settings.allow_private_pull_targets,
+                    resolve_dns=True,
+                )
+            except SsrfValidationError as exc:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    str(exc),
+                    detail={"field": "mqtt_broker_host", "reason": "ssrf_guardrail"},
+                ) from exc
+        elif eff_proto == "http_pull":
+            if not device.http_pull_url or not device.http_pull_url.strip():
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "HTTP Pull 主动拉取模式必须填写目标数据接口 URL。",
+                    detail={"field": "http_pull_url"},
+                )
+            try:
+                device.http_pull_url = validate_safe_http_url(
+                    device.http_pull_url,
+                    allow_private_and_loopback=runtime.settings.allow_private_pull_targets,
+                    resolve_dns=True,
+                )
+            except SsrfValidationError as exc:
+                raise ApiServiceError(
+                    422,
+                    "VALIDATION_ERROR",
+                    str(exc),
+                    detail={"field": "http_pull_url", "reason": "ssrf_guardrail"},
+                ) from exc
+            device.simulator_enabled = False
         if payload.temp_threshold is not None:
             device.temp_threshold = payload.temp_threshold
         if payload.vibration_threshold is not None:
@@ -1077,8 +1530,16 @@ def update_device(
             .limit(1)
         )
         session.commit()
+
+        runtime.external_mqtt_manager.sync_device(device.device_id)
+        if _normalize_device_protocol(device.protocol) == "http_pull":
+            runtime.http_pull_poller.sync_device(device.device_id)
+        else:
+            runtime.http_pull_poller.remove_device(device.device_id)
+
         return _device_to_item(
             device,
+            runtime=runtime,
             latest_health_score=float(latest_score) if latest_score is not None else None,
         )
 
@@ -1106,6 +1567,9 @@ def delete_device(
             )
         session.delete(device)
         session.commit()
+
+    runtime.external_mqtt_manager.remove_device(device_id)
+    runtime.http_pull_poller.remove_device(device_id)
 
     return DeviceDeleteResponse(ok=True, deleted_device_id=device_id)
 
@@ -1165,7 +1629,174 @@ def get_device_connection(
                 f"Device '{device_id}' not found.",
                 detail={"device_id": device_id},
             )
-        return _build_device_connection(request, runtime, device)
+        return _build_device_connection(request, runtime, device, session=session)
+
+
+@extended_router.post(
+    "/api/devices/{device_id}/pull-now",
+    response_model=HttpPullNowResponse,
+    tags=["devices"],
+)
+async def pull_device_telemetry_now(
+    request: Request,
+    device_id: Annotated[str, Path(pattern=DEVICE_ID_PATTERN)],
+) -> HttpPullNowResponse:
+    """Trigger an immediate one-shot HTTP Pull for an ``http_pull`` device."""
+    runtime = _get_runtime(request)
+    resolve_auth_context(request, required_roles=_ADMIN_OR_OPERATOR)
+
+    try:
+        outcome = await anyio.to_thread.run_sync(
+            runtime.http_pull_poller.pull_device_once,
+            device_id,
+        )
+    except LookupError as exc:
+        raise ApiServiceError(
+            404,
+            "RESOURCE_NOT_FOUND",
+            str(exc),
+            detail={"device_id": device_id},
+        ) from exc
+    except ValueError as exc:
+        raise ApiServiceError(
+            409,
+            "INVALID_PROTOCOL",
+            str(exc),
+            detail={"device_id": device_id, "expected_protocol": "http_pull"},
+        ) from exc
+
+    return HttpPullNowResponse(
+        ok=outcome.ok,
+        device_id=outcome.device_id,
+        status_code=outcome.status_code,
+        latency_ms=outcome.latency_ms,
+        pulled_at=outcome.pulled_at,
+        telemetry_record_id=outcome.telemetry_record_id,
+        health_score=outcome.health_score,
+        is_anomaly=outcome.is_anomaly,
+        alerts_created=outcome.alerts_created,
+        alerts_updated=outcome.alerts_updated,
+        device_status=outcome.device_status,
+        error=outcome.error,
+        truncated=outcome.truncated,
+    )
+
+
+@extended_router.get(
+    "/api/ingest/public-endpoints",
+    response_model=PublicIngestEndpointsResponse,
+    tags=["ingest"],
+)
+def get_public_ingest_endpoints(request: Request) -> PublicIngestEndpointsResponse:
+    """Return platform-level configured & effective public ingestion endpoints."""
+    runtime = _get_runtime(request)
+    resolve_auth_context(request)
+
+    with runtime.session_factory() as session:
+        row = _load_platform_ingest_config(session)
+        return _resolve_public_endpoints_response(request, runtime, row)
+
+
+@extended_router.put(
+    "/api/ingest/public-endpoints",
+    response_model=PublicIngestEndpointsResponse,
+    tags=["ingest"],
+)
+def update_public_ingest_endpoints(
+    request: Request,
+    payload: PublicIngestEndpointsUpdateRequest,
+) -> PublicIngestEndpointsResponse:
+    """Update platform-level public ingestion endpoints (admin only, audited)."""
+    runtime = _get_runtime(request)
+    auth_ctx = resolve_auth_context(request, required_roles=_ADMIN_ONLY)
+    actor = auth_ctx.user.username if auth_ctx.user is not None else "admin"
+    t0 = time.perf_counter()
+
+    norm_http: str | None = None
+    if payload.public_http_base_url is not None:
+        norm_http = _normalize_public_base_url(payload.public_http_base_url)
+        if norm_http is None:
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                "public_http_base_url 必须为合法的 http:// 或 https:// 地址，且禁止携带 userinfo、查询参数、锚点或控制字符。",
+                detail={"field": "public_http_base_url"},
+            )
+
+    norm_mqtt_host: str | None = None
+    if payload.public_mqtt_host is not None:
+        try:
+            norm_mqtt_host = validate_strict_network_hostname(payload.public_mqtt_host)
+        except ValueError as exc:
+            raise ApiServiceError(
+                422,
+                "VALIDATION_ERROR",
+                f"public_mqtt_host 无效：{exc}",
+                detail={"field": "public_mqtt_host"},
+            ) from exc
+
+    norm_mqtt_port: int | None = payload.public_mqtt_port
+    norm_mqtt_tls: bool = bool(payload.public_mqtt_use_tls)
+
+    now = utc_now()
+    with runtime.session_factory() as session:
+        begin_sqlite_immediate_if_needed(session)
+        row = _load_platform_ingest_config(session)
+        before_state = {
+            "public_http_base_url": row.public_http_base_url if row is not None else None,
+            "public_mqtt_host": row.public_mqtt_host if row is not None else None,
+            "public_mqtt_port": row.public_mqtt_port if row is not None else None,
+            "public_mqtt_use_tls": bool(row.public_mqtt_use_tls) if row is not None else False,
+        }
+        after_state = {
+            "public_http_base_url": norm_http,
+            "public_mqtt_host": norm_mqtt_host,
+            "public_mqtt_port": norm_mqtt_port,
+            "public_mqtt_use_tls": norm_mqtt_tls,
+        }
+
+        if row is None:
+            row = PlatformIngestConfig(
+                config_id="default",
+                public_http_base_url=norm_http,
+                public_mqtt_host=norm_mqtt_host,
+                public_mqtt_port=norm_mqtt_port,
+                public_mqtt_use_tls=norm_mqtt_tls,
+                updated_by=actor,
+                updated_at=now,
+            )
+            session.add(row)
+        else:
+            row.public_http_base_url = norm_http
+            row.public_mqtt_host = norm_mqtt_host
+            row.public_mqtt_port = norm_mqtt_port
+            row.public_mqtt_use_tls = norm_mqtt_tls
+            row.updated_by = actor
+            row.updated_at = now
+
+        session.add(
+            AuditLog(
+                trace_id=f"trace-pubep-{uuid4().hex[:12]}",
+                server_name="ingest-api",
+                caller_agent=actor,
+                tool_name="update_public_ingest_endpoints",
+                arguments_json=json.dumps(
+                    {
+                        "changed_by": actor,
+                        "before": before_state,
+                        "after": after_state,
+                    },
+                    ensure_ascii=False,
+                ),
+                ok=True,
+                error_message=None,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                created_at=now,
+            )
+        )
+        session.commit()
+        session.refresh(row)
+        return _resolve_public_endpoints_response(request, runtime, row)
 
 
 # ---------------------------------------------------------------------------
@@ -1320,9 +1951,23 @@ def get_ingest_status(request: Request) -> IngestStatusResponse:
     with runtime.session_factory() as session:
         devices = list(session.scalars(select(Device)).all())
 
-    active_sim = sum(1 for d in devices if bool(d.simulator_enabled))
-    mqtt_devs = sum(1 for d in devices if (d.protocol or "mqtt").lower() != "http")
-    http_devs = sum(1 for d in devices if (d.protocol or "mqtt").lower() == "http")
+    active_sim = sum(
+        1
+        for d in devices
+        if bool(d.simulator_enabled) and _normalize_device_protocol(d.protocol) != "http_pull"
+    )
+    mqtt_devs = sum(1 for d in devices if _normalize_device_protocol(d.protocol) == "mqtt")
+    http_devs = sum(1 for d in devices if _normalize_device_protocol(d.protocol) == "http")
+    http_pull_devs = sum(
+        1 for d in devices if _normalize_device_protocol(d.protocol) == "http_pull"
+    )
+    custom_mqtt_devs = sum(
+        1
+        for d in devices
+        if _normalize_device_protocol(d.protocol) == "mqtt"
+        and _normalize_mqtt_broker_mode(d.mqtt_broker_mode) == "custom"
+    )
+    ext_mqtt_connected = runtime.external_mqtt_manager.connected_count()
     live_running = bool(runtime.live_stream is not None and runtime.live_stream.is_running)
 
     broker_mode = cast(
@@ -1344,9 +1989,12 @@ def get_ingest_status(request: Request) -> IngestStatusResponse:
         active_simulated_devices=active_sim,
         mqtt_devices=mqtt_devs,
         http_devices=http_devs,
+        http_pull_devices=http_pull_devs,
+        custom_mqtt_devices=custom_mqtt_devs,
+        external_mqtt_connected=ext_mqtt_connected,
         last_mqtt_ingest_at=stats["last_mqtt_ingest_at"],
         last_http_ingest_at=stats["last_http_ingest_at"],
     )
 
 
-__all__ = ["extended_router"]
+__all__ = ["device_to_item", "extended_router"]

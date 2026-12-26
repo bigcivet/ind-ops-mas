@@ -62,7 +62,7 @@ _FORBIDDEN_TABLES: Final[frozenset[str]] = frozenset(
     }
 )
 _FORBIDDEN_COLUMNS: Final[dict[str, frozenset[str]]] = {
-    "devices": frozenset({"ingest_token"}),
+    "devices": frozenset({"ingest_token", "mqtt_password", "http_pull_headers_json"}),
     "llm_runtime_configs": frozenset({"api_key_encrypted", "api_key_mask"}),
     "custom_mcp_servers": frozenset({"auth_token_encrypted", "auth_token_mask"}),
 }

@@ -11,6 +11,7 @@ import asyncio
 import hmac
 import logging
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -750,12 +751,14 @@ class SimpleMqttClient:
         password: str = "",
         keepalive: int = 30,
         on_message: Callable[[str, bytes], None] | None = None,
+        on_disconnect: Callable[[str | None], None] | None = None,
     ) -> None:
         self._client_id = client_id or f"ind-ops-client-{uuid4().hex[:8]}"
         self._username = username
         self._password = password
         self._keepalive = max(5, int(keepalive))
         self.on_message = on_message
+        self.on_disconnect = on_disconnect
 
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
@@ -777,11 +780,25 @@ class SimpleMqttClient:
             self._packet_id_counter = (self._packet_id_counter % 65535) + 1
             return self._packet_id_counter
 
-    def connect(self, host: str, port: int, *, timeout: float = 3.0) -> None:
+    def connect(
+        self,
+        host: str,
+        port: int,
+        *,
+        timeout: float = 3.0,
+        use_tls: bool = False,
+        tls_context: ssl.SSLContext | None = None,
+        connect_ip: str | None = None,
+    ) -> None:
         self.disconnect()
-        sock = socket.create_connection((host, int(port)), timeout=timeout)
+        target_addr = connect_ip or host
+        sock: socket.socket = socket.create_connection((target_addr, int(port)), timeout=timeout)
         try:
             sock.settimeout(timeout)
+            if use_tls:
+                ctx = tls_context or ssl.create_default_context()
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+                sock.settimeout(timeout)
             pkt = build_connect_packet(
                 self._client_id,
                 keepalive=self._keepalive,
@@ -863,14 +880,30 @@ class SimpleMqttClient:
             with self._ack_lock:
                 self._suback_events.pop(pid, None)
 
-    def _reader_loop(self) -> None:
-        while not self._stop_event.is_set() and self._sock is not None:
+    def _notify_unexpected_disconnect(self, reason: str) -> None:
+        if self._stop_event.is_set():
+            return
+        cb = self.on_disconnect
+        if cb is not None:
             try:
-                first_byte, payload = _recv_packet_sync(self._sock)
+                cb(reason)
+            except Exception:
+                logger.debug("Ignoring on_disconnect callback error", exc_info=True)
+
+    def _reader_loop(self) -> None:
+        while not self._stop_event.is_set():
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                first_byte, payload = _recv_packet_sync(sock)
             except TimeoutError:
                 continue
-            except (EOFError, OSError, MqttProtocolError):
+            except (EOFError, OSError, MqttProtocolError) as exc:
+                was_connected = self._connected
                 self._connected = False
+                if was_connected:
+                    self._notify_unexpected_disconnect(str(exc) or type(exc).__name__)
                 break
 
             pkt_type = first_byte >> 4
@@ -917,11 +950,14 @@ class SimpleMqttClient:
                 break
             try:
                 self._send_raw(b"\xc0\x00")
-            except OSError:
+            except OSError as exc:
+                was_connected = self._connected
                 self._connected = False
+                if was_connected:
+                    self._notify_unexpected_disconnect(str(exc) or type(exc).__name__)
                 break
 
-    def disconnect(self) -> None:
+    def disconnect(self, *, join_threads: bool = True) -> None:
         self._stop_event.set()
         sock = self._sock
         self._sock = None
@@ -949,11 +985,19 @@ class SimpleMqttClient:
             for ev in self._suback_events.values():
                 ev.set()
 
+        if join_threads:
+            self.loop_stop(timeout=1.5)
+
+    def loop_stop(self, *, timeout: float = 1.5) -> None:
+        """Join background reader/ping threads cleanly within ``timeout`` seconds."""
+        self._stop_event.set()
+        deadline = time.monotonic() + max(0.05, float(timeout))
         for thread_attr in ("_reader_thread", "_ping_thread"):
             t = getattr(self, thread_attr, None)
             setattr(self, thread_attr, None)
             if t is not None and t.is_alive() and t is not threading.current_thread():
-                t.join(timeout=1.5)
+                remaining = max(0.05, deadline - time.monotonic())
+                t.join(timeout=remaining)
 
 
 def probe_tcp_port(host: str, port: int, timeout: float = 0.25) -> bool:
