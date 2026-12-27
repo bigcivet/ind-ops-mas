@@ -347,7 +347,6 @@ export function DashboardView({
   const [viewMode, setViewMode] = useState<MonitorViewMode>(() =>
     readMonitorDensityParam("table"),
   );
-  const [alertsExpanded, setAlertsExpanded] = useState<boolean>(false);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
@@ -468,7 +467,6 @@ export function DashboardView({
 
   useEffect(() => {
     closeMoreMenu(false);
-    setAlertsExpanded(false);
   }, [selectedDeviceId, closeMoreMenu]);
 
   useLayoutEffect(() => {
@@ -1211,10 +1209,6 @@ export function DashboardView({
   }, [lineScopedDevices]);
 
   const topPendingApproval = pendingApprovalItems[0] ?? null;
-  const visibleDeviceAlerts = alertsExpanded
-    ? selectedDeviceAlerts
-    : selectedDeviceAlerts.slice(0, 3);
-  const hasMoreDeviceAlerts = selectedDeviceAlerts.length > 3;
 
   return (
     <div className="space-y-3">
@@ -1477,16 +1471,16 @@ export function DashboardView({
       {/* ================================================================
           SECTION 2: ONE-SCREEN SIDE-BY-SIDE WORKSPACE (TABLE LEFT | CHART + ALERTS RIGHT)
          ================================================================ */}
-      <section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,47fr)_minmax(0,53fr)] lg:items-stretch">
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,47fr)_minmax(0,53fr)] lg:items-start">
         {/* LEFT PANE: Table-First Device Monitoring Overview */}
         <div
           data-monitor-table-pane="true"
-          className="claude-card flex min-w-0 flex-col overflow-hidden"
+          className="claude-card flex min-w-0 flex-col overflow-hidden lg:max-h-[calc(100vh-148px)]"
         >
           {/* Compact Left Pane Toolbar: Line Selector + Search + Table/Cards Switch */}
           <div
             data-monitor-filter-toolbar="true"
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5"
           >
             <div data-monitor-line-bar="true" className="min-w-0 max-w-full">
               <SmartLineSelector
@@ -1579,8 +1573,11 @@ export function DashboardView({
             </div>
           </div>
 
-          {/* Device Table / Cards Body (bounded vertical scroll when > 8 devices so page stays zero-scroll) */}
-          <div className="min-h-0 flex-1 overflow-x-auto lg:max-h-[calc(100vh-215px)] lg:overflow-y-auto">
+          {/* Device Table / Cards Body (hugs rows tightly; soft internal scroll only when exceeding viewport budget) */}
+          <div
+            data-monitor-table-body="true"
+            className="min-h-0 shrink overflow-x-auto lg:overflow-y-auto"
+          >
             {loadingDevices && devices.length === 0 ? (
               <div className="space-y-2 p-3.5">
                 {[0, 1, 2, 3, 4, 5].map((i) => (
@@ -1882,7 +1879,10 @@ export function DashboardView({
           </div>
 
           {/* Left Pane Subtle Footer: Summary / Reset Filters / Pagination (> 12 devices) */}
-          <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-[11.5px] text-[var(--text-muted)]">
+          <div
+            data-monitor-table-footer="true"
+            className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-[11.5px] text-[var(--text-muted)]"
+          >
             <span className="font-mono tabular-nums">
               {paginatedDevices.hasPagination
                 ? `${paginatedDevices.startIndex + 1}–${paginatedDevices.endIndex} / ${paginatedDevices.totalItems} · 第 ${paginatedDevices.page}/${paginatedDevices.totalPages} 页`
@@ -1952,24 +1952,24 @@ export function DashboardView({
             <AppleSurface
               spotlight={false}
               data-monitor-stage-card="true"
-              className="claude-card relative flex flex-1 flex-col overflow-hidden p-4 space-y-3"
+              className="claude-card relative flex flex-col overflow-hidden p-4 space-y-3"
             >
               {/* Compact Editorial Device Header */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] pb-2.5">
+              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 border-b border-[var(--border)] pb-2.5">
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                  <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap text-[11.5px] leading-[18px] text-[var(--text-muted)]">
                     <span
-                      className={cn("h-2 w-2 rounded-full", selectedStatus.dot)}
+                      className={cn("h-2 w-2 shrink-0 rounded-full", selectedStatus.dot)}
                     />
-                    <span className={cn("font-medium", selectedStatus.text)}>
+                    <span className={cn("shrink-0 font-medium", selectedStatus.text)}>
                       {selectedStatus.label}
                     </span>
-                    <span className="opacity-45">·</span>
-                    <span className="font-mono">{selectedDevice.line_id}</span>
-                    <span className="opacity-45">·</span>
-                    <span className="font-mono">{selectedDevice.device_id}</span>
-                    <span className="opacity-45">·</span>
-                    <span className="font-mono uppercase">
+                    <span className="shrink-0 opacity-45">·</span>
+                    <span className="shrink-0 font-mono">{selectedDevice.line_id}</span>
+                    <span className="shrink-0 opacity-45">·</span>
+                    <span className="min-w-0 truncate font-mono">{selectedDevice.device_id}</span>
+                    <span className="shrink-0 opacity-45">·</span>
+                    <span className="shrink-0 font-mono uppercase">
                       {selectedDevice.protocol === "http_pull"
                         ? "HTTP PULL"
                         : selectedDevice.protocol === "http"
@@ -1978,12 +1978,12 @@ export function DashboardView({
                     </span>
                     {!selectedDevice.simulator_enabled && (
                       <>
-                        <span className="opacity-45">·</span>
-                        <span>外部接入</span>
+                        <span className="shrink-0 opacity-45">·</span>
+                        <span className="shrink-0">外部接入</span>
                       </>
                     )}
                   </div>
-                  <h2 className="m-0 truncate font-serif-display text-[19px] sm:text-[21px] leading-snug text-[var(--text)]">
+                  <h2 className="m-0 truncate font-serif-display text-[19px] sm:text-[21px] leading-[28px] text-[var(--text)]">
                     {selectedDevice.name}
                   </h2>
                 </div>
@@ -2084,12 +2084,12 @@ export function DashboardView({
                 />
               </div>
 
-              {/* Compact Active Alerts Panel (Always visible above the fold alongside chart) */}
+              {/* Compact Active Alerts Panel (Fixed-height scroll bay on desktop for 0px switch jitter) */}
               <div
                 data-monitor-alerts-panel="true"
                 className="border-t border-[var(--border)] pt-2.5 space-y-1.5"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex h-5 items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text)]">
                     <span>活跃告警</span>
                     <span
@@ -2105,17 +2105,10 @@ export function DashboardView({
                   </div>
 
                   <div className="flex items-center gap-2.5 text-[11.5px]">
-                    {hasMoreDeviceAlerts && (
-                      <button
-                        type="button"
-                        data-monitor-alerts-expand="true"
-                        onClick={() => setAlertsExpanded((v) => !v)}
-                        className="text-[var(--accent)] hover:underline cursor-pointer"
-                      >
-                        {alertsExpanded
-                          ? "收起"
-                          : `展开全部 ${selectedDeviceAlerts.length} 条`}
-                      </button>
+                    {selectedDeviceAlerts.length > 3 && (
+                      <span className="hidden lg:inline text-[11px] text-[var(--text-muted)]">
+                        可滚动查看全部 {selectedDeviceAlerts.length} 条
+                      </span>
                     )}
 
                     {otherDeviceAlerts.length > 0 && (
@@ -2132,83 +2125,89 @@ export function DashboardView({
                   </div>
                 </div>
 
-                {selectedDeviceAlerts.length === 0 ? (
-                  <p className="m-0 py-1 text-[12.5px] text-[var(--text-muted)]">
-                    {selectedDevice.name} 当前无未闭环告警，各项传感指标运行平稳。
-                  </p>
-                ) : (
-                  <div
-                    className={cn(
-                      "divide-y divide-[var(--border)]",
-                      alertsExpanded && "max-h-[168px] overflow-y-auto pr-1",
-                    )}
-                  >
-                    {visibleDeviceAlerts.map((alert) => {
-                      const categoryLabel = formatAlertCategory(
-                        alert.category,
-                        metricLabelMap,
-                      );
-                      return (
-                        <div
-                          key={alert.alert_id}
-                          data-monitor-alert-row={alert.alert_id}
-                          className="group flex items-center justify-between gap-2.5 py-1.5 first:pt-0.5 last:pb-0 text-[12px]"
-                        >
-                          <div className="flex min-w-0 flex-1 items-start gap-2">
-                            <span
-                              className={cn(
-                                "mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full",
-                                alert.severity === "critical"
-                                  ? "bg-[var(--fault)]"
-                                  : alert.severity === "warning"
-                                    ? "bg-[var(--warn)]"
-                                    : "bg-[var(--text-muted)]",
-                              )}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-baseline gap-2">
-                                <span className="shrink-0 font-medium text-[var(--text)]">
-                                  {categoryLabel}
-                                </span>
-                                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                                  {formatShortTime(alert.created_at)}
-                                </span>
-                              </div>
-                              <p
-                                title={alert.message}
-                                className="m-0 line-clamp-1 text-[12px] leading-snug text-[var(--text-muted)]"
-                              >
-                                {alert.message}
-                              </p>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            disabled={!canDiagnose}
-                            data-alert-diagnose-btn={alert.alert_id}
-                            title={
-                              !canDiagnose
-                                ? "只读巡检视角无发起协同诊断权限"
-                                : undefined
-                            }
-                            onClick={() => {
-                              if (!canDiagnose) return;
-                              onJumpToCollaborate(
-                                alert.device_id,
-                                `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
-                              );
-                            }}
-                            className="claude-btn-secondary h-6.5 shrink-0 px-2.5 text-[11.5px] disabled:pointer-events-none disabled:opacity-35"
+                <div
+                  data-monitor-alerts-box="true"
+                  className="monitor-alerts-box"
+                >
+                  {selectedDeviceAlerts.length === 0 ? (
+                    <div
+                      data-monitor-alerts-empty="true"
+                      className="flex h-full min-h-[44px] items-center gap-2 rounded-xl bg-[var(--surface-subtle)]/45 px-3 text-[12px] text-[var(--text-muted)]"
+                    >
+                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ok)]" />
+                      <span className="truncate">
+                        当前无活跃告警 · {selectedDevice.name} 各项传感指标运行平稳
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border)] pr-1">
+                      {selectedDeviceAlerts.map((alert) => {
+                        const categoryLabel = formatAlertCategory(
+                          alert.category,
+                          metricLabelMap,
+                        );
+                        return (
+                          <div
+                            key={alert.alert_id}
+                            data-monitor-alert-row={alert.alert_id}
+                            className="group flex items-center justify-between gap-2.5 py-1.5 first:pt-0.5 last:pb-0 text-[12px]"
                           >
-                            <span>排查</span>
-                            <ArrowRight className="h-3 w-3" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                            <div className="flex min-w-0 flex-1 items-start gap-2">
+                              <span
+                                className={cn(
+                                  "mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full",
+                                  alert.severity === "critical"
+                                    ? "bg-[var(--fault)]"
+                                    : alert.severity === "warning"
+                                      ? "bg-[var(--warn)]"
+                                      : "bg-[var(--text-muted)]",
+                                )}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-baseline gap-2">
+                                  <span className="shrink-0 font-medium text-[var(--text)]">
+                                    {categoryLabel}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                                    {formatShortTime(alert.created_at)}
+                                  </span>
+                                </div>
+                                <p
+                                  title={alert.message}
+                                  className="m-0 line-clamp-1 text-[12px] leading-snug text-[var(--text-muted)]"
+                                >
+                                  {alert.message}
+                                </p>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={!canDiagnose}
+                              data-alert-diagnose-btn={alert.alert_id}
+                              title={
+                                !canDiagnose
+                                  ? "只读巡检视角无发起协同诊断权限"
+                                  : undefined
+                              }
+                              onClick={() => {
+                                if (!canDiagnose) return;
+                                onJumpToCollaborate(
+                                  alert.device_id,
+                                  `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
+                                );
+                              }}
+                              className="claude-btn-secondary h-6.5 shrink-0 px-2.5 text-[11.5px] disabled:pointer-events-none disabled:opacity-35"
+                            >
+                              <span>排查</span>
+                              <ArrowRight className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 {/* Secondary Drawer: Other Factory Device Alerts */}
                 <AnimatePresence initial={false}>

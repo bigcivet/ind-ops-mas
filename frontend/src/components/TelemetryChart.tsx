@@ -904,20 +904,87 @@ export const TelemetryChart = memo(function TelemetryChart({
             </div>
           </div>
         </div>
+      ) : loading ? (
+        <div className="space-y-1" data-hero-telemetry="loading">
+          <Skeleton className="h-[34px] sm:h-[38px] w-44 rounded-xl" />
+          <Skeleton className="h-[18px] w-64 rounded-md" />
+        </div>
       ) : (
-        loading && (
-          <div className="space-y-2">
-            <Skeleton className="h-[34px] sm:h-[38px] w-44 rounded-xl" />
-            <Skeleton className="h-[18px] w-64 rounded-md" />
+        <div className="space-y-1" data-hero-telemetry="empty">
+          <div className="flex h-[34px] sm:h-[38px] items-baseline justify-between gap-x-3">
+            <div className="flex min-w-0 items-baseline gap-x-2.5 sm:gap-x-3 overflow-hidden">
+              <div
+                data-hero-reading="true"
+                className="flex h-[32px] sm:h-[36px] shrink-0 items-baseline whitespace-nowrap font-mono text-[26px] sm:text-[30px] font-medium leading-none tracking-[-0.02em] tabular-nums text-[var(--text-muted)]"
+              >
+                <span>—</span>
+                {activeMetric?.unit && (
+                  <span className="ml-1 font-sans text-xs font-normal leading-none tracking-normal text-[var(--text-muted)]">
+                    {activeMetric.unit}
+                  </span>
+                )}
+              </div>
+              <span className="min-w-0 truncate whitespace-nowrap text-[12px] leading-none font-medium text-[var(--text-muted)]">
+                等待首帧遥测采样
+              </span>
+            </div>
+            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] leading-none tabular-nums text-[var(--text-muted)]">
+              暂无采样
+            </span>
           </div>
-        )
+
+          <div
+            data-secondary-stats="true"
+            className="flex min-h-[18px] sm:h-[18px] flex-wrap sm:flex-nowrap items-center gap-x-3 sm:gap-x-4 gap-y-0.5 text-[11.5px] leading-[18px] overflow-hidden"
+          >
+            <div className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap">
+              <span className="text-[var(--text-muted)]">峰值</span>
+              <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
+                —
+              </span>
+            </div>
+            <span className="text-[var(--glass-border-strong)] select-none">·</span>
+            <div className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap">
+              <span className="text-[var(--text-muted)]">均值</span>
+              <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
+                —
+              </span>
+            </div>
+            <span className="text-[var(--glass-border-strong)] select-none">·</span>
+            <div className="inline-flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+              <span className="shrink-0 text-[var(--text-muted)]">额定阈值</span>
+              {activeMetric?.enabled === false ? (
+                <span
+                  data-threshold-summary="disabled"
+                  className="font-sans text-[11px] text-[var(--text-muted)]"
+                >
+                  已禁用告警
+                </span>
+              ) : thresholdRangeText ? (
+                <span
+                  data-threshold-summary="true"
+                  className="font-mono font-medium tabular-nums text-[var(--text-secondary)]"
+                >
+                  {thresholdRangeText}
+                </span>
+              ) : (
+                <span
+                  data-threshold-summary="unset"
+                  className="font-sans font-normal text-[var(--text-muted)]"
+                >
+                  未设阈值
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Restrained Monochrome Apple Single-Row Horizontally Scrollable Metric Tab Strip */}
       <div className="min-w-0 max-w-full">
         <div
           data-metric-tab-scroller="true"
-          className="no-scrollbar max-w-full overflow-x-auto"
+          className="no-scrollbar flex h-[32px] max-w-full items-center overflow-x-auto"
         >
           <div
             role="tablist"
@@ -1010,77 +1077,8 @@ export const TelemetryChart = memo(function TelemetryChart({
         </div>
       </div>
 
-      {/* Dynamic Extension Metric Threshold Overview Strip (Clickable Jump to Curve) */}
-      {configuredExtensionMetrics.length > 0 && (
-        <div
-          data-extension-metrics-strip="true"
-          className="flex flex-wrap items-center gap-2"
-        >
-          {configuredExtensionMetrics.map((ext) => {
-            const dec = clampPrecision(ext.precision);
-            const val = latestTabValueByKey.get(ext.metric_key);
-            const hasVal = typeof val === "number" && Number.isFinite(val);
-            const isEnabled = ext.enabled !== false;
-            const evalExt = isEnabled
-              ? evaluateMetricThresholds(val, ext.min_threshold, ext.max_threshold)
-              : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
-            const rangeText = formatThresholdRangeText(
-              ext.min_threshold,
-              ext.max_threshold,
-              ext.unit,
-              dec,
-            );
-            const selected = activeMetric?.metric_key === ext.metric_key;
-
-            return (
-              <button
-                key={ext.metric_key}
-                type="button"
-                data-extension-rule-pill={ext.metric_key}
-                data-exceeded={evalExt.exceeded ? "true" : "false"}
-                onClick={() => setActiveMetricKey(ext.metric_key)}
-                className={cn(
-                  "inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11.5px] transition-colors cursor-pointer",
-                  evalExt.exceeded
-                    ? ext.severity === "critical"
-                      ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]"
-                      : "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]"
-                    : selected
-                      ? "border-[var(--border-strong)] bg-[var(--surface-hover)] text-[var(--text)]"
-                      : "border-[var(--border)] bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
-                )}
-              >
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    !isEnabled
-                      ? "bg-[var(--text-muted)]"
-                      : evalExt.exceeded
-                        ? ext.severity === "critical"
-                          ? "bg-[var(--fault)]"
-                          : "bg-[var(--warn)]"
-                        : "bg-[var(--ok)]",
-                  )}
-                />
-                <span className="font-medium text-[var(--text-primary)]">
-                  {ext.display_name}
-                </span>
-                <span className="font-mono tabular-nums">
-                  {hasVal ? `${val.toFixed(dec)}${ext.unit ? ` ${ext.unit}` : ""}` : "—"}
-                </span>
-                {rangeText && (
-                  <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                    ({isEnabled ? rangeText : "已禁用"})
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       {/* Airy Unobstructed Recharts AreaChart Canvas (Adaptive zero-scroll height) */}
-      <div>
+      <div data-monitor-chart-slot="true">
         {loading ? (
           <Skeleton className="monitor-chart-canvas w-full rounded-2xl" />
         ) : chartData.length === 0 ? (
@@ -1259,6 +1257,75 @@ export const TelemetryChart = memo(function TelemetryChart({
           </div>
         )}
       </div>
+
+      {/* Dynamic Extension Metric Threshold Overview Strip (Single-row scroll below chart so chart Y never shifts) */}
+      {configuredExtensionMetrics.length > 0 && (
+        <div
+          data-extension-metrics-strip="true"
+          className="no-scrollbar flex flex-nowrap items-center gap-2 overflow-x-auto"
+        >
+          {configuredExtensionMetrics.map((ext) => {
+            const dec = clampPrecision(ext.precision);
+            const val = latestTabValueByKey.get(ext.metric_key);
+            const hasVal = typeof val === "number" && Number.isFinite(val);
+            const isEnabled = ext.enabled !== false;
+            const evalExt = isEnabled
+              ? evaluateMetricThresholds(val, ext.min_threshold, ext.max_threshold)
+              : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
+            const rangeText = formatThresholdRangeText(
+              ext.min_threshold,
+              ext.max_threshold,
+              ext.unit,
+              dec,
+            );
+            const selected = activeMetric?.metric_key === ext.metric_key;
+
+            return (
+              <button
+                key={ext.metric_key}
+                type="button"
+                data-extension-rule-pill={ext.metric_key}
+                data-exceeded={evalExt.exceeded ? "true" : "false"}
+                onClick={() => setActiveMetricKey(ext.metric_key)}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border px-2.5 py-1 text-left text-[11.5px] transition-colors cursor-pointer",
+                  evalExt.exceeded
+                    ? ext.severity === "critical"
+                      ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]"
+                      : "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]"
+                    : selected
+                      ? "border-[var(--border-strong)] bg-[var(--surface-hover)] text-[var(--text)]"
+                      : "border-[var(--border)] bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    !isEnabled
+                      ? "bg-[var(--text-muted)]"
+                      : evalExt.exceeded
+                        ? ext.severity === "critical"
+                          ? "bg-[var(--fault)]"
+                          : "bg-[var(--warn)]"
+                        : "bg-[var(--ok)]",
+                  )}
+                />
+                <span className="font-medium text-[var(--text-primary)]">
+                  {ext.display_name}
+                </span>
+                <span className="font-mono tabular-nums">
+                  {hasVal ? `${val.toFixed(dec)}${ext.unit ? ` ${ext.unit}` : ""}` : "—"}
+                </span>
+                {rangeText && (
+                  <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                    ({isEnabled ? rangeText : "已禁用"})
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 });
