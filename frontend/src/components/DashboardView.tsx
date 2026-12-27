@@ -24,7 +24,6 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
-  ShieldAlert,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -45,17 +44,17 @@ import {
   reconcileSelectedLineFilter,
   resolveMonitorTargetNavigation,
   type DeviceStatusFilter,
-  type MonitorDensity,
 } from "../lib/lineDeviceLayout";
 import {
   APPLE_EASE,
   APPLE_POPOVER_TRANSITION,
-  APPLE_SPRING,
 } from "../lib/motion";
 import {
   readEnumParam,
+  readMonitorDensityParam,
   readSafeLineParam,
   syncScopedUrlParams,
+  type MonitorViewMode,
 } from "../lib/urlState";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
@@ -208,13 +207,20 @@ interface MiniSparklineProps {
   threshold: number;
   status: DeviceStatus;
   theme: "dark" | "light";
+  width?: number;
+  height?: number;
 }
 
-const MiniSparkline = memo(function MiniSparkline({ points, threshold, status, theme }: MiniSparklineProps) {
-  const width = 76;
-  const height = 22;
+const MiniSparkline = memo(function MiniSparkline({
+  points,
+  threshold,
+  status,
+  theme,
+  width = 56,
+  height = 18,
+}: MiniSparklineProps) {
   const padX = 2.5;
-  const padY = 3;
+  const padY = 2.5;
 
   const vals = points
     .map((p) => p.temperature)
@@ -338,9 +344,10 @@ export function DashboardView({
       "all",
     ),
   );
-  const [density, setDensity] = useState<MonitorDensity>(() =>
-    readEnumParam<MonitorDensity>("density", ["standard", "compact"], "standard"),
+  const [viewMode, setViewMode] = useState<MonitorViewMode>(() =>
+    readMonitorDensityParam("table"),
   );
+  const [alertsExpanded, setAlertsExpanded] = useState<boolean>(false);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
@@ -461,6 +468,7 @@ export function DashboardView({
 
   useEffect(() => {
     closeMoreMenu(false);
+    setAlertsExpanded(false);
   }, [selectedDeviceId, closeMoreMenu]);
 
   useLayoutEffect(() => {
@@ -1013,9 +1021,9 @@ export function DashboardView({
     syncScopedUrlParams("monitor", {
       line: lineFilter === "all" ? null : lineFilter,
       status: statusFilter === "all" ? null : statusFilter,
-      density: density === "standard" ? null : density,
+      density: viewMode === "table" ? null : viewMode,
     });
-  }, [density, lineFilter, statusFilter]);
+  }, [lineFilter, statusFilter, viewMode]);
 
   // Resolve pending monitorTarget once devices arrive or when a new initialSelectSeq arrives
   useEffect(() => {
@@ -1070,29 +1078,6 @@ export function DashboardView({
     return devices.filter((d) => d.line_id === lineFilter);
   }, [devices, lineFilter]);
 
-  const statusCounts = useMemo(() => {
-    let alertCount = 0;
-    let onlineCount = 0;
-    let offlineCount = 0;
-    for (const dev of lineScopedDevices) {
-      if (dev.status === "offline") offlineCount += 1;
-      else onlineCount += 1;
-      if (
-        dev.status === "warning" ||
-        dev.status === "fault" ||
-        activeAlertDeviceIds.has(dev.device_id)
-      ) {
-        alertCount += 1;
-      }
-    }
-    return {
-      all: lineScopedDevices.length,
-      alert: alertCount,
-      online: onlineCount,
-      offline: offlineCount,
-    };
-  }, [activeAlertDeviceIds, lineScopedDevices]);
-
   const filteredDevices = useMemo(
     () =>
       filterDevices({
@@ -1118,10 +1103,10 @@ export function DashboardView({
     }
   }, [currentPage, paginatedDevices.page]);
 
-  // Keep visible page devices synced for bounded sparkline fetches
+  // Keep visible page devices synced for bounded sparkline fetches (table & cards both render live readings + sparklines)
   useEffect(() => {
     visibleDevicesRef.current = paginatedDevices.items;
-    if (density !== "standard" || paginatedDevices.items.length === 0) return;
+    if (paginatedDevices.items.length === 0) return;
     const missing = paginatedDevices.items.filter(
       (dev) =>
         dev.device_id !== selectedDeviceIdRef.current &&
@@ -1130,7 +1115,7 @@ export function DashboardView({
     if (missing.length > 0) {
       void fetchSparklinesForDevices(missing, undefined, selectedDeviceIdRef.current);
     }
-  }, [density, fetchSparklinesForDevices, paginatedDevices.items]);
+  }, [fetchSparklinesForDevices, paginatedDevices.items]);
 
   // Keep a valid device selected when filters narrow the list (without overriding pending monitorTarget)
   useEffect(() => {
@@ -1226,13 +1211,17 @@ export function DashboardView({
   }, [lineScopedDevices]);
 
   const topPendingApproval = pendingApprovalItems[0] ?? null;
+  const visibleDeviceAlerts = alertsExpanded
+    ? selectedDeviceAlerts
+    : selectedDeviceAlerts.slice(0, 3);
+  const hasMoreDeviceAlerts = selectedDeviceAlerts.length > 3;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       {errorBanner && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3.5 py-2 text-xs text-[var(--fault)]">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
               <strong className="font-mono">[{errorBanner.code}]</strong>{" "}
               {errorBanner.message}
@@ -1257,224 +1246,248 @@ export function DashboardView({
       )}
 
       {/* ================================================================
-          SECTION 1: SERIF HEADER + AT-A-GLANCE FLEET STATUS COUNTS
+          SECTION 1: SINGLE-ROW COMPACT STATUS & CONTROL STRIP (~44–52px)
          ================================================================ */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="space-y-1">
-            <h1 className="m-0 font-serif-display text-[28px] sm:text-[32px] leading-[1.18] text-[var(--text)]">
-              设备运行概览
-            </h1>
-            <p className="m-0 text-[13px] text-[var(--text-muted)]">
-              全厂产线实时遥测、健康评分与异常态势一屏掌握
-            </p>
-          </div>
+      <section
+        data-monitor-top-bar="true"
+        data-fleet-summary-strip="true"
+        className="flex flex-wrap items-center justify-between gap-2.5"
+      >
+        {/* Left: Serif Title + 4 Clickable Status Indicators (+ All Reset) */}
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-2.5">
+          <h1 className="m-0 shrink-0 font-serif-display text-[20px] sm:text-[22px] leading-none text-[var(--text)]">
+            设备监控
+          </h1>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <span
+            aria-hidden="true"
+            className="hidden sm:inline-block h-4 w-px shrink-0 bg-[var(--border)]"
+          />
+
+          <div
+            role="tablist"
+            aria-label="设备状态筛选"
+            data-monitor-status-filter="true"
+            className="inline-flex flex-wrap items-center gap-1"
+          >
             <button
               type="button"
-              role="switch"
-              aria-checked={liveEnabled}
-              aria-label={liveEnabled ? "暂停实时遥测刷新" : "恢复实时遥测刷新"}
-              title={
-                liveEnabled
-                  ? "每 2.5 秒静默刷新，点击定格当前画面"
-                  : "已暂停实时流，点击恢复自动刷新"
-              }
-              data-live-toggle="true"
-              onClick={() => setLiveEnabled((v) => !v)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+              role="tab"
+              aria-selected={statusFilter === "all"}
+              data-monitor-status-tab="all"
+              onClick={() => {
+                setStatusFilter("all");
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                statusFilter === "all"
+                  ? "border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] shadow-[0_1px_2px_rgba(45,36,24,0.05)]"
+                  : "border-transparent bg-transparent text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]",
+              )}
             >
+              <span>全部</span>
+              <span className="font-mono text-[12px] tabular-nums">
+                {fleetSummary.total}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === "alert"}
+              data-monitor-status-tab="alert"
+              data-summary-fault-count="true"
+              onClick={() => {
+                setStatusFilter((prev) => (prev === "alert" ? "all" : "alert"));
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                statusFilter === "alert"
+                  ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--text)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
+              )}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--fault)]" />
+              <span>故障</span>
               <span
                 className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  liveEnabled ? "bg-[var(--ok)]" : "bg-[var(--text-muted)]",
+                  "font-mono text-[12.5px] font-medium tabular-nums",
+                  fleetSummary.faultCount > 0
+                    ? "text-[var(--fault)]"
+                    : "text-[var(--text-muted)]",
                 )}
-              />
-              <span>{liveEnabled ? "实时同步" : "已暂停"}</span>
+              >
+                {fleetSummary.faultCount}
+              </span>
             </button>
 
             <button
               type="button"
-              aria-label="刷新设备列表"
-              onClick={() => void fetchOverview(true)}
-              disabled={manualRefreshing}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+              role="tab"
+              aria-selected={statusFilter === "alert"}
+              data-summary-warn-count="true"
+              onClick={() => {
+                setStatusFilter((prev) => (prev === "alert" ? "all" : "alert"));
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                statusFilter === "alert"
+                  ? "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--text)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
+              )}
             >
-              <RefreshCw className={cn("h-3.5 w-3.5", manualRefreshing && "animate-spin")} />
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]" />
+              <span>预警</span>
+              <span
+                className={cn(
+                  "font-mono text-[12.5px] font-medium tabular-nums",
+                  fleetSummary.warningCount > 0
+                    ? "text-[var(--warn)]"
+                    : "text-[var(--text-muted)]",
+                )}
+              >
+                {fleetSummary.warningCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === "online"}
+              data-monitor-status-tab="online"
+              data-summary-online-count="true"
+              onClick={() => {
+                setStatusFilter((prev) => (prev === "online" ? "all" : "online"));
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                statusFilter === "online"
+                  ? "border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--text)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
+              )}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ok)]" />
+              <span>在线</span>
+              <span className="font-mono text-[12.5px] font-medium tabular-nums text-[var(--ok)]">
+                {fleetSummary.onlineCount}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === "offline"}
+              data-monitor-status-tab="offline"
+              data-summary-offline-count="true"
+              onClick={() => {
+                setStatusFilter((prev) => (prev === "offline" ? "all" : "offline"));
+                setCurrentPage(1);
+              }}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                statusFilter === "offline"
+                  ? "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
+              )}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]" />
+              <span>离线</span>
+              <span
+                data-monitor-offline-count="true"
+                className="font-mono text-[12.5px] font-medium tabular-nums text-[var(--text-muted)]"
+              >
+                {fleetSummary.offlineCount}
+              </span>
             </button>
           </div>
         </div>
 
-        {/* Quiet 4-Column Glanceable Fleet Status Strip (Fault / Warning / Online / Offline) */}
-        <div
-          data-fleet-summary-strip="true"
-          className="claude-card grid grid-cols-2 sm:grid-cols-4 gap-[1px] bg-[var(--border)] overflow-hidden"
-        >
-          <button
-            type="button"
-            data-summary-fault-count="true"
-            onClick={() => {
-              setStatusFilter("alert");
-              setCurrentPage(1);
-            }}
-            className="flex flex-col items-start gap-1 sm:gap-1.5 bg-[var(--surface)] px-4 py-3 sm:px-5 sm:py-4 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/60"
-          >
-            <span className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--fault)]" />
-              <span>故障设备</span>
-            </span>
-            <span
-              className={cn(
-                "font-serif-display text-[26px] sm:text-[30px] leading-none tabular-nums",
-                fleetSummary.faultCount > 0 ? "text-[var(--fault)]" : "text-[var(--text-muted)]",
-              )}
+        {/* Right: Sole Dark Emphasis Approval Capsule (when pending > 0) + Live Sync & Refresh */}
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {pendingApprovalCount > 0 && (
+            <div
+              data-dashboard-approval-anchor="true"
+              className="inline-flex h-8.5 items-center gap-2 rounded-full border border-[var(--card-dark-border)] bg-[var(--surface-dark)] pl-3 pr-1 text-[12px] text-[var(--card-dark-text)] shadow-[var(--shadow-card)]"
             >
-              {fleetSummary.faultCount}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              {fleetSummary.faultCount > 0 ? "需立即排查处理" : "当前无严重故障"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-summary-warn-count="true"
-            onClick={() => {
-              setStatusFilter("alert");
-              setCurrentPage(1);
-            }}
-            className="flex flex-col items-start gap-1 sm:gap-1.5 bg-[var(--surface)] px-4 py-3 sm:px-5 sm:py-4 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/60"
-          >
-            <span className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--warn)]" />
-              <span>预警设备</span>
-            </span>
-            <span
-              className={cn(
-                "font-serif-display text-[26px] sm:text-[30px] leading-none tabular-nums",
-                fleetSummary.warningCount > 0 ? "text-[var(--warn)]" : "text-[var(--text-muted)]",
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
+              <span className="whitespace-nowrap">
+                待审批{" "}
+                <span className="font-mono font-medium tabular-nums">
+                  {pendingApprovalCount}
+                </span>
+              </span>
+              {topPendingApproval && (
+                <span className="hidden xl:inline max-w-[136px] truncate text-[11.5px] text-[var(--card-dark-muted)]">
+                  · {topPendingApproval.target_id}
+                </span>
               )}
-            >
-              {fleetSummary.warningCount}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              {fleetSummary.warningCount > 0 ? "接近或超出阈值" : "指标运行平稳"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-summary-online-count="true"
-            onClick={() => {
-              setStatusFilter("online");
-              setCurrentPage(1);
-            }}
-            className="flex flex-col items-start gap-1 sm:gap-1.5 bg-[var(--surface)] px-4 py-3 sm:px-5 sm:py-4 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/60"
-          >
-            <span className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--ok)]" />
-              <span>在线运行</span>
-            </span>
-            <span className="font-serif-display text-[26px] sm:text-[30px] leading-none tabular-nums text-[var(--ok)]">
-              {fleetSummary.onlineCount}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)] tabular-nums">
-              共 {fleetSummary.total} 台受控设备
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-summary-offline-count="true"
-            onClick={() => {
-              setStatusFilter("offline");
-              setCurrentPage(1);
-            }}
-            className="flex flex-col items-start gap-1 sm:gap-1.5 bg-[var(--surface)] px-4 py-3 sm:px-5 sm:py-4 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]/60"
-          >
-            <span className="inline-flex items-center gap-1.5 text-[13px] text-[var(--text-muted)]">
-              <span className="h-2 w-2 rounded-full bg-[var(--text-muted)]" />
-              <span>离线设备</span>
-            </span>
-            <span className="font-serif-display text-[26px] sm:text-[30px] leading-none tabular-nums text-[var(--text-muted)]">
-              {fleetSummary.offlineCount}
-            </span>
-            <span className="text-[12px] text-[var(--text-muted)]">
-              {fleetSummary.offlineCount > 0 ? "通信中断待复检" : "通信链路正常"}
-            </span>
-          </button>
-        </div>
-      </section>
-
-      {/* ================================================================
-          SECTION 2: SOLE DARK EMPHASIS APPROVAL CARD (ONLY WHEN PENDING > 0)
-         ================================================================ */}
-      {pendingApprovalCount > 0 && (
-        <section
-          data-dashboard-approval-anchor="true"
-          className="claude-approval-card px-5 py-5 sm:px-6"
-        >
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0 space-y-1.5">
-              <div className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--card-dark-muted)]">
-                <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
-                <span>待人工审批 · HITL 安全护栏</span>
-              </div>
-              <h2 className="m-0 font-serif-display text-[20px] sm:text-[22px] leading-snug text-[var(--card-dark-text)]">
-                有 <span className="tabular-nums">{pendingApprovalCount}</span> 项受控写操作等待您的确认
-              </h2>
-              <p className="m-0 line-clamp-1 text-[13px] text-[var(--card-dark-muted)]">
-                {topPendingApproval
-                  ? `${topPendingApproval.target_id} · ${topPendingApproval.summary}`
-                  : "多智能体已暂停高风险设备状态变更或工单下发，等待人工复核授权。"}
-              </p>
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center gap-2.5">
               {onJumpToApprovals && (
                 <button
                   type="button"
                   data-dashboard-go-approvals="true"
                   onClick={onJumpToApprovals}
-                  className="claude-btn-primary h-9 px-5 text-[13px]"
+                  className="claude-btn-primary h-6.5 px-2.5 text-[11.5px]"
                 >
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                  <span>前往审批处理</span>
-                </button>
-              )}
-              {topPendingApproval &&
-              devices.some((d) => d.device_id === topPendingApproval.target_id) ? (
-                <button
-                  type="button"
-                  onClick={() => navigateToMonitorDevice(topPendingApproval.target_id)}
-                  className="claude-btn-dark-outline h-9 px-4 text-[13px]"
-                >
-                  <span>定位关联设备</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStatusFilter("alert");
-                    setCurrentPage(1);
-                  }}
-                  className="claude-btn-dark-outline h-9 px-4 text-[13px]"
-                >
-                  <span>筛选异常设备</span>
+                  <span>前往审批</span>
+                  <ArrowRight className="h-3 w-3" />
                 </button>
               )}
             </div>
-          </div>
-        </section>
-      )}
+          )}
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={liveEnabled}
+            aria-label={liveEnabled ? "暂停实时遥测刷新" : "恢复实时遥测刷新"}
+            title={
+              liveEnabled
+                ? "每 2.5 秒静默刷新，点击定格当前画面"
+                : "已暂停实时流，点击恢复自动刷新"
+            }
+            data-live-toggle="true"
+            onClick={() => setLiveEnabled((v) => !v)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+          >
+            <span
+              className={cn(
+                "h-1.5 w-1.5 rounded-full",
+                liveEnabled ? "bg-[var(--ok)]" : "bg-[var(--text-muted)]",
+              )}
+            />
+            <span>{liveEnabled ? "实时同步" : "已暂停"}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="刷新设备列表"
+            onClick={() => void fetchOverview(true)}
+            disabled={manualRefreshing}
+            className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", manualRefreshing && "animate-spin")} />
+          </button>
+        </div>
+      </section>
 
       {/* ================================================================
-          SECTION 3: FILTER TOOLBAR + DEVICE CARDS GRID (OR COMPACT TABLE)
+          SECTION 2: ONE-SCREEN SIDE-BY-SIDE WORKSPACE (TABLE LEFT | CHART + ALERTS RIGHT)
          ================================================================ */}
-      <section className="space-y-4">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,47fr)_minmax(0,53fr)] lg:items-stretch">
+        {/* LEFT PANE: Table-First Device Monitoring Overview */}
+        <div
+          data-monitor-table-pane="true"
+          className="claude-card flex min-w-0 flex-col overflow-hidden"
+        >
+          {/* Compact Left Pane Toolbar: Line Selector + Search + Table/Cards Switch */}
+          <div
+            data-monitor-filter-toolbar="true"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5"
+          >
             <div data-monitor-line-bar="true" className="min-w-0 max-w-full">
               <SmartLineSelector
                 lines={lineSummaries}
@@ -1492,189 +1505,125 @@ export function DashboardView({
               />
             </div>
 
-            <div
-              role="tablist"
-              aria-label="设备状态筛选"
-              data-monitor-status-filter="true"
-              className="inline-flex items-center gap-0.5 rounded-full bg-[var(--glass-pill-bg)] p-0.5"
-            >
-              {(
-                [
-                  { id: "all", label: "全部", count: statusCounts.all },
-                  { id: "alert", label: "告警", count: statusCounts.alert },
-                  { id: "online", label: "在线", count: statusCounts.online },
-                  { id: "offline", label: "离线", count: statusCounts.offline },
-                ] as const
-              ).map((opt) => {
-                const active = statusFilter === opt.id;
-                return (
+            <div className="flex w-full sm:w-auto min-w-0 items-center justify-between sm:justify-end gap-1.5">
+              <div className="relative min-w-[120px] flex-1 sm:w-[152px] xl:w-[172px] sm:flex-none">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  placeholder="搜索设备 / ID…"
+                  aria-label="搜索监控设备"
+                  data-monitor-device-search="true"
+                  className="h-7 w-full rounded-full border border-[var(--border)] bg-[var(--surface-subtle)]/55 pl-7 pr-6 text-[11.5px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:bg-[var(--surface)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+                />
+                {searchQuery && (
                   <button
-                    key={opt.id}
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-monitor-status-tab={opt.id}
+                    aria-label="清空设备搜索"
+                    data-monitor-search-clear="true"
                     onClick={() => {
-                      setStatusFilter(opt.id);
+                      setSearchQuery("");
                       setCurrentPage(1);
                     }}
-                    className={cn(
-                      "relative inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                      active
-                        ? "text-[var(--text)]"
-                        : "text-[var(--text-muted)] hover:text-[var(--text)]",
-                    )}
+                    className="absolute right-2 top-1.5 flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="monitor-status-filter-pill"
-                        transition={APPLE_SPRING}
-                        aria-hidden="true"
-                        className="liquid-pill-active pointer-events-none absolute inset-0 rounded-full"
-                      />
-                    )}
-                    <span className="relative z-10">{opt.label}</span>
-                    {opt.id === "alert" && opt.count > 0 && (
-                      <span className="relative z-10 font-mono text-[11px] tabular-nums text-[var(--warn)]">
-                        {opt.count}
-                      </span>
-                    )}
-                    {opt.id === "offline" && opt.count > 0 && (
-                      <span
-                        data-monitor-offline-count="true"
-                        className="relative z-10 font-mono text-[11px] tabular-nums text-[var(--text-muted)]"
-                      >
-                        {opt.count}
-                      </span>
-                    )}
+                    <X className="h-3 w-3" />
                   </button>
-                );
-              })}
+                )}
+              </div>
+
+              <div
+                role="group"
+                aria-label="设备列表视图切换"
+                data-monitor-density-toggle="true"
+                data-density={viewMode}
+                className="inline-flex shrink-0 items-center rounded-full bg-[var(--glass-pill-bg)] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={viewMode === "table"}
+                  title="表格视图（默认）"
+                  data-monitor-density-btn="table"
+                  onClick={() => setViewMode("table")}
+                  className={cn(
+                    "inline-flex h-6.5 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                    viewMode === "table"
+                      ? "liquid-pill-active text-[var(--text)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text)]",
+                  )}
+                >
+                  <List className="h-3 w-3" />
+                  <span>表格</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={viewMode === "cards"}
+                  title="卡片视图"
+                  data-monitor-density-btn="cards"
+                  onClick={() => setViewMode("cards")}
+                  className={cn(
+                    "inline-flex h-6.5 items-center gap-1 rounded-full px-2 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                    viewMode === "cards"
+                      ? "liquid-pill-active text-[var(--text)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text)]",
+                  )}
+                >
+                  <LayoutGrid className="h-3 w-3" />
+                  <span>卡片</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div
-            data-monitor-filter-toolbar="true"
-            className="flex flex-wrap items-center gap-2"
-          >
-            <div className="relative min-w-0 flex-1 sm:w-[220px] sm:flex-none">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setCurrentPage(1);
-                }}
-                placeholder="搜索设备名 / ID / 产线…"
-                aria-label="搜索监控设备"
-                data-monitor-device-search="true"
-                className="h-8 w-full rounded-full border border-[var(--border)] bg-[var(--surface)] pl-8 pr-7 text-xs text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  aria-label="清空设备搜索"
-                  data-monitor-search-clear="true"
-                  onClick={() => {
-                    setSearchQuery("");
-                    setCurrentPage(1);
-                  }}
-                  className="absolute right-2.5 top-2 flex h-4 w-4 items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-
-            <div
-              role="group"
-              aria-label="设备列表视图密度"
-              data-monitor-density-toggle="true"
-              data-density={density}
-              className="inline-flex shrink-0 items-center rounded-full bg-[var(--glass-pill-bg)] p-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={density === "standard"}
-                title="标准卡片视图"
-                data-monitor-density-btn="standard"
-                onClick={() => setDensity("standard")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                  density === "standard"
-                    ? "liquid-pill-active text-[var(--text)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]",
-                )}
+          {/* Device Table / Cards Body (bounded vertical scroll when > 8 devices so page stays zero-scroll) */}
+          <div className="min-h-0 flex-1 overflow-x-auto lg:max-h-[calc(100vh-215px)] lg:overflow-y-auto">
+            {loadingDevices && devices.length === 0 ? (
+              <div className="space-y-2 p-3.5">
+                {[0, 1, 2, 3, 4, 5].map((i) => (
+                  <Skeleton key={i} className="h-[46px] rounded-xl" />
+                ))}
+              </div>
+            ) : filteredDevices.length === 0 ? (
+              <div
+                data-monitor-empty-list="true"
+                className="flex min-h-[240px] flex-col items-center justify-center gap-2.5 px-4 py-8 text-center text-[13px] text-[var(--text-muted)]"
               >
-                <LayoutGrid className="h-3 w-3" />
-                <span>标准</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={density === "compact"}
-                title="紧凑列表视图"
-                data-monitor-density-btn="compact"
-                onClick={() => setDensity("compact")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                  density === "compact"
-                    ? "liquid-pill-active text-[var(--text)]"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)]",
+                <div>当前筛选条件下暂无匹配设备。</div>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    data-monitor-reset-filters="true"
+                    onClick={() => {
+                      setLineFilter("all");
+                      setSearchQuery("");
+                      setStatusFilter("all");
+                      setCurrentPage(1);
+                    }}
+                    className="claude-btn-secondary h-7.5 px-3 text-xs"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>清除全部筛选</span>
+                  </button>
                 )}
+              </div>
+            ) : viewMode === "table" ? (
+              <table
+                data-monitor-device-list="true"
+                data-monitor-device-table="true"
+                data-density={viewMode}
+                className="claude-table-monitor"
               >
-                <List className="h-3 w-3" />
-                <span>紧凑</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Device Cards Grid / Compact Table */}
-        <div>
-          {loadingDevices && devices.length === 0 ? (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {[0, 1, 2, 3, 4, 5].map((i) => (
-                <Skeleton key={i} className="h-[132px] rounded-[16px]" />
-              ))}
-            </div>
-          ) : filteredDevices.length === 0 ? (
-            <div
-              data-monitor-empty-list="true"
-              className="claude-card space-y-2.5 py-10 text-center text-[13px] text-[var(--text-muted)]"
-            >
-              <div>当前筛选条件下暂无匹配设备。</div>
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  data-monitor-reset-filters="true"
-                  onClick={() => {
-                    setLineFilter("all");
-                    setSearchQuery("");
-                    setStatusFilter("all");
-                    setCurrentPage(1);
-                  }}
-                  className="claude-btn-secondary h-8 px-3.5 text-xs"
-                >
-                  <X className="h-3 w-3" />
-                  <span>清除全部筛选</span>
-                </button>
-              )}
-            </div>
-          ) : density === "compact" ? (
-            <div
-              data-monitor-device-list="true"
-              data-density={density}
-              className="claude-card overflow-x-auto"
-            >
-              <table className="claude-table">
-                <thead>
+                <thead className="sticky top-0 z-10">
                   <tr>
-                    <th>设备名称</th>
-                    <th>状态说明</th>
-                    <th className="hidden sm:table-cell">产线</th>
-                    <th className="hidden md:table-cell">实时遥测</th>
-                    <th className="text-right">健康分</th>
+                    <th className="text-left">设备</th>
+                    <th className="text-right">温度</th>
+                    <th className="hidden sm:table-cell text-right">振动 mm/s</th>
+                    <th className="hidden sm:table-cell text-right">电流</th>
+                    <th className="text-right">健康 / 走势</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1687,17 +1636,27 @@ export function DashboardView({
                     const latestPoint =
                       sparkPoints.length > 0 ? sparkPoints[sparkPoints.length - 1] : null;
                     const topDevAlert = getOwn(activeAlertByDevice, dev.device_id);
-                    const statusLine = topDevAlert
-                      ? formatAlertCategory(topDevAlert.category)
-                      : st.desc;
+                    const tempExceeded =
+                      latestPoint !== null &&
+                      Number.isFinite(latestPoint.temperature) &&
+                      latestPoint.temperature > dev.temp_threshold;
+                    const vibExceeded =
+                      latestPoint !== null &&
+                      Number.isFinite(latestPoint.vibration) &&
+                      latestPoint.vibration > dev.vibration_threshold;
+                    const curExceeded =
+                      latestPoint !== null &&
+                      Number.isFinite(latestPoint.current) &&
+                      latestPoint.current > dev.current_threshold;
 
                     return (
                       <tr
                         key={dev.device_id}
                         role="button"
                         tabIndex={0}
+                        aria-pressed={isSelected}
                         data-monitor-device-item={dev.device_id}
-                        data-monitor-row-density="compact"
+                        data-monitor-row-density="table"
                         data-selected={isSelected ? "true" : undefined}
                         onClick={() => setSelectedDeviceId(dev.device_id)}
                         onKeyDown={(e) => {
@@ -1707,495 +1666,626 @@ export function DashboardView({
                           }
                         }}
                         className={cn(
-                          "transition-colors cursor-pointer",
+                          "transition-colors cursor-pointer focus-visible:outline-none focus-visible:bg-[var(--accent-soft)]",
                           isSelected
                             ? "bg-[var(--accent-soft)]"
                             : "hover:bg-[var(--surface-hover)]",
                         )}
                       >
-                        <td>
-                          <div className="flex items-center gap-2.5">
+                        <td
+                          className={cn(
+                            "max-w-[170px] sm:max-w-[205px]",
+                            isSelected && "shadow-[inset_3px_0_0_var(--accent)]",
+                          )}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
                             <span
                               title={st.label}
                               className={cn("h-2 w-2 shrink-0 rounded-full", st.dot)}
                             />
-                            <div className="min-w-0">
-                              <div className="truncate font-medium text-[var(--text)]">
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] font-medium leading-tight text-[var(--text)]">
                                 {dev.name}
                               </div>
-                              <div className="font-mono text-[11px] text-[var(--text-muted)]">
-                                {dev.device_id}
+                              <div className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10.5px] leading-tight text-[var(--text-muted)]">
+                                <span className="shrink-0">{dev.device_id}</span>
+                                <span className="opacity-45">·</span>
+                                <span className="shrink-0">{dev.line_id}</span>
+                                {topDevAlert && (
+                                  <span
+                                    className={cn(
+                                      "truncate font-sans font-medium",
+                                      topDevAlert.severity === "critical"
+                                        ? "text-[var(--fault)]"
+                                        : "text-[var(--warn)]",
+                                    )}
+                                  >
+                                    · {formatAlertCategory(topDevAlert.category)}
+                                  </span>
+                                )}
                               </div>
                             </div>
                           </div>
                         </td>
-                        <td className="text-[13px] text-[var(--text-muted)]">{statusLine}</td>
-                        <td className="hidden sm:table-cell font-mono text-[12px] text-[var(--text-muted)]">
-                          {dev.line_id}
+
+                        <td
+                          className={cn(
+                            "whitespace-nowrap text-right font-mono text-[12px] tabular-nums",
+                            tempExceeded
+                              ? "font-medium text-[var(--fault)]"
+                              : "text-[var(--text)]",
+                          )}
+                        >
+                          {latestPoint ? `${latestPoint.temperature.toFixed(1)}°C` : "—"}
                         </td>
-                        <td className="hidden md:table-cell font-mono text-[12px] tabular-nums text-[var(--text-muted)]">
-                          {latestPoint
-                            ? `${latestPoint.temperature.toFixed(1)}°C · ${latestPoint.vibration.toFixed(1)}mm/s · ${latestPoint.current.toFixed(1)}A`
-                            : "等待上报"}
+
+                        <td
+                          className={cn(
+                            "hidden sm:table-cell whitespace-nowrap text-right font-mono text-[12px] tabular-nums",
+                            vibExceeded
+                              ? "font-medium text-[var(--fault)]"
+                              : "text-[var(--text-secondary)]",
+                          )}
+                        >
+                          {latestPoint ? latestPoint.vibration.toFixed(1) : "—"}
                         </td>
-                        <td className="text-right">
-                          <span
-                            className={cn(
-                              "font-mono text-[14px] font-medium tabular-nums",
-                              scoreClass,
-                            )}
-                          >
-                            {score !== null && Number.isFinite(score)
-                              ? score.toFixed(1)
-                              : "—"}
-                          </span>
+
+                        <td
+                          className={cn(
+                            "hidden sm:table-cell whitespace-nowrap text-right font-mono text-[12px] tabular-nums",
+                            curExceeded
+                              ? "font-medium text-[var(--fault)]"
+                              : "text-[var(--text-secondary)]",
+                          )}
+                        >
+                          {latestPoint ? `${latestPoint.current.toFixed(1)}A` : "—"}
+                        </td>
+
+                        <td className="whitespace-nowrap text-right">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <span
+                              className={cn(
+                                "w-[30px] text-right font-mono text-[13px] font-medium tabular-nums",
+                                scoreClass,
+                              )}
+                            >
+                              {score !== null && Number.isFinite(score)
+                                ? score.toFixed(0)
+                                : "—"}
+                            </span>
+                            <span className="hidden sm:inline-flex items-center">
+                              <MiniSparkline
+                                points={sparkPoints}
+                                threshold={dev.temp_threshold}
+                                status={dev.status}
+                                theme={theme}
+                                width={54}
+                                height={18}
+                              />
+                            </span>
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+            ) : (
+              <div
+                data-monitor-device-list="true"
+                data-density={viewMode}
+                className="grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2"
+              >
+                {paginatedDevices.items.map((dev) => {
+                  const isSelected = dev.device_id === selectedDeviceId;
+                  const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
+                  const score = dev.latest_health_score;
+                  const scoreClass = getHealthScoreColorClass(dev.status, score);
+                  const sparkPoints = getOwn(sparklinesByDevice, dev.device_id) ?? [];
+                  const latestPoint =
+                    sparkPoints.length > 0 ? sparkPoints[sparkPoints.length - 1] : null;
+                  const topDevAlert = getOwn(activeAlertByDevice, dev.device_id);
+                  const devAlertCount = getOwn(activeAlertCountByDevice, dev.device_id) ?? 0;
+
+                  const statusSummary = topDevAlert
+                    ? `${st.label} · ${formatAlertCategory(topDevAlert.category)}`
+                    : `${st.label} · ${dev.line_id}`;
+
+                  return (
+                    <div
+                      key={dev.device_id}
+                      role="button"
+                      tabIndex={0}
+                      data-monitor-device-item={dev.device_id}
+                      data-monitor-row-density="cards"
+                      data-selected={isSelected ? "true" : undefined}
+                      onClick={() => setSelectedDeviceId(dev.device_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedDeviceId(dev.device_id);
+                        }
+                      }}
+                      className={cn(
+                        "flex flex-col justify-between rounded-[12px] border bg-[var(--surface)] p-3 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                        isSelected
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)]/50"
+                          : "border-[var(--border)] hover:border-[var(--border-strong)]",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              title={st.label}
+                              className={cn("h-2 w-2 shrink-0 rounded-full", st.dot)}
+                            />
+                            <h3 className="m-0 truncate text-[13.5px] font-semibold leading-snug text-[var(--text)]">
+                              {dev.name}
+                            </h3>
+                          </div>
+                          <p className="m-0 truncate text-[11.5px] text-[var(--text-muted)]">
+                            {statusSummary}
+                          </p>
+                        </div>
+
+                        <div className="shrink-0 text-right">
+                          <div
+                            className={cn(
+                              "font-mono text-[20px] font-medium leading-none tabular-nums",
+                              scoreClass,
+                            )}
+                          >
+                            {score !== null && Number.isFinite(score) ? (
+                              <NumberTicker
+                                value={score}
+                                decimals={0}
+                                resetKey={dev.device_id}
+                              />
+                            ) : (
+                              "—"
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+                            {devAlertCount > 0 ? `${devAlertCount} 项告警` : "健康分"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-2">
+                        <div className="min-w-0 truncate font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                          {latestPoint ? (
+                            <span>
+                              {latestPoint.temperature.toFixed(1)}°C ·{" "}
+                              {latestPoint.vibration.toFixed(1)} ·{" "}
+                              {latestPoint.current.toFixed(1)}A
+                            </span>
+                          ) : (
+                            <span>{dev.device_id}</span>
+                          )}
+                        </div>
+
+                        <MiniSparkline
+                          points={sparkPoints}
+                          threshold={dev.temp_threshold}
+                          status={dev.status}
+                          theme={theme}
+                          width={56}
+                          height={18}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Left Pane Subtle Footer: Summary / Reset Filters / Pagination (> 12 devices) */}
+          <div className="mt-auto flex items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-[11.5px] text-[var(--text-muted)]">
+            <span className="font-mono tabular-nums">
+              {paginatedDevices.hasPagination
+                ? `${paginatedDevices.startIndex + 1}–${paginatedDevices.endIndex} / ${paginatedDevices.totalItems} · 第 ${paginatedDevices.page}/${paginatedDevices.totalPages} 页`
+                : `共 ${filteredDevices.length} 台设备`}
+            </span>
+
+            <div className="flex items-center gap-2">
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLineFilter("all");
+                    setSearchQuery("");
+                    setStatusFilter("all");
+                    setCurrentPage(1);
+                  }}
+                  className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                >
+                  重置筛选
+                </button>
+              )}
+
+              {paginatedDevices.hasPagination ? (
+                <div
+                  data-monitor-pagination="true"
+                  className="flex items-center gap-1"
+                >
+                  <button
+                    type="button"
+                    aria-label="上一页设备"
+                    data-monitor-page-prev="true"
+                    disabled={paginatedDevices.page <= 1}
+                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="下一页设备"
+                    data-monitor-page-next="true"
+                    disabled={paginatedDevices.page >= paginatedDevices.totalPages}
+                    onClick={() =>
+                      setCurrentPage((p) =>
+                        Math.min(paginatedDevices.totalPages, p + 1),
+                      )
+                    }
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                !hasActiveFilters && (
+                  <span className="hidden sm:inline text-[11px] text-[var(--text-muted)]/85">
+                    点击行联动右侧遥测与告警
+                  </span>
+                )
+              )}
             </div>
-          ) : (
-            <div
-              data-monitor-device-list="true"
-              data-density={density}
-              className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+          </div>
+        </div>
+
+        {/* RIGHT PANE: Selected Device Detail + Real-Time Telemetry Chart + Active Alerts */}
+        <div data-monitor-detail-pane="true" className="min-w-0 flex flex-col">
+          {selectedDevice ? (
+            <AppleSurface
+              spotlight={false}
+              data-monitor-stage-card="true"
+              className="claude-card relative flex flex-1 flex-col overflow-hidden p-4 space-y-3"
             >
-              {paginatedDevices.items.map((dev) => {
-                const isSelected = dev.device_id === selectedDeviceId;
-                const st = getOwn(STATUS_DOT, dev.status) ?? STATUS_DOT.running;
-                const score = dev.latest_health_score;
-                const scoreClass = getHealthScoreColorClass(dev.status, score);
-                const sparkPoints = getOwn(sparklinesByDevice, dev.device_id) ?? [];
-                const latestPoint =
-                  sparkPoints.length > 0 ? sparkPoints[sparkPoints.length - 1] : null;
-                const topDevAlert = getOwn(activeAlertByDevice, dev.device_id);
-                const devAlertCount = getOwn(activeAlertCountByDevice, dev.device_id) ?? 0;
+              {/* Compact Editorial Device Header */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] pb-2.5">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                    <span
+                      className={cn("h-2 w-2 rounded-full", selectedStatus.dot)}
+                    />
+                    <span className={cn("font-medium", selectedStatus.text)}>
+                      {selectedStatus.label}
+                    </span>
+                    <span className="opacity-45">·</span>
+                    <span className="font-mono">{selectedDevice.line_id}</span>
+                    <span className="opacity-45">·</span>
+                    <span className="font-mono">{selectedDevice.device_id}</span>
+                    <span className="opacity-45">·</span>
+                    <span className="font-mono uppercase">
+                      {selectedDevice.protocol === "http_pull"
+                        ? "HTTP PULL"
+                        : selectedDevice.protocol === "http"
+                          ? "HTTP PUSH"
+                          : "MQTT"}
+                    </span>
+                    {!selectedDevice.simulator_enabled && (
+                      <>
+                        <span className="opacity-45">·</span>
+                        <span>外部接入</span>
+                      </>
+                    )}
+                  </div>
+                  <h2 className="m-0 truncate font-serif-display text-[19px] sm:text-[21px] leading-snug text-[var(--text)]">
+                    {selectedDevice.name}
+                  </h2>
+                </div>
 
-                const statusSummary = topDevAlert
-                  ? `${st.label} · ${formatAlertCategory(topDevAlert.category)}`
-                  : `${st.label} · ${st.desc}`;
+                <div className="flex flex-col items-end gap-1 shrink-0">
+                  <div className="flex items-center gap-1.5">
+                    <RippleButton
+                      variant="apple"
+                      size="sm"
+                      disabled={!canDiagnose}
+                      data-monitor-diagnose-btn="true"
+                      title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
+                      onClick={() => {
+                        if (!canDiagnose) return;
+                        onJumpToCollaborate(
+                          selectedDevice.device_id,
+                          `${selectedDevice.device_id}（${selectedDevice.name}）实时状态与遥测异常排查，请检索 SOP 规程并给出处置或工单建议`,
+                        );
+                      }}
+                    >
+                      <span>诊断此设备</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </RippleButton>
 
-                return (
+                    <button
+                      ref={moreTriggerRef}
+                      type="button"
+                      aria-label="更多设备操作"
+                      aria-haspopup="menu"
+                      aria-expanded={moreMenuOpen}
+                      aria-controls={moreMenuOpen ? moreMenuId : undefined}
+                      data-monitor-more-btn="true"
+                      onClick={() => {
+                        if (moreMenuOpen) {
+                          closeMoreMenu(false);
+                        } else {
+                          const rect = moreTriggerRef.current?.getBoundingClientRect();
+                          if (rect && !isTriggerOutsideViewport(rect)) {
+                            setMoreMenuCoords(
+                              computeFloatingCoords({
+                                triggerRect: rect,
+                                menuWidth: 236,
+                                menuHeight: 168,
+                                align: "right",
+                                gap: 8,
+                                viewportPadding: 12,
+                                maxMenuHeight: 280,
+                                minMenuWidth: 224,
+                              }),
+                            );
+                          }
+                          setMoreMenuOpen(true);
+                        }
+                      }}
+                      className={cn(
+                        "relative flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                        moreMenuOpen && "border-[var(--border-strong)] text-[var(--text)]",
+                      )}
+                    >
+                      <MoreHorizontal className="h-4 w-4" />
+                      {otherDeviceAlerts.length > 0 && !otherAlertsOpen && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--fault)]"
+                        />
+                      )}
+                    </button>
+                  </div>
+
+                  {!canDiagnose && (
+                    <span
+                      data-monitor-viewer-hint="true"
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]"
+                    >
+                      <Lock className="h-3 w-3 shrink-0" />
+                      <span>只读视角 · 需运维或管理员发起诊断</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Hero Reading + Metric Switch + Adaptive Warm AreaChart */}
+              <div>
+                <TelemetryChart
+                  device={selectedDevice}
+                  records={telemetry}
+                  metrics={deviceMetrics}
+                  metricsLoadedForDevice={metricsLoadedForDevice}
+                  loading={loadingTelemetry}
+                  liveEnabled={liveEnabled}
+                  userRole={userRole}
+                  onJumpToAssets={onJumpToAssets}
+                  onOpenThingModel={
+                    onJumpToDeviceMetrics
+                      ? () => onJumpToDeviceMetrics(selectedDevice.device_id)
+                      : onJumpToAssets
+                  }
+                />
+              </div>
+
+              {/* Compact Active Alerts Panel (Always visible above the fold alongside chart) */}
+              <div
+                data-monitor-alerts-panel="true"
+                className="border-t border-[var(--border)] pt-2.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text)]">
+                    <span>活跃告警</span>
+                    <span
+                      className={cn(
+                        "font-mono text-[11.5px] tabular-nums",
+                        selectedDeviceAlerts.length > 0
+                          ? "text-[var(--fault)]"
+                          : "text-[var(--text-muted)]",
+                      )}
+                    >
+                      {selectedDeviceAlerts.length}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2.5 text-[11.5px]">
+                    {hasMoreDeviceAlerts && (
+                      <button
+                        type="button"
+                        data-monitor-alerts-expand="true"
+                        onClick={() => setAlertsExpanded((v) => !v)}
+                        className="text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        {alertsExpanded
+                          ? "收起"
+                          : `展开全部 ${selectedDeviceAlerts.length} 条`}
+                      </button>
+                    )}
+
+                    {otherDeviceAlerts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setOtherAlertsOpen((v) => !v)}
+                        className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                      >
+                        {otherAlertsOpen
+                          ? "收起其他告警"
+                          : `其他设备 (${otherDeviceAlerts.length})`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {selectedDeviceAlerts.length === 0 ? (
+                  <p className="m-0 py-1 text-[12.5px] text-[var(--text-muted)]">
+                    {selectedDevice.name} 当前无未闭环告警，各项传感指标运行平稳。
+                  </p>
+                ) : (
                   <div
-                    key={dev.device_id}
-                    role="button"
-                    tabIndex={0}
-                    data-monitor-device-item={dev.device_id}
-                    data-monitor-row-density="standard"
-                    data-selected={isSelected ? "true" : undefined}
-                    onClick={() => setSelectedDeviceId(dev.device_id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedDeviceId(dev.device_id);
-                      }
-                    }}
                     className={cn(
-                      "claude-card flex flex-col justify-between p-5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                      isSelected
-                        ? "border-[var(--accent)]"
-                        : "hover:border-[var(--border-strong)]",
+                      "divide-y divide-[var(--border)]",
+                      alertsExpanded && "max-h-[168px] overflow-y-auto pr-1",
                     )}
                   >
-                    {/* Card Top: Left = Device Name + 1-line Status Description; Right = Large Health Score */}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            title={st.label}
-                            className={cn("h-2 w-2 shrink-0 rounded-full", st.dot)}
-                          />
-                          <h3 className="m-0 truncate text-[15px] font-semibold leading-snug text-[var(--text)]">
-                            {dev.name}
-                          </h3>
-                        </div>
-                        <p className="m-0 truncate text-[13px] text-[var(--text-muted)]">
-                          {statusSummary}
-                        </p>
-                      </div>
-
-                      <div className="shrink-0 text-right">
+                    {visibleDeviceAlerts.map((alert) => {
+                      const categoryLabel = formatAlertCategory(
+                        alert.category,
+                        metricLabelMap,
+                      );
+                      return (
                         <div
-                          className={cn(
-                            "font-mono text-[26px] font-medium leading-none tabular-nums",
-                            scoreClass,
-                          )}
+                          key={alert.alert_id}
+                          data-monitor-alert-row={alert.alert_id}
+                          className="group flex items-center justify-between gap-2.5 py-1.5 first:pt-0.5 last:pb-0 text-[12px]"
                         >
-                          {score !== null && Number.isFinite(score) ? (
-                            <NumberTicker
-                              value={score}
-                              decimals={0}
-                              resetKey={dev.device_id}
+                          <div className="flex min-w-0 flex-1 items-start gap-2">
+                            <span
+                              className={cn(
+                                "mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full",
+                                alert.severity === "critical"
+                                  ? "bg-[var(--fault)]"
+                                  : alert.severity === "warning"
+                                    ? "bg-[var(--warn)]"
+                                    : "bg-[var(--text-muted)]",
+                              )}
                             />
-                          ) : (
-                            "—"
-                          )}
-                        </div>
-                        <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                          {devAlertCount > 0 ? `${devAlertCount} 项告警` : "健康分"}
-                        </div>
-                      </div>
-                    </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-baseline gap-2">
+                                <span className="shrink-0 font-medium text-[var(--text)]">
+                                  {categoryLabel}
+                                </span>
+                                <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                                  {formatShortTime(alert.created_at)}
+                                </span>
+                              </div>
+                              <p
+                                title={alert.message}
+                                className="m-0 line-clamp-1 text-[12px] leading-snug text-[var(--text-muted)]"
+                              >
+                                {alert.message}
+                              </p>
+                            </div>
+                          </div>
 
-                    {/* Card Bottom: Single-Line Monospace Telemetry + Status-Colored Sparkline */}
-                    <div className="mt-4 flex items-center justify-between gap-3 border-t border-[var(--border)] pt-3">
-                      <div className="min-w-0 truncate font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
-                        {latestPoint ? (
-                          <span>
-                            {latestPoint.temperature.toFixed(1)}°C ·{" "}
-                            {latestPoint.vibration.toFixed(1)}mm/s ·{" "}
-                            {latestPoint.current.toFixed(1)}A
-                          </span>
-                        ) : (
-                          <span>
-                            {dev.device_id} · {dev.line_id}
-                          </span>
-                        )}
-                      </div>
-
-                      <MiniSparkline
-                        points={sparkPoints}
-                        threshold={dev.temp_threshold}
-                        status={dev.status}
-                        theme={theme}
-                      />
-                    </div>
+                          <button
+                            type="button"
+                            disabled={!canDiagnose}
+                            data-alert-diagnose-btn={alert.alert_id}
+                            title={
+                              !canDiagnose
+                                ? "只读巡检视角无发起协同诊断权限"
+                                : undefined
+                            }
+                            onClick={() => {
+                              if (!canDiagnose) return;
+                              onJumpToCollaborate(
+                                alert.device_id,
+                                `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
+                              );
+                            }}
+                            className="claude-btn-secondary h-6.5 shrink-0 px-2.5 text-[11.5px] disabled:pointer-events-none disabled:opacity-35"
+                          >
+                            <span>排查</span>
+                            <ArrowRight className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          )}
+                )}
 
-          {/* Watchlist Pagination Footer (> 12 devices) */}
-          {paginatedDevices.hasPagination && (
-            <div
-              data-monitor-pagination="true"
-              className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-3 text-[12px] text-[var(--text-muted)]"
-            >
-              <span className="font-mono tabular-nums">
-                {paginatedDevices.startIndex + 1}–{paginatedDevices.endIndex} /{" "}
-                {paginatedDevices.totalItems} · 第 {paginatedDevices.page}/
-                {paginatedDevices.totalPages} 页
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label="上一页设备"
-                  data-monitor-page-prev="true"
-                  disabled={paginatedDevices.page <= 1}
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="下一页设备"
-                  data-monitor-page-next="true"
-                  disabled={paginatedDevices.page >= paginatedDevices.totalPages}
-                  onClick={() =>
-                    setCurrentPage((p) =>
-                      Math.min(paginatedDevices.totalPages, p + 1),
-                    )
-                  }
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
+                {/* Secondary Drawer: Other Factory Device Alerts */}
+                <AnimatePresence initial={false}>
+                  {otherAlertsOpen && otherDeviceAlerts.length > 0 && (
+                    <motion.div
+                      data-other-alerts-drawer="true"
+                      initial={prefersReduced ? false : { opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={
+                        prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }
+                      }
+                      transition={{ duration: 0.2, ease: APPLE_EASE }}
+                      className="overflow-hidden"
+                    >
+                      <div className="mt-2 border-t border-[var(--border)] pt-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11.5px]">
+                          <span className="font-medium text-[var(--text)]">
+                            全厂其他设备告警 ({otherDeviceAlerts.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setOtherAlertsOpen(false)}
+                            className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                          >
+                            <span>收起</span>
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="max-h-[120px] space-y-0.5 overflow-y-auto">
+                          {otherDeviceAlerts.map((alert) => (
+                            <button
+                              key={alert.alert_id}
+                              type="button"
+                              onClick={() => {
+                                navigateToMonitorDevice(alert.device_id);
+                                setOtherAlertsOpen(false);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                                <span
+                                  className={cn(
+                                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                                    alert.severity === "critical"
+                                      ? "bg-[var(--fault)]"
+                                      : "bg-[var(--warn)]",
+                                  )}
+                                />
+                                <span className="shrink-0 font-medium text-[var(--text)]">
+                                  {getOwn(deviceNameById, alert.device_id) ??
+                                    alert.device_id}
+                                </span>
+                                <span className="shrink-0 text-[var(--text-muted)]">
+                                  {formatAlertCategory(alert.category)}
+                                </span>
+                                <span className="truncate text-[var(--text-muted)]">
+                                  · {alert.message}
+                                </span>
+                              </span>
+                              <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                                切换 →
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
+            </AppleSurface>
+          ) : (
+            <div className="claude-card flex flex-1 min-h-[320px] items-center justify-center text-[13px] text-[var(--text-muted)]">
+              请选择左侧设备查看实时遥测趋势与活跃告警。
             </div>
           )}
         </div>
-      </section>
-
-      {/* ================================================================
-          SECTION 4: SELECTED DEVICE TELEMETRY DETAIL & ACTIVE ALERTS
-         ================================================================ */}
-      <section className="min-w-0">
-        {selectedDevice ? (
-          <AppleSurface
-            spotlight={false}
-            data-monitor-stage-card="true"
-            className="claude-card relative overflow-hidden p-5 sm:p-6 space-y-5"
-          >
-            {/* Editorial Device Header */}
-            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
-              <div className="min-w-0 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-[var(--text-muted)]">
-                  <span
-                    className={cn("h-2 w-2 rounded-full", selectedStatus.dot)}
-                  />
-                  <span className={cn("font-medium", selectedStatus.text)}>
-                    {selectedStatus.label}
-                  </span>
-                  <span className="opacity-45">·</span>
-                  <span className="font-mono">{selectedDevice.line_id}</span>
-                  <span className="opacity-45">·</span>
-                  <span className="font-mono">{selectedDevice.device_id}</span>
-                  <span className="opacity-45">·</span>
-                  <span className="font-mono uppercase">
-                    {selectedDevice.protocol === "http_pull"
-                      ? "HTTP PULL"
-                      : selectedDevice.protocol === "http"
-                        ? "HTTP PUSH"
-                        : "MQTT"}
-                  </span>
-                  {!selectedDevice.simulator_enabled && (
-                    <>
-                      <span className="opacity-45">·</span>
-                      <span>外部接入</span>
-                    </>
-                  )}
-                </div>
-                <h2 className="m-0 font-serif-display text-[22px] sm:text-[26px] leading-tight text-[var(--text)]">
-                  {selectedDevice.name}
-                </h2>
-              </div>
-
-              <div className="flex flex-col items-end gap-1.5">
-                <div className="flex items-center gap-2">
-                  <RippleButton
-                    variant="apple"
-                    size="sm"
-                    disabled={!canDiagnose}
-                    data-monitor-diagnose-btn="true"
-                    title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
-                    onClick={() => {
-                      if (!canDiagnose) return;
-                      onJumpToCollaborate(
-                        selectedDevice.device_id,
-                        `${selectedDevice.device_id}（${selectedDevice.name}）实时状态与遥测异常排查，请检索 SOP 规程并给出处置或工单建议`,
-                      );
-                    }}
-                  >
-                    <span>诊断此设备</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </RippleButton>
-
-                  <button
-                    ref={moreTriggerRef}
-                    type="button"
-                    aria-label="更多设备操作"
-                    aria-haspopup="menu"
-                    aria-expanded={moreMenuOpen}
-                    aria-controls={moreMenuOpen ? moreMenuId : undefined}
-                    data-monitor-more-btn="true"
-                    onClick={() => {
-                      if (moreMenuOpen) {
-                        closeMoreMenu(false);
-                      } else {
-                        const rect = moreTriggerRef.current?.getBoundingClientRect();
-                        if (rect && !isTriggerOutsideViewport(rect)) {
-                          setMoreMenuCoords(
-                            computeFloatingCoords({
-                              triggerRect: rect,
-                              menuWidth: 236,
-                              menuHeight: 168,
-                              align: "right",
-                              gap: 8,
-                              viewportPadding: 12,
-                              maxMenuHeight: 280,
-                              minMenuWidth: 224,
-                            }),
-                          );
-                        }
-                        setMoreMenuOpen(true);
-                      }
-                    }}
-                    className={cn(
-                      "relative flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                      moreMenuOpen && "border-[var(--border-strong)] text-[var(--text)]",
-                    )}
-                  >
-                    <MoreHorizontal className="h-4 w-4" />
-                    {otherDeviceAlerts.length > 0 && !otherAlertsOpen && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--fault)]"
-                      />
-                    )}
-                  </button>
-                </div>
-
-                {!canDiagnose && (
-                  <span
-                    data-monitor-viewer-hint="true"
-                    className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]"
-                  >
-                    <Lock className="h-3 w-3 shrink-0" />
-                    <span>只读巡检视角 · 需运维或管理员发起诊断</span>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Hero Reading + Segmented Metric Switch + Warm AreaChart */}
-            <div>
-              <TelemetryChart
-                device={selectedDevice}
-                records={telemetry}
-                metrics={deviceMetrics}
-                metricsLoadedForDevice={metricsLoadedForDevice}
-                loading={loadingTelemetry}
-                liveEnabled={liveEnabled}
-                userRole={userRole}
-                onJumpToAssets={onJumpToAssets}
-                onOpenThingModel={
-                  onJumpToDeviceMetrics
-                    ? () => onJumpToDeviceMetrics(selectedDevice.device_id)
-                    : onJumpToAssets
-                }
-              />
-            </div>
-
-            {/* Quiet Active Alerts */}
-            <div className="border-t border-[var(--border)] pt-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[13px] font-medium text-[var(--text)]">
-                  活跃告警
-                  <span className="ml-1.5 font-mono text-[12px] tabular-nums text-[var(--text-muted)]">
-                    {selectedDeviceAlerts.length}
-                  </span>
-                </span>
-              </div>
-
-              {selectedDeviceAlerts.length === 0 ? (
-                <p className="m-0 text-[13px] text-[var(--text-muted)]">
-                  {selectedDevice.name} 当前无未闭环告警，各项传感指标运行平稳。
-                </p>
-              ) : (
-                <div className="divide-y divide-[var(--border)]">
-                  {selectedDeviceAlerts.map((alert) => {
-                    const categoryLabel = formatAlertCategory(alert.category, metricLabelMap);
-                    return (
-                      <div
-                        key={alert.alert_id}
-                        data-monitor-alert-row={alert.alert_id}
-                        className="group flex flex-wrap items-center justify-between gap-3 py-3 first:pt-1 last:pb-0 text-[13px]"
-                      >
-                        <div className="flex min-w-0 flex-1 items-start gap-3">
-                          <span
-                            className={cn(
-                              "mt-[7px] h-2 w-2 shrink-0 rounded-full",
-                              alert.severity === "critical"
-                                ? "bg-[var(--fault)]"
-                                : alert.severity === "warning"
-                                  ? "bg-[var(--warn)]"
-                                  : "bg-[var(--text-muted)]",
-                            )}
-                          />
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-[var(--text)]">
-                                {categoryLabel}
-                              </span>
-                              <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
-                                {formatShortTime(alert.created_at)}
-                              </span>
-                            </div>
-                            <p className="m-0 leading-relaxed text-[var(--text-muted)]">
-                              {alert.message}
-                            </p>
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          disabled={!canDiagnose}
-                          data-alert-diagnose-btn={alert.alert_id}
-                          title={!canDiagnose ? "只读巡检视角无发起协同诊断权限" : undefined}
-                          onClick={() => {
-                            if (!canDiagnose) return;
-                            onJumpToCollaborate(
-                              alert.device_id,
-                              `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
-                            );
-                          }}
-                          className="claude-btn-secondary h-7 shrink-0 px-3 text-xs disabled:pointer-events-none disabled:opacity-35"
-                        >
-                          <span>排查</span>
-                          <ArrowRight className="h-3 w-3" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Secondary Drawer: Other Factory Device Alerts */}
-              <AnimatePresence initial={false}>
-                {otherAlertsOpen && otherDeviceAlerts.length > 0 && (
-                  <motion.div
-                    data-other-alerts-drawer="true"
-                    initial={prefersReduced ? false : { opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: "auto" }}
-                    exit={prefersReduced ? { opacity: 0 } : { opacity: 0, height: 0 }}
-                    transition={{ duration: 0.2, ease: APPLE_EASE }}
-                    className="overflow-hidden"
-                  >
-                    <div className="mt-4 border-t border-[var(--border)] pt-4 space-y-2">
-                      <div className="flex items-center justify-between text-[12px]">
-                        <span className="font-medium text-[var(--text)]">
-                          全厂其他设备告警 ({otherDeviceAlerts.length})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setOtherAlertsOpen(false)}
-                          className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
-                        >
-                          <span>收起</span>
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                      <div className="space-y-0.5">
-                        {otherDeviceAlerts.map((alert) => (
-                          <button
-                            key={alert.alert_id}
-                            type="button"
-                            onClick={() => {
-                              navigateToMonitorDevice(alert.device_id);
-                              setOtherAlertsOpen(false);
-                            }}
-                            className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
-                          >
-                            <span className="flex min-w-0 items-center gap-2 truncate">
-                              <span
-                                className={cn(
-                                  "h-2 w-2 shrink-0 rounded-full",
-                                  alert.severity === "critical"
-                                    ? "bg-[var(--fault)]"
-                                    : "bg-[var(--warn)]",
-                                )}
-                              />
-                              <span className="shrink-0 font-medium text-[var(--text)]">
-                                {getOwn(deviceNameById, alert.device_id) ?? alert.device_id}
-                              </span>
-                              <span className="shrink-0 text-[var(--text-muted)]">
-                                {formatAlertCategory(alert.category)}
-                              </span>
-                              <span className="truncate text-[var(--text-muted)]">
-                                · {alert.message}
-                              </span>
-                            </span>
-                            <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                              切换 →
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          </AppleSurface>
-        ) : (
-          <div className="claude-card flex h-[320px] items-center justify-center text-[13px] text-[var(--text-muted)]">
-            请选择上方设备查看实时遥测趋势。
-          </div>
-        )}
       </section>
 
       {/* Portal Secondary More Menu (Zero Layout Shift) */}

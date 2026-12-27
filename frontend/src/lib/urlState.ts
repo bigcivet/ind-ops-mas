@@ -105,6 +105,25 @@ export function readSafeLineParam(fallback = "all"): string {
   return SAFE_ID_PATTERN.test(raw) ? raw : fallback;
 }
 
+export type MonitorViewMode = "table" | "cards";
+
+/**
+ * Reads the monitor view density param with default table-first display,
+ * while staying backwards-compatible with legacy "compact" and "standard" bookmarks.
+ */
+export function readMonitorDensityParam(
+  fallback: MonitorViewMode = "table",
+): MonitorViewMode {
+  const raw = readEnumParam<"table" | "cards" | "compact" | "standard">(
+    "density",
+    ["table", "cards", "compact", "standard"],
+    fallback,
+  );
+  if (raw === "cards" || raw === "standard") return "cards";
+  if (raw === "table" || raw === "compact") return "table";
+  return fallback;
+}
+
 /**
  * Sync the active top-level tab to URL, pruning any parameters that do not belong
  * to that tab (and never retaining unknown/sensitive parameters).
