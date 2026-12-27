@@ -2084,7 +2084,7 @@ export function DashboardView({
                 />
               </div>
 
-              {/* Compact Active Alerts Panel (Fixed-height scroll bay on desktop for 0px switch jitter) */}
+              {/* Compact Active Alerts Panel (Content-hugging with bounded scroll for 3+ alerts) */}
               <div
                 data-monitor-alerts-panel="true"
                 className="border-t border-[var(--border)] pt-2.5 space-y-1.5"
@@ -2132,7 +2132,7 @@ export function DashboardView({
                   {selectedDeviceAlerts.length === 0 ? (
                     <div
                       data-monitor-alerts-empty="true"
-                      className="flex h-full min-h-[44px] items-center gap-2 rounded-xl bg-[var(--surface-subtle)]/45 px-3 text-[12px] text-[var(--text-muted)]"
+                      className="flex items-center gap-2 rounded-xl bg-[var(--surface-subtle)]/45 px-3 py-2.5 text-[12px] leading-snug text-[var(--text-muted)]"
                     >
                       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ok)]" />
                       <span className="truncate">
@@ -2197,7 +2197,7 @@ export function DashboardView({
                                   `${alert.device_id} 触发${categoryLabel}告警（${alert.message}），请多智能体协同诊断根因、检索 SOP 并起草维修工单`,
                                 );
                               }}
-                              className="claude-btn-secondary h-6.5 shrink-0 px-2.5 text-[11.5px] disabled:pointer-events-none disabled:opacity-35"
+                              className="monitor-alert-action-btn h-6.5 shrink-0 px-2.5 text-[11.5px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                             >
                               <span>排查</span>
                               <ArrowRight className="h-3 w-3" />
