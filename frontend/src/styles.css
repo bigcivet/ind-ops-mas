@@ -3,7 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 /* ==========================================================================
-   Claude-Inspired Warm Editorial Design System (Phase 1 Tokens)
+   Claude-Inspired Warm Editorial Design System (Full-Site Tokens)
    Light Primary: Warm Parchment (#f5f0e8) + Crisp Ivory Surface (#fffdf9)
    Dark Adapted:  Warm Charcoal (#1c1a17) + Warm Stone Surface (#25221e)
    Color Discipline: Strictly 3 Status Colors (--ok / --warn / --fault) + Terracotta (--accent)
@@ -319,32 +319,7 @@
     box-shadow: 0 0 0 6px var(--fault-halo);
   }
 
-  /* Quiet Clean Surfaces (legacy class names mapped without blur/gradient/heavy-shadow) */
-  .liquid-glass,
-  .liquid-glass-elevated {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    box-shadow: var(--shadow-card);
-  }
-
-  .liquid-glass-subtle {
-    position: relative;
-    background: var(--glass-subtle-bg);
-    border: 1px solid var(--border);
-  }
-
-  .liquid-glass-dialog {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 18px 44px -16px rgba(45, 36, 24, 0.18);
-  }
-
-  [data-theme="dark"] .liquid-glass-dialog {
-    box-shadow: 0 22px 52px -16px rgba(0, 0, 0, 0.56);
-  }
-
+  /* Floating Popover Surface */
   .liquid-popover {
     background: var(--surface);
     border: 1px solid var(--border-strong);
@@ -355,23 +330,10 @@
     box-shadow: 0 16px 38px -12px rgba(0, 0, 0, 0.52);
   }
 
-  .liquid-glass-island {
-    position: relative;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    box-shadow: var(--shadow-card);
-  }
-
   .liquid-pill-active {
     background: var(--glass-pill-active);
     border: 1px solid var(--border);
     box-shadow: 0 1px 2px rgba(45, 36, 24, 0.05);
-  }
-
-  /* Plain typography without metallic/gradient text fills */
-  .liquid-metal-text,
-  .apple-hero-sheen {
-    color: var(--text);
   }
 
   /* Quiet Command Composer Surface */
@@ -402,10 +364,6 @@
 
   .apple-surface {
     position: relative;
-  }
-
-  .apple-cta-surface {
-    transition: background-color 150ms ease, opacity 150ms ease;
   }
 
   /* Clean Table Style (loose row height, hairline border dividers, no zebra stripes) */
@@ -452,10 +410,6 @@
 
   .apple-dialog-content[data-state="closed"] {
     animation: apple-dialog-out 110ms ease forwards;
-  }
-
-  .apple-login-aurora {
-    background: transparent;
   }
 }
 

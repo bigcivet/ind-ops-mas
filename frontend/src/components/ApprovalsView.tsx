@@ -109,11 +109,11 @@ const WORKORDER_STATUS_LABELS: Record<string, string> = {
 };
 
 const WORKORDER_STATUS_DOTS: Record<WorkorderStatus, string> = {
-  pending_approval: "bg-zinc-400/80 dark:bg-zinc-500",
-  approved: "bg-amber-500/85 dark:bg-amber-400/90",
-  in_progress: "bg-sky-500/90 dark:bg-sky-400",
-  resolved: "bg-emerald-500/85 dark:bg-emerald-400",
-  rejected: "bg-zinc-400/75 dark:bg-zinc-500",
+  pending_approval: "bg-[var(--text-muted)]",
+  approved: "bg-[var(--warn)]",
+  in_progress: "bg-[var(--accent)]",
+  resolved: "bg-[var(--ok)]",
+  rejected: "bg-[var(--text-muted)]",
 };
 
 const DEVICE_STATUS_META: Record<
@@ -366,13 +366,13 @@ function buildHumanApprovalModel(
   // Restrained monochrome + single semantic dot meta line
   const isHighUrgency =
     actionInfo.highRisk || rawPriority === "urgent" || rawSeverity === "critical";
-  let dotClass = "bg-amber-500/85 dark:bg-amber-400/90";
+  let dotClass = "bg-[var(--warn)]";
   if (item.status === "approved") {
-    dotClass = "bg-emerald-500/85 dark:bg-emerald-400";
+    dotClass = "bg-[var(--ok)]";
   } else if (item.status === "rejected") {
-    dotClass = "bg-zinc-400/75 dark:bg-zinc-500";
+    dotClass = "bg-[var(--text-muted)]";
   } else if (isHighUrgency) {
-    dotClass = "bg-rose-500/90 dark:bg-rose-400";
+    dotClass = "bg-[var(--fault)]";
   }
 
   const metaParts: string[] = [actionInfo.short];
@@ -1137,11 +1137,11 @@ export function ApprovalsView({
   }, [completeTarget]);
 
   return (
-    <div className="mx-auto max-w-[780px] space-y-5">
+    <div className="mx-auto max-w-[840px] space-y-5">
       {/* Frameless Editorial Header + Role-Invariant Primary Section Switch (待审批 | 维修工单) */}
       <header className="pt-0.5">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
-          <h2 className="m-0 text-[22px] sm:text-[24px] font-semibold leading-tight tracking-[-0.02em] text-[var(--text-primary)]">
+          <h2 className="m-0 font-serif-display text-[28px] sm:text-[30px] leading-tight text-[var(--text)]">
             人工审批
           </h2>
 
@@ -1182,7 +1182,7 @@ export function ApprovalsView({
                     }
                   }}
                   className={cn(
-                    "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "relative inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                     active
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1232,7 +1232,7 @@ export function ApprovalsView({
       )}
 
       {errorMsg && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+        <div className="flex items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
           <span>{errorMsg}</span>
           <RippleButton variant="glass" size="xs" onClick={() => void loadApprovals(true)}>
             重试
@@ -1271,7 +1271,7 @@ export function ApprovalsView({
                       data-archived-approval-filter={opt.id}
                       onClick={() => setArchivedStatusFilter(opt.id)}
                       className={cn(
-                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         active
                           ? "text-[var(--text-primary)]"
                           : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1321,7 +1321,7 @@ export function ApprovalsView({
                       data-approval-filter={opt.id}
                       onClick={() => setStatusFilter(opt.id)}
                       className={cn(
-                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         active
                           ? "text-[var(--text-primary)]"
                           : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1357,7 +1357,7 @@ export function ApprovalsView({
                   aria-pressed={isViewingArchived}
                   onClick={() => setShowArchived((value) => !value)}
                   className={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                     isViewingArchived
                       ? "liquid-pill-active border-[var(--glass-border-strong)] text-[var(--text-primary)]"
                       : "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]",
@@ -1382,7 +1382,7 @@ export function ApprovalsView({
                 aria-label="刷新审批队列"
                 onClick={() => void loadApprovals(true)}
                 disabled={loading}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
               </button>
@@ -1411,7 +1411,7 @@ export function ApprovalsView({
                 type="button"
                 data-approval-archive-back="true"
                 onClick={() => setShowArchived(false)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               >
                 <ArrowLeft className="h-3 w-3 shrink-0" />
                 <span>返回当前审批</span>
@@ -1421,8 +1421,8 @@ export function ApprovalsView({
 
           {!hasLoadedOnce && loading && approvals.length === 0 ? (
             <div className="space-y-4">
-              <Skeleton className="h-[236px] rounded-[24px]" />
-              <Skeleton className="h-[236px] rounded-[24px]" />
+              <Skeleton className="h-[220px] rounded-[16px]" />
+              <Skeleton className="h-[220px] rounded-[16px]" />
             </div>
           ) : approvals.length === 0 ? (
             <div
@@ -1456,7 +1456,7 @@ export function ApprovalsView({
                 <button
                   type="button"
                   onClick={() => setShowArchived(false)}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span>返回当前审批</span>
@@ -1513,27 +1513,27 @@ export function ApprovalsView({
                       onPointerLeave={cardSpotlight.onPointerLeave}
                       data-apple-surface="true"
                       data-approval-card={item.approval_id}
-                      className="apple-surface liquid-glass-elevated liquid-glass-rim relative overflow-hidden rounded-[24px] p-5 sm:p-6"
-                    >
-                      {/* Brief Iridescent Shimmer Wave on Approval Decision */}
-                      {showWave && (
-                        <div
-                          aria-hidden="true"
-                          className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
-                          style={{
-                            background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.1) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
-                          }}
-                        />
+                      className={cn(
+                        "claude-card relative overflow-hidden p-5",
+                        showWave && "border-[var(--accent-border)]",
                       )}
-
+                    >
                       {/* Top Quiet Metadata Line (Single Dot + Pure Text Classification + Time) */}
                       <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
                         <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                           <span
                             className={cn("h-1.5 w-1.5 shrink-0 rounded-full", model.dotClass)}
                           />
-                          <span className="font-medium">
+                          <span
+                            className={cn(
+                              "font-medium",
+                              isPending && model.dotClass.includes("--fault")
+                                ? "text-[var(--fault)]"
+                                : isPending
+                                  ? "text-[var(--warn)]"
+                                  : "text-[var(--text-secondary)]",
+                            )}
+                          >
                             {model.metaLabel}
                             {isViewingArchived ? " · 已归档" : ""}
                           </span>
@@ -1544,24 +1544,24 @@ export function ApprovalsView({
                       </div>
 
                       {/* Hero Natural Chinese Decision Headline */}
-                      <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
+                      <h3 className="relative z-10 mt-3 mb-0 text-[15px] sm:text-[16px] font-semibold leading-snug tracking-[-0.01em] text-[var(--text)]">
                         {model.headline}
                       </h3>
 
                       {/* Clean Human-Readable Diagnostic Summary (2-3 Lines, Airy Leading) */}
-                      <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
+                      <p className="relative z-10 mt-2 mb-0 line-clamp-3 text-[13px] leading-[1.65] text-[var(--text-secondary)]">
                         {model.summaryText}
                       </p>
 
                       {/* Quiet Execution Consequence Note */}
-                      <p className="relative z-10 mt-2 mb-0 text-xs text-[var(--text-muted)]">
+                      <p className="relative z-10 mt-1.5 mb-0 text-xs text-[var(--text-muted)]">
                         {model.consequenceNote}
                       </p>
 
                       {/* Frameless Apple Spec Key Facts Row (Zero Bordered Gray Boxes) */}
                       <div
                         data-approval-facts="true"
-                        className="relative z-10 mt-5 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs"
+                        className="relative z-10 mt-4 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs"
                       >
                         {model.facts.map((fact) => (
                           <div key={fact.label} className="inline-flex items-baseline gap-1.5">
@@ -1570,8 +1570,8 @@ export function ApprovalsView({
                               className={cn(
                                 "font-medium",
                                 fact.tone === "accent"
-                                  ? "text-rose-600/90 dark:text-rose-400"
-                                  : "text-[var(--text-primary)]",
+                                  ? "text-[var(--fault)]"
+                                  : "text-[var(--text)]",
                               )}
                             >
                               {fact.value}
@@ -1648,7 +1648,7 @@ export function ApprovalsView({
                                   >
                                     <span className="truncate">{item.approval_id}</span>
                                     {copiedKey === approvalCopyKey ? (
-                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                      <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
                                     ) : (
                                       <Copy className="h-3 w-3 shrink-0 opacity-55" />
                                     )}
@@ -1671,7 +1671,7 @@ export function ApprovalsView({
                                   >
                                     <span className="truncate">{item.target_id}</span>
                                     {copiedKey === targetCopyKey ? (
-                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                      <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
                                     ) : (
                                       <Copy className="h-3 w-3 shrink-0 opacity-55" />
                                     )}
@@ -1743,7 +1743,7 @@ export function ApprovalsView({
                                   >
                                     {copiedKey === payloadCopyKey ? (
                                       <>
-                                        <Check className="h-3 w-3 text-emerald-500" />
+                                        <Check className="h-3 w-3 text-[var(--ok)]" />
                                         <span>已复制</span>
                                       </>
                                     ) : (
@@ -1794,12 +1794,12 @@ export function ApprovalsView({
                         {!isViewingArchived && isPending ? (
                           <div className="flex w-full sm:w-auto items-center gap-2">
                             <RippleButton
-                              variant="ghost"
+                              variant="reject"
                               size="md"
                               disabled={!canDecide}
                               title={!canDecide ? "只读巡检视角无审批权限" : undefined}
                               data-approval-reject-btn={item.approval_id}
-                              className="flex-1 sm:flex-initial h-9 px-4 text-[var(--text-secondary)] hover:text-rose-600 dark:hover:text-rose-400"
+                              className="flex-1 sm:flex-initial h-9 px-4"
                               onClick={() =>
                                 openDecisionDialog(item, "rejected", model.headline)
                               }
@@ -1826,11 +1826,11 @@ export function ApprovalsView({
                             className="flex w-full sm:w-auto items-center justify-end gap-2"
                           >
                             <RippleButton
-                              variant="ghost"
+                              variant="glass"
                               size="sm"
                               disabled={isArchiveBusy || archiveSubmitting}
                               data-approval-archive-btn={item.approval_id}
-                              className="h-8 border border-[var(--glass-border)] px-3 text-xs text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]"
+                              className="h-8 px-3 text-xs"
                               onClick={() =>
                                 openArchiveDialog(item, "archive", model.headline)
                               }
@@ -1871,7 +1871,7 @@ export function ApprovalsView({
                                 size="sm"
                                 disabled={isArchiveBusy || archiveSubmitting}
                                 data-approval-delete-btn={item.approval_id}
-                                className="flex-1 sm:flex-initial h-8 px-3.5 text-xs text-rose-600/90 dark:text-rose-400 hover:bg-rose-500/10"
+                                className="flex-1 sm:flex-initial h-8 px-3.5 text-xs text-[var(--fault)] hover:bg-[var(--fault-soft)]"
                                 onClick={() =>
                                   openArchiveDialog(item, "delete", model.headline)
                                 }
@@ -1923,7 +1923,7 @@ export function ApprovalsView({
                     data-workorder-filter={opt.id}
                     onClick={() => setWoStatusFilter(opt.id)}
                     className={cn(
-                      "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                      "relative inline-flex items-center gap-1.5 rounded-full px-2.5 sm:px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                       active
                         ? "text-[var(--text-primary)]"
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1955,7 +1955,7 @@ export function ApprovalsView({
               aria-label="刷新维修工单"
               onClick={() => void loadApprovals(true)}
               disabled={loading}
-              className="ml-auto flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              className="ml-auto flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
             >
               <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
             </button>
@@ -2052,19 +2052,11 @@ export function ApprovalsView({
                       data-apple-surface="true"
                       data-workorder-card={wo.workorder_id}
                       data-workorder-status={wo.status}
-                      className="apple-surface liquid-glass-elevated liquid-glass-rim relative overflow-hidden rounded-[24px] p-5 sm:p-6"
-                    >
-                      {showWave && (
-                        <div
-                          aria-hidden="true"
-                          className="animate-distortion-wave pointer-events-none absolute inset-0 z-20"
-                          style={{
-                            background:
-                              "linear-gradient(180deg, transparent 0%, rgba(56,189,248,0.12) 32%, rgba(244,114,182,0.1) 52%, rgba(52,211,153,0.12) 70%, transparent 100%)",
-                          }}
-                        />
+                      className={cn(
+                        "claude-card relative overflow-hidden p-5",
+                        showWave && "border-[var(--accent-border)]",
                       )}
-
+                    >
                       {/* Top Quiet Metadata Line */}
                       <div className="relative z-10 flex flex-wrap items-center justify-between gap-2">
                         <div className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)]">
@@ -2084,12 +2076,12 @@ export function ApprovalsView({
                       </div>
 
                       {/* Natural Chinese Workorder Title */}
-                      <h3 className="relative z-10 mt-3.5 mb-0 text-[17px] sm:text-[18px] font-semibold leading-snug tracking-[-0.015em] text-[var(--text-primary)]">
+                      <h3 className="relative z-10 mt-3 mb-0 text-[15px] sm:text-[16px] font-semibold leading-snug tracking-[-0.01em] text-[var(--text)]">
                         {cleanTitle}
                       </h3>
 
                       {/* Clean Fault Summary */}
-                      <p className="relative z-10 mt-2.5 mb-0 line-clamp-3 text-[13.5px] leading-[1.7] text-[var(--text-secondary)]">
+                      <p className="relative z-10 mt-2 mb-0 line-clamp-3 text-[13px] leading-[1.65] text-[var(--text-secondary)]">
                         {cleanDesc}
                       </p>
 
@@ -2110,7 +2102,7 @@ export function ApprovalsView({
                           {wo.device_status === "maintenance" ? (
                             <span
                               data-wo-maintenance-lock={wo.workorder_id}
-                              className="inline-flex items-center gap-1 font-medium text-amber-600/95 dark:text-amber-400"
+                              className="inline-flex items-center gap-1 font-medium text-[var(--warn)]"
                             >
                               <Lock className="h-3 w-3 shrink-0" />
                               <span>停机维护锁定</span>
@@ -2120,12 +2112,12 @@ export function ApprovalsView({
                               className={cn(
                                 "font-medium",
                                 devStatusInfo.tone === "danger"
-                                  ? "text-rose-600/90 dark:text-rose-400"
+                                  ? "text-[var(--fault)]"
                                   : devStatusInfo.tone === "warn"
-                                    ? "text-amber-600/90 dark:text-amber-400"
+                                    ? "text-[var(--warn)]"
                                     : devStatusInfo.tone === "ok"
-                                      ? "text-emerald-600/90 dark:text-emerald-400"
-                                      : "text-[var(--text-primary)]",
+                                      ? "text-[var(--ok)]"
+                                      : "text-[var(--text)]",
                               )}
                             >
                               {devStatusInfo.label}
@@ -2139,8 +2131,8 @@ export function ApprovalsView({
                             className={cn(
                               "font-mono font-medium tabular-nums",
                               wo.active_alert_count > 0
-                                ? "text-rose-600/90 dark:text-rose-400"
-                                : "text-[var(--text-primary)]",
+                                ? "text-[var(--fault)]"
+                                : "text-[var(--text)]",
                             )}
                           >
                             {wo.active_alert_count} 条
@@ -2193,7 +2185,7 @@ export function ApprovalsView({
                                 type="button"
                                 data-wo-sop-link={wo.workorder_id}
                                 onClick={() => onOpenKnowledge?.(wo.device_id)}
-                                className="inline-flex items-center gap-2 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 transition-colors hover:bg-emerald-500/[0.15] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                                className="inline-flex items-center gap-2 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3.5 py-1.5 text-xs font-medium text-[var(--ok)] transition-opacity hover:opacity-85 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                               >
                                 <BookOpen className="h-3.5 w-3.5 shrink-0" />
                                 <span>已沉淀设备专属 SOP · 前往知识库 →</span>
@@ -2232,7 +2224,7 @@ export function ApprovalsView({
                                   >
                                     <span className="truncate">{wo.workorder_id}</span>
                                     {copiedKey === woIdCopyKey ? (
-                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                      <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
                                     ) : (
                                       <Copy className="h-3 w-3 shrink-0 opacity-55" />
                                     )}
@@ -2255,7 +2247,7 @@ export function ApprovalsView({
                                   >
                                     <span className="truncate">{wo.device_id}</span>
                                     {copiedKey === woDevCopyKey ? (
-                                      <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                      <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
                                     ) : (
                                       <Copy className="h-3 w-3 shrink-0 opacity-55" />
                                     )}
@@ -2331,7 +2323,7 @@ export function ApprovalsView({
                                     >
                                       <span className="truncate">{wo.sop_doc_id}</span>
                                       {copiedKey === woSopCopyKey ? (
-                                        <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                                        <Check className="h-3 w-3 shrink-0 text-[var(--ok)]" />
                                       ) : (
                                         <Copy className="h-3 w-3 shrink-0 opacity-55" />
                                       )}
@@ -2454,12 +2446,12 @@ export function ApprovalsView({
       >
         <DialogContent
           data-wo-complete-dialog="true"
-          className="max-w-[500px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-5 sm:p-6"
+          className="max-w-[500px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[16px] p-5 sm:p-6"
         >
           {completeTarget && (
             <div className="space-y-4">
               <div className="flex flex-col items-center text-center">
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[#1d1d1f] text-white dark:bg-white dark:text-[#09090b]">
+                <div className="flex h-10 w-10 items-center justify-center rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--ok)]">
                   <CheckCircle2 className="h-5 w-5" strokeWidth={2.2} />
                 </div>
                 <DialogTitle className="mt-2.5 text-[17px] font-semibold">
@@ -2484,7 +2476,7 @@ export function ApprovalsView({
                       className={cn(
                         "font-mono text-[10.5px] tabular-nums",
                         completeNotesTrimmedLen > 0 && completeNotesTrimmedLen < 5
-                          ? "text-amber-600 dark:text-amber-400"
+                          ? "text-[var(--warn)]"
                           : "text-[var(--text-muted)]",
                       )}
                     >
@@ -2498,10 +2490,10 @@ export function ApprovalsView({
                     onChange={(e) => setCompleteNotes(e.target.value)}
                     data-complete-notes-input="true"
                     placeholder="请详细记录故障根因确认、现场处置步骤与复检结果（至少 5 字）…"
-                    className="w-full resize-none rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none"
+                    className="w-full resize-none rounded-xl border border-[var(--border)] bg-[var(--surface-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
                   />
                   {completeNotesTrimmedLen > 0 && completeNotesTrimmedLen < 5 && (
-                    <span className="block text-[11px] text-amber-600 dark:text-amber-400">
+                    <span className="block text-[11px] text-[var(--warn)]">
                       还需至少 {5 - completeNotesTrimmedLen} 个字符方可提交完工闭环。
                     </span>
                   )}
@@ -2539,7 +2531,7 @@ export function ApprovalsView({
                         className={cn(
                           "text-[11px] leading-snug",
                           completeTarget.device_status === "maintenance"
-                            ? "text-amber-600/95 dark:text-amber-400"
+                            ? "text-[var(--warn)]"
                             : "text-[var(--text-muted)]",
                         )}
                       >
@@ -2665,16 +2657,16 @@ export function ApprovalsView({
           if (!open && !submitting) setModalState(null);
         }}
       >
-        <DialogContent className="max-w-[440px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-6 sm:p-7">
+        <DialogContent className="max-w-[440px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[16px] p-6 sm:p-7">
           {modalState && (
             <div className="space-y-5">
               <div className="flex flex-col items-center text-center">
                 <div
                   className={cn(
-                    "flex h-11 w-11 items-center justify-center rounded-full",
+                    "flex h-11 w-11 items-center justify-center rounded-full border",
                     modalState.decision === "approved"
-                      ? "bg-[#1d1d1f] text-white dark:bg-white dark:text-[#09090b]"
-                      : "bg-rose-500/12 text-rose-500",
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]",
                   )}
                 >
                   {modalState.decision === "approved" ? (
@@ -2802,17 +2794,17 @@ export function ApprovalsView({
               archiveCancelBtnRef.current?.focus();
             }
           }}
-          className="max-w-[420px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[28px] p-6 sm:p-7"
+          className="max-w-[420px] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-[16px] p-6 sm:p-7"
         >
           {archiveDialog && (
             <div className="space-y-5">
               <div className="flex flex-col items-center text-center">
                 <div
                   className={cn(
-                    "flex h-11 w-11 items-center justify-center rounded-full",
+                    "flex h-11 w-11 items-center justify-center rounded-full border",
                     archiveDialog.action === "delete"
-                      ? "bg-rose-500/12 text-rose-500"
-                      : "bg-[var(--glass-pill-bg)] text-[var(--text-primary)]",
+                      ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]"
+                      : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text)]",
                   )}
                 >
                   {archiveDialog.action === "delete" ? (
@@ -2876,7 +2868,7 @@ export function ApprovalsView({
                   data-approval-archive-cancel-btn="true"
                   disabled={archiveSubmitting}
                   onClick={() => setArchiveDialog(null)}
-                  className="w-full rounded-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="w-full rounded-full py-1.5 text-center text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                 >
                   取消
                 </button>

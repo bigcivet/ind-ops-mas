@@ -146,13 +146,13 @@ export function DotMatrixThinkingOrb({
         const haloR = baseR * (1.14 + wave * 0.14 * pulseEnergy);
         const grad = ctx.createRadialGradient(cx, cy, baseR * 0.25, cx, cy, haloR);
         if (isDark) {
-          grad.addColorStop(0, `rgba(220, 234, 255, ${(0.09 * pulseEnergy).toFixed(2)})`);
-          grad.addColorStop(0.6, `rgba(186, 214, 255, ${(0.045 * pulseEnergy).toFixed(2)})`);
-          grad.addColorStop(1, "rgba(255, 255, 255, 0)");
+          grad.addColorStop(0, `rgba(217, 119, 87, ${(0.12 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(0.6, `rgba(236, 230, 220, ${(0.045 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(1, "rgba(236, 230, 220, 0)");
         } else {
-          grad.addColorStop(0, `rgba(24, 56, 130, ${(0.07 * pulseEnergy).toFixed(2)})`);
-          grad.addColorStop(0.6, `rgba(29, 29, 31, ${(0.03 * pulseEnergy).toFixed(2)})`);
-          grad.addColorStop(1, "rgba(29, 29, 31, 0)");
+          grad.addColorStop(0, `rgba(217, 119, 87, ${(0.1 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(0.6, `rgba(45, 42, 38, ${(0.03 * pulseEnergy).toFixed(2)})`);
+          grad.addColorStop(1, "rgba(45, 42, 38, 0)");
         }
         ctx.fillStyle = grad;
         ctx.beginPath();
@@ -228,16 +228,16 @@ export function DotMatrixThinkingOrb({
         ctx.beginPath();
         ctx.arc(sx, sy, dotR, 0, Math.PI * 2);
         if (isDark) {
-          const coolShift = pulseEnergy * 0.85 + ptrAlign * 0.45;
-          const r = Math.min(255, Math.round(244 - coolShift * (28 - depth * 36)));
-          const g = Math.min(255, Math.round(244 - coolShift * (12 - depth * 22)));
-          const b = Math.min(255, Math.round(248 + coolShift * 14));
+          const warmShift = Math.min(1, pulseEnergy * 0.85 + ptrAlign * 0.45);
+          const r = Math.round(236 - warmShift * (19 - depth * 12));
+          const g = Math.round(230 - warmShift * (111 - depth * 32));
+          const b = Math.round(220 - warmShift * (133 - depth * 28));
           ctx.fillStyle = `rgba(${r},${g},${b},${alpha.toFixed(2)})`;
         } else {
           const tintMix = Math.min(1, pulseEnergy * 0.85 + ptrAlign * 0.35);
-          const r = Math.round(29 - tintMix * 5);
-          const g = Math.round(29 + tintMix * 27);
-          const b = Math.round(31 + tintMix * 99);
+          const r = Math.round(45 + tintMix * 172);
+          const g = Math.round(42 + tintMix * 77);
+          const b = Math.round(38 + tintMix * 49);
           ctx.fillStyle = `rgba(${r},${g},${b},${(alpha * (0.88 + tintMix * 0.1)).toFixed(2)})`;
         }
         ctx.fill();

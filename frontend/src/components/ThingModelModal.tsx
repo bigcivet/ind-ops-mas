@@ -648,7 +648,7 @@ export function ThingModelModal({
                 </span>
               )}
               {item.enabled !== false && item.severity === "critical" && (
-                <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                <span className="inline-flex items-center rounded-full border border-[var(--fault-border)] bg-[var(--fault-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--fault)]">
                   严重
                 </span>
               )}
@@ -662,8 +662,8 @@ export function ThingModelModal({
                     className={cn(
                       "font-medium",
                       evalLast.exceeded
-                        ? "text-rose-600 dark:text-rose-400"
-                        : "text-[var(--text-primary)]",
+                        ? "text-[var(--fault)]"
+                        : "text-[var(--text)]",
                     )}
                   >
                     {item.last_value.toFixed(dec)}
@@ -675,7 +675,7 @@ export function ThingModelModal({
                 {evalLast.exceeded && (
                   <span
                     title="最近读数已越限"
-                    className="h-1.5 w-1.5 rounded-full bg-rose-500/90 dark:bg-rose-400"
+                    className="h-1.5 w-1.5 rounded-full bg-[var(--fault)]"
                   />
                 )}
               </span>
@@ -781,7 +781,7 @@ export function ThingModelModal({
                     setEditingKey(null);
                     setConfirmDeleteKey(item.metric_key);
                   }}
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--fault-border)] hover:text-[var(--fault)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -803,7 +803,7 @@ export function ThingModelModal({
             >
               <div className="space-y-3 px-4 py-3.5">
                 {item.source === "discovered" && (
-                  <p className="m-0 text-[11px] text-sky-700 dark:text-sky-300">
+                  <p className="m-0 text-[11px] text-[var(--accent)]">
                     保存配置后将自动纳管并升级为自定义指标，实时纳入异常检测与告警去重。
                   </p>
                 )}
@@ -924,7 +924,7 @@ export function ThingModelModal({
                 </div>
 
                 {editError && (
-                  <div className="flex items-start gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                  <div className="flex items-start gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3 py-2 text-xs text-[var(--fault)]">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{editError}</span>
                   </div>
@@ -1018,7 +1018,7 @@ export function ThingModelModal({
                       {data.discovered_count > 0 && (
                         <>
                           <span className="opacity-45">·</span>
-                          <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400">
+                          <span className="font-mono tabular-nums text-[var(--accent)]">
                             待纳管 {data.discovered_count} 项
                           </span>
                         </>
@@ -1231,7 +1231,7 @@ export function ThingModelModal({
                     </div>
 
                     {createError && (
-                      <div className="flex items-start gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                      <div className="flex items-start gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3 py-2 text-xs text-[var(--fault)]">
                         <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                         <span>{createError}</span>
                       </div>
@@ -1272,7 +1272,7 @@ export function ThingModelModal({
             </AnimatePresence>
 
             {errorMsg && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3.5 py-2.5 text-xs text-[var(--fault)]">
                 <div className="flex items-center gap-2">
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{errorMsg}</span>
@@ -1386,7 +1386,7 @@ export function ThingModelModal({
                 </RippleButton>
               )}
               <RippleButton
-                variant="apple"
+                variant="glass"
                 size="sm"
                 data-thing-model-close-btn="true"
                 onClick={() => requestClose()}

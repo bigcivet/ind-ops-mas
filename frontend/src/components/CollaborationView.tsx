@@ -1248,7 +1248,11 @@ export const CollaborationView = memo(function CollaborationView({
                   <div
                     aria-hidden="true"
                     data-markdown-fade-mask="true"
-                    className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[var(--surface)] via-[var(--surface)]/85 to-transparent"
+                    style={{
+                      background:
+                        "linear-gradient(to top, var(--surface) 15%, transparent 100%)",
+                    }}
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-14"
                   />
                 )}
               </div>

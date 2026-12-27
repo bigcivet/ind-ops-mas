@@ -954,10 +954,10 @@ export function KnowledgeView({
   const previewMeta = previewDoc ?? previewSummary;
 
   return (
-    <div data-knowledge-view="true" className="mx-auto max-w-5xl space-y-5">
+    <div data-knowledge-view="true" className="w-full space-y-5">
       {/* Editorial Header + Main Actions */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h2 className="m-0 font-serif-display text-[28px] sm:text-[30px] leading-tight text-[var(--text)]">
           SOP 维修手册知识库
         </h2>
 
@@ -999,7 +999,7 @@ export function KnowledgeView({
             aria-label="刷新知识库手册"
             onClick={() => void loadAll(true)}
             disabled={refreshing}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
           </button>
@@ -1009,51 +1009,52 @@ export function KnowledgeView({
       {/* Compact Single-Line Knowledge Posture Summary Bar */}
       <AppleSurface
         as="section"
+        spotlight={false}
         data-kb-summary-bar="true"
-        className="liquid-glass-elevated flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl px-5 py-3.5"
+        className="claude-card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-3.5"
       >
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
           <div className="flex items-baseline gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">总手册</span>
             <span
               data-kb-stat-total="true"
-              className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]"
+              className="font-mono text-base font-medium tabular-nums text-[var(--text)]"
             >
               <NumberTicker value={summaryStats.total} />
             </span>
           </div>
 
-          <span className="hidden h-3.5 w-px bg-[var(--glass-hairline)] sm:inline-block" />
+          <span className="hidden h-3.5 w-px bg-[var(--border)] sm:inline-block" />
 
           <div className="flex items-baseline gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">自定义</span>
             <span
               data-kb-stat-custom="true"
-              className="font-mono text-base font-semibold tabular-nums text-emerald-600 dark:text-emerald-400"
+              className="font-mono text-base font-medium tabular-nums text-[var(--ok)]"
             >
               <NumberTicker value={summaryStats.customCount} />
             </span>
           </div>
 
-          <span className="hidden h-3.5 w-px bg-[var(--glass-hairline)] sm:inline-block" />
+          <span className="hidden h-3.5 w-px bg-[var(--border)] sm:inline-block" />
 
           <div className="flex items-baseline gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">预置 SOP</span>
             <span
               data-kb-stat-builtin="true"
-              className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]"
+              className="font-mono text-base font-medium tabular-nums text-[var(--text)]"
             >
               <NumberTicker value={summaryStats.builtinCount} />
             </span>
           </div>
 
-          <span className="hidden h-3.5 w-px bg-[var(--glass-hairline)] sm:inline-block" />
+          <span className="hidden h-3.5 w-px bg-[var(--border)] sm:inline-block" />
 
           <div className="flex items-baseline gap-1.5">
             <span className="text-[11px] text-[var(--text-muted)]">活跃索引切片</span>
             <span
               data-kb-stat-chunks="true"
-              className="font-mono text-base font-semibold tabular-nums text-[var(--text-primary)]"
+              className="font-mono text-base font-medium tabular-nums text-[var(--text)]"
             >
               <NumberTicker value={summaryStats.activeChunks} />
             </span>
@@ -1064,12 +1065,9 @@ export function KnowledgeView({
           {knowledgeMcpEnabled ? (
             <span
               data-kb-mcp-badge="online"
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--ok)]"
             >
-              <span className="relative flex h-1.5 w-1.5">
-                <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              </span>
+              <span className="inline-flex h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
               <span className="font-mono">knowledge-mcp</span>
               <span>· 0s 热重载在线</span>
             </span>
@@ -1078,9 +1076,9 @@ export function KnowledgeView({
               type="button"
               data-kb-mcp-badge="offline"
               onClick={onJumpToMcp}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 transition-opacity hover:opacity-85 cursor-pointer"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--warn-border)] bg-[var(--warn-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--warn)] transition-opacity hover:opacity-85 cursor-pointer"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--warn)]" />
               <span className="font-mono">knowledge-mcp</span>
               <span>已停用 · 点击前往恢复</span>
             </button>
@@ -1090,7 +1088,7 @@ export function KnowledgeView({
 
       {/* Error Banner */}
       {errorMsg && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
@@ -1105,14 +1103,14 @@ export function KnowledgeView({
       {deviceFilterId && (
         <div
           data-kb-device-context-banner="true"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/8 px-4 py-3 text-xs"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--ok-border)] bg-[var(--ok-soft)] px-4 py-3 text-xs"
         >
           <div className="flex flex-wrap items-center gap-2">
-            <BookOpen className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            <BookOpen className="h-3.5 w-3.5 text-[var(--ok)]" />
             <span className="text-[var(--text-secondary)]">
               当前已筛选设备专属手册：
             </span>
-            <code className="rounded-md border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 font-mono text-[11.5px] font-semibold text-emerald-700 dark:text-emerald-300">
+            <code className="rounded-md border border-[var(--ok-border)] bg-[var(--surface)] px-2 py-0.5 font-mono text-[11.5px] font-semibold text-[var(--ok)]">
               {deviceFilterId}
             </code>
             {filterDeviceObj && (
@@ -1181,7 +1179,7 @@ export function KnowledgeView({
                 data-kb-filter-tab={tab.id}
                 onClick={() => setScopeFilter(tab.id)}
                 className={cn(
-                  "relative rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                   active
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -1227,7 +1225,8 @@ export function KnowledgeView({
       {/* SOP Manual List */}
       <AppleSurface
         as="section"
-        className="liquid-glass-elevated overflow-hidden rounded-2xl"
+        spotlight={false}
+        className="claude-card overflow-hidden"
       >
         {loading && docs.length === 0 ? (
           <div className="space-y-2 p-4">
@@ -1408,7 +1407,7 @@ export function KnowledgeView({
                             title="删除此手册"
                             data-kb-delete-btn={doc.doc_id}
                             onClick={() => setDeleteTarget(doc)}
-                            className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer disabled:opacity-45"
+                            className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--fault-border)] hover:text-[var(--fault)] cursor-pointer disabled:opacity-45"
                           >
                             <Trash2 className="h-3 w-3" />
                           </button>
@@ -1518,8 +1517,8 @@ export function KnowledgeView({
                     "flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed px-4 py-6 text-center transition-colors cursor-pointer",
                     submittingCreate && "pointer-events-none opacity-60",
                     draggingFile
-                      ? "border-sky-400 bg-sky-500/8"
-                      : "border-[var(--glass-border-strong)] bg-[var(--glass-subtle-bg)] hover:bg-[var(--surface-hover)]",
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                      : "border-[var(--border-strong)] bg-[var(--glass-subtle-bg)] hover:bg-[var(--surface-hover)]",
                   )}
                 >
                   {selectedFile ? (
@@ -1565,7 +1564,7 @@ export function KnowledgeView({
                 </div>
 
                 {fileError && (
-                  <p className="m-0 text-xs text-rose-600 dark:text-rose-400">
+                  <p className="m-0 text-xs text-[var(--fault)]">
                     {fileError}
                   </p>
                 )}
@@ -1757,7 +1756,7 @@ export function KnowledgeView({
                   ))}
                 </div>
               ) : previewError ? (
-                <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+                <div className="rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
                   {previewError}
                 </div>
               ) : previewDoc && previewDoc.chunks.length > 0 ? (
@@ -2106,7 +2105,7 @@ export function KnowledgeView({
               className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1"
             >
               {sandboxError && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3.5 py-2.5 text-xs text-[var(--fault)]">
                   <span>
                     {sandboxError.code ? `[${sandboxError.code}] ` : ""}
                     {sandboxError.message}
@@ -2203,7 +2202,7 @@ export function KnowledgeView({
                                 )}
                               </div>
 
-                              <span className="shrink-0 pt-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                              <span className="shrink-0 pt-0.5 font-mono text-xs font-semibold tabular-nums text-[var(--ok)]">
                                 {pct}%
                               </span>
                             </div>

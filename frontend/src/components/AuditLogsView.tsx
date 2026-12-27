@@ -40,9 +40,9 @@ function statusLabel(status: AuditLogStatus): string {
 }
 
 function statusDotClass(status: AuditLogStatus): string {
-  if (status === "success") return "bg-emerald-500";
-  if (status === "blocked") return "bg-amber-500";
-  return "bg-rose-500";
+  if (status === "success") return "bg-[var(--ok)]";
+  if (status === "blocked") return "bg-[var(--warn)]";
+  return "bg-[var(--fault)]";
 }
 
 export function AuditLogsView({ userRole }: { userRole: UserRole }) {
@@ -237,23 +237,23 @@ export function AuditLogsView({ userRole }: { userRole: UserRole }) {
 
   if (userRole !== "admin") {
     return (
-      <section className="rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] p-8 text-center text-sm text-[var(--text-secondary)]">
+      <section className="claude-card p-8 text-center text-sm text-[var(--text-secondary)]">
         仅管理员可查看审计日志
       </section>
     );
   }
 
   return (
-    <div className="space-y-4">
+    <div className="w-full space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h1 className="m-0 font-serif-display text-[28px] sm:text-[30px] leading-tight text-[var(--text)]">
           安全审计日志
         </h1>
         <button
           type="button"
           onClick={() => void load()}
           disabled={loading}
-          className="inline-flex h-9 shrink-0 items-center gap-2 rounded-xl border border-[var(--glass-border)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+          className="claude-btn-secondary h-8 px-3.5 text-xs disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           刷新
@@ -354,19 +354,19 @@ export function AuditLogsView({ userRole }: { userRole: UserRole }) {
       </div>
 
       {error && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+        <div className="flex items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
           <span>{error}</span>
           <button
             type="button"
             onClick={() => void load()}
-            className="shrink-0 font-medium underline-offset-2 hover:underline"
+            className="shrink-0 font-medium underline-offset-2 hover:underline cursor-pointer"
           >
             重试
           </button>
         </div>
       )}
 
-      <section className="overflow-hidden rounded-2xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)]">
+      <section className="claude-card overflow-hidden">
         {loading && !data ? (
           <div className="p-8 text-center text-xs text-[var(--text-muted)]">
             正在读取审计记录…
@@ -376,46 +376,54 @@ export function AuditLogsView({ userRole }: { userRole: UserRole }) {
             暂无符合条件的审计记录
           </div>
         ) : (
-          <div className="divide-y divide-[var(--glass-hairline)]">
-            {data.items.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSelected(item)}
-                className="grid w-full min-w-0 grid-cols-1 gap-1.5 px-4 py-3 text-left transition-colors hover:bg-[var(--surface-hover)] sm:grid-cols-[145px_minmax(0,1fr)_90px_100px] sm:items-center sm:gap-3 sm:px-5"
-              >
-                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                  {formatTimestamp(item.created_at)}
-                </span>
-                <span className="min-w-0">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <i
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(item.status)}`}
-                      aria-hidden="true"
-                    />
-                    <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-                      {item.tool_name}
+          <>
+            <div className="hidden sm:grid sm:grid-cols-[155px_minmax(0,1fr)_84px_92px] sm:items-center sm:gap-3 border-b border-[var(--border)] px-5 py-2.5 text-[12px] font-medium text-[var(--text-muted)]">
+              <span>时间</span>
+              <span>工具 / 调用详情</span>
+              <span>状态</span>
+              <span>耗时</span>
+            </div>
+            <div className="divide-y divide-[var(--border)]">
+              {data.items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSelected(item)}
+                  className="grid w-full min-w-0 grid-cols-1 gap-1.5 px-4 py-3.5 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer sm:grid-cols-[155px_minmax(0,1fr)_84px_92px] sm:items-center sm:gap-3 sm:px-5"
+                >
+                  <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
+                    {formatTimestamp(item.created_at)}
+                  </span>
+                  <span className="min-w-0">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <i
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDotClass(item.status)}`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate font-mono text-xs font-medium text-[var(--text)]">
+                        {item.tool_name}
+                      </span>
+                      <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                        {item.server_name} · {item.caller_agent}
+                      </span>
                     </span>
-                    <span className="truncate text-[10px] text-[var(--text-muted)]">
-                      {item.server_name} · {item.caller_agent}
+                    <span className="mt-1 block truncate pl-3.5 text-[11.5px] text-[var(--text-muted)]">
+                      {item.error_message || item.result_summary || item.args_summary}
                     </span>
                   </span>
-                  <span className="mt-1 block truncate pl-3.5 text-[11px] text-[var(--text-muted)]">
-                    {item.error_message || item.result_summary || item.args_summary}
+                  <span className="text-[11.5px] text-[var(--text-secondary)]">
+                    {statusLabel(item.status)}
                   </span>
-                </span>
-                <span className="text-[11px] text-[var(--text-secondary)]">
-                  {statusLabel(item.status)}
-                </span>
-                <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                  {item.latency_ms} ms
-                </span>
-              </button>
-            ))}
-          </div>
+                  <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
+                    {item.latency_ms} ms
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
         )}
 
-        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--glass-hairline)] px-4 py-3 text-[11px] text-[var(--text-muted)]">
+        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] px-5 py-3 text-[11.5px] text-[var(--text-muted)]">
           <span>
             第 {currentPage} / {pageCount} 页（共 {data?.total ?? 0} 条）
           </span>
@@ -476,10 +484,10 @@ export function AuditLogsView({ userRole }: { userRole: UserRole }) {
                 <button
                   type="button"
                   onClick={() => void copyTraceId()}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-3 py-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  className="claude-btn-secondary h-8 px-3.5 text-xs"
                 >
                   {copied ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    <Check className="h-3.5 w-3.5 text-[var(--ok)]" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
