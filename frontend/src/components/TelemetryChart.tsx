@@ -727,7 +727,7 @@ export const TelemetryChart = memo(function TelemetryChart({
     return (
       <div
         data-metrics-all-hidden="true"
-        className="flex h-[360px] flex-col items-center justify-center gap-3 px-6 text-center"
+        className="monitor-chart-canvas flex flex-col items-center justify-center gap-3 px-6 text-center"
       >
         <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
           <SlidersHorizontal className="h-4 w-4" />
@@ -751,15 +751,15 @@ export const TelemetryChart = memo(function TelemetryChart({
   }
 
   return (
-    <div className="space-y-4">
-      {/* Apple Stocks Hero Primary Reading + Frameless Inline Spec Strip (0.000px jitter lock) */}
+    <div className="space-y-2.5">
+      {/* Compact Hero Primary Reading + Inline Spec Strip (0.000px jitter lock) */}
       {stats && activeMetric ? (
-        <div className="space-y-2.5" data-hero-telemetry="true">
-          <div className="flex h-[46px] sm:h-[50px] items-baseline justify-between gap-x-3 sm:gap-x-4">
-            <div className="flex min-w-0 items-baseline gap-x-3 sm:gap-x-3.5 overflow-hidden">
+        <div className="space-y-1" data-hero-telemetry="true">
+          <div className="flex h-[34px] sm:h-[38px] items-baseline justify-between gap-x-3">
+            <div className="flex min-w-0 items-baseline gap-x-2.5 sm:gap-x-3 overflow-hidden">
               <div
                 data-hero-reading="true"
-                className="flex h-[44px] sm:h-[48px] shrink-0 items-baseline whitespace-nowrap font-mono text-[32px] sm:text-[38px] font-medium leading-none tracking-[-0.02em] tabular-nums text-[var(--text)]"
+                className="flex h-[32px] sm:h-[36px] shrink-0 items-baseline whitespace-nowrap font-mono text-[26px] sm:text-[30px] font-medium leading-none tracking-[-0.02em] tabular-nums text-[var(--text)]"
               >
                 <span
                   className={cn(
@@ -781,7 +781,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   )}
                 </span>
                 {activeMetric.unit && (
-                  <span className="ml-1.5 font-sans text-sm font-normal leading-none tracking-normal text-[var(--text-muted)]">
+                  <span className="ml-1 font-sans text-xs font-normal leading-none tracking-normal text-[var(--text-muted)]">
                     {activeMetric.unit}
                   </span>
                 )}
@@ -792,7 +792,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   title={trendTitle}
                   data-trend-indicator={stats.trendDirection}
                   className={cn(
-                    "min-w-0 truncate whitespace-nowrap text-[13px] leading-none font-medium tabular-nums",
+                    "min-w-0 truncate whitespace-nowrap text-[12px] leading-none font-medium tabular-nums",
                     stats.isExceeded
                       ? isCriticalRule
                         ? "text-[var(--fault)]"
@@ -810,12 +810,12 @@ export const TelemetryChart = memo(function TelemetryChart({
             </span>
           </div>
 
-          {/* Borderless Apple Spec Strip (Strict single-line height on sm+ for 0.000px shift) */}
+          {/* Borderless Inline Spec Strip (Strict single-line height on sm+ for 0.000px shift) */}
           <div
             data-secondary-stats="true"
-            className="flex min-h-[20px] sm:h-[20px] flex-wrap sm:flex-nowrap items-center gap-x-3.5 sm:gap-x-5 gap-y-1 text-xs leading-[20px] overflow-hidden"
+            className="flex min-h-[18px] sm:h-[18px] flex-wrap sm:flex-nowrap items-center gap-x-3 sm:gap-x-4 gap-y-0.5 text-[11.5px] leading-[18px] overflow-hidden"
           >
-            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
+            <div className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">峰值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
                 {stats.peak !== null && Number.isFinite(stats.peak) ? (
@@ -828,7 +828,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   "—"
                 )}
                 {activeMetric.unit && stats.peak !== null && (
-                  <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
+                  <span className="ml-0.5 text-[10.5px] font-normal text-[var(--text-muted)]">
                     {activeMetric.unit}
                   </span>
                 )}
@@ -837,7 +837,7 @@ export const TelemetryChart = memo(function TelemetryChart({
 
             <span className="text-[var(--glass-border-strong)] select-none">·</span>
 
-            <div className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
+            <div className="inline-flex shrink-0 items-baseline gap-1 whitespace-nowrap">
               <span className="text-[var(--text-muted)]">均值</span>
               <span className="font-mono font-medium tabular-nums text-[var(--text-secondary)]">
                 {stats.avg !== null && Number.isFinite(stats.avg) ? (
@@ -850,7 +850,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   "—"
                 )}
                 {activeMetric.unit && stats.avg !== null && (
-                  <span className="ml-0.5 text-[11px] font-normal text-[var(--text-muted)]">
+                  <span className="ml-0.5 text-[10.5px] font-normal text-[var(--text-muted)]">
                     {activeMetric.unit}
                   </span>
                 )}
@@ -859,19 +859,19 @@ export const TelemetryChart = memo(function TelemetryChart({
 
             <span className="text-[var(--glass-border-strong)] select-none">·</span>
 
-            <div className="inline-flex min-w-0 items-baseline gap-1.5 whitespace-nowrap">
+            <div className="inline-flex min-w-0 items-baseline gap-1 whitespace-nowrap">
               <span className="shrink-0 text-[var(--text-muted)]">额定阈值</span>
               {activeMetric.enabled === false ? (
                 <span
                   data-threshold-summary="disabled"
-                  className="font-sans text-[11.5px] text-[var(--text-muted)]"
+                  className="font-sans text-[11px] text-[var(--text-muted)]"
                 >
                   已禁用告警
                 </span>
               ) : thresholdRangeText ? (
                 <span
                   data-threshold-summary="true"
-                  className="inline-flex items-center gap-1.5 font-mono font-medium tabular-nums text-[var(--text-secondary)]"
+                  className="inline-flex items-center gap-1 font-mono font-medium tabular-nums text-[var(--text-secondary)]"
                 >
                   <span>{thresholdRangeText}</span>
                   {activeMetric.severity === "critical" && (
@@ -886,7 +886,7 @@ export const TelemetryChart = memo(function TelemetryChart({
               ) : (
                 <span
                   data-threshold-summary="unset"
-                  className="inline-flex items-center gap-2 font-sans font-normal text-[var(--text-muted)]"
+                  className="inline-flex items-center gap-1.5 font-sans font-normal text-[var(--text-muted)]"
                 >
                   <span>未设阈值</span>
                   {userRole === "admin" && onOpenThingModel && (
@@ -894,7 +894,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       type="button"
                       data-inline-config-metric-btn="true"
                       onClick={onOpenThingModel}
-                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--accent)] underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded"
+                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded"
                     >
                       <span>配置物模型指标</span>
                     </button>
@@ -906,9 +906,9 @@ export const TelemetryChart = memo(function TelemetryChart({
         </div>
       ) : (
         loading && (
-          <div className="space-y-3">
-            <Skeleton className="h-[46px] sm:h-[50px] w-48 rounded-xl" />
-            <Skeleton className="h-[20px] w-72 rounded-md" />
+          <div className="space-y-2">
+            <Skeleton className="h-[34px] sm:h-[38px] w-44 rounded-xl" />
+            <Skeleton className="h-[18px] w-64 rounded-md" />
           </div>
         )
       )}
@@ -1079,16 +1079,16 @@ export const TelemetryChart = memo(function TelemetryChart({
         </div>
       )}
 
-      {/* Airy Unobstructed Recharts AreaChart Canvas (Strict 296px height lock) */}
+      {/* Airy Unobstructed Recharts AreaChart Canvas (Adaptive zero-scroll height) */}
       <div>
         {loading ? (
-          <Skeleton className="h-[296px] w-full rounded-2xl" />
+          <Skeleton className="monitor-chart-canvas w-full rounded-2xl" />
         ) : chartData.length === 0 ? (
           <div
             data-telemetry-empty="true"
-            className="flex h-[296px] flex-col items-center justify-center gap-3 px-6 text-center"
+            className="monitor-chart-canvas flex flex-col items-center justify-center gap-2.5 px-6 text-center"
           >
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
               <Radio className="h-4 w-4" />
             </div>
             <div className="space-y-1">
@@ -1109,9 +1109,9 @@ export const TelemetryChart = memo(function TelemetryChart({
         ) : !stats?.hasSeriesPoints && activeMetric ? (
           <div
             data-metric-no-points="true"
-            className="flex h-[296px] flex-col items-center justify-center gap-3 px-6 text-center"
+            className="monitor-chart-canvas flex flex-col items-center justify-center gap-2.5 px-6 text-center"
           >
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--glass-pill-bg)] text-[var(--text-muted)]">
               <Radio className="h-4 w-4" />
             </div>
             <div className="space-y-1">
@@ -1134,12 +1134,12 @@ export const TelemetryChart = memo(function TelemetryChart({
         ) : (
           <div
             data-telemetry-chart-canvas="true"
-            className="h-[296px] w-full overflow-hidden"
+            className="monitor-chart-canvas w-full overflow-hidden"
           >
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
-                margin={{ top: 14, right: 14, left: 0, bottom: 2 }}
+                margin={{ top: 10, right: 12, left: 0, bottom: 2 }}
               >
                 <defs>
                   <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">

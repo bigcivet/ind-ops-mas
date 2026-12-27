@@ -1134,9 +1134,14 @@ export function App() {
       <AmbientMeshBackground />
       {toasterNode}
 
-      {/* Minimal Claude-Style Editorial Top Bar (Max 1100px, Warm Border, Zero Glow) */}
+      {/* Minimal Claude-Style Editorial Top Bar (Matches monitor 1340px width on monitor tab) */}
       <header className="sticky top-0 z-40 w-full border-b border-[var(--border)] bg-[var(--bg)]">
-        <div className="mx-auto grid h-14 max-w-[1100px] grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-3 px-3 sm:px-6">
+        <div
+          className={cn(
+            "mx-auto grid h-14 grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-3 px-3 sm:px-6",
+            activeTab === "monitor" ? "max-w-[1340px]" : "max-w-[1100px]",
+          )}
+        >
           {/* Left Column: Serif System Name (Weight 500, No Gradient, No Decoration) */}
           <button
             type="button"
@@ -1852,8 +1857,15 @@ export function App() {
           document.body,
         )}
 
-      {/* Main Content Stage (Max 1100px Centered with Generous Margins) */}
-      <main className="mx-auto w-full max-w-[1100px] flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-7 md:pb-12">
+      {/* Main Content Stage (1100px default; widened to 1340px on monitor for zero-scroll split view) */}
+      <main
+        className={cn(
+          "mx-auto w-full flex-1 px-4 pb-24 sm:px-6",
+          activeTab === "monitor"
+            ? "max-w-[1340px] pt-3 sm:pt-3.5 md:pb-4"
+            : "max-w-[1100px] pt-6 sm:pt-7 md:pb-12",
+        )}
+      >
         {/* Lightweight Secondary Sub-Navigation Strip When Inside Platform Config Domain */}
         {isConfigActive && (
           <div
