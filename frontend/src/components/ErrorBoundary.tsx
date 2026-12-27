@@ -25,21 +25,21 @@ export class ErrorBoundary extends React.Component<
   override render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen items-center justify-center p-6">
-          <div className="liquid-glass-elevated max-w-md rounded-2xl p-7 text-center">
-            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-rose-500">
+        <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] p-6">
+          <div className="claude-card max-w-md p-7 text-center">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]">
               <AlertTriangle className="h-5 w-5" />
             </div>
-            <h2 className="mt-4 text-base font-semibold text-[var(--text-primary)]">
+            <h2 className="mt-4 font-serif-display text-[22px] text-[var(--text)]">
               控制台渲染遇到异常
             </h2>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
               {this.state.message}
             </p>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="apple-cta-surface mt-5 inline-flex items-center gap-2 rounded-full bg-[#18181b] px-5 py-2 text-xs font-medium text-white hover:bg-[#27272a] dark:bg-white dark:text-[#09090b] dark:hover:bg-zinc-200 cursor-pointer"
+              className="claude-btn-primary mt-5 h-9 px-5 text-xs"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               重新加载控制台

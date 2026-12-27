@@ -10,8 +10,8 @@ export const Card = React.forwardRef<HTMLDivElement, CardProps>(
     <div
       ref={ref}
       className={cn(
-        "industrial-card rounded-xl",
-        interactive && "industrial-card-interactive",
+        "claude-card",
+        interactive && "transition-colors hover:border-[var(--border-strong)]",
         className,
       )}
       {...props}

@@ -131,12 +131,12 @@ const DEVICE_TYPE_PRESETS = [
 ];
 
 const STATUS_DOT: Record<DeviceStatus, { label: string; dot: string }> = {
-  running: { label: "运行中", dot: "bg-emerald-500/90" },
-  idle: { label: "待机", dot: "bg-zinc-400/75" },
-  warning: { label: "预警", dot: "bg-amber-400/90" },
-  fault: { label: "故障", dot: "bg-rose-400/95" },
-  maintenance: { label: "维护中", dot: "bg-sky-400/90" },
-  offline: { label: "离线", dot: "bg-zinc-500/75" },
+  running: { label: "运行中", dot: "bg-[var(--ok)]" },
+  idle: { label: "待机", dot: "bg-[var(--text-muted)]" },
+  warning: { label: "预警", dot: "bg-[var(--warn)]" },
+  fault: { label: "故障", dot: "bg-[var(--fault)]" },
+  maintenance: { label: "维护中", dot: "bg-[var(--text-muted)]" },
+  offline: { label: "离线", dot: "bg-[var(--text-muted)]" },
 };
 
 const EXTERNAL_MQTT_STATUS_META: Record<
@@ -1545,7 +1545,7 @@ export function AssetIngestView({
       {/* Compact Editorial Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <h2 className="m-0 font-serif-display text-[28px] sm:text-[30px] leading-tight text-[var(--text)]">
             设备接入与产线管理
           </h2>
         </div>
@@ -1578,7 +1578,7 @@ export function AssetIngestView({
             aria-label="刷新设备接入状态"
             onClick={() => void loadAll(true)}
             disabled={refreshing}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
           </button>
@@ -1588,33 +1588,29 @@ export function AssetIngestView({
       {/* Section 1: Streamlined Unified Protocol Data-Plane Live Status Bar */}
       <AppleSurface
         as="section"
+        spotlight={false}
         data-ingest-status-bar="true"
-        className="liquid-glass-elevated liquid-glass-rim rounded-2xl px-4 py-3.5 space-y-3"
+        className="claude-card px-4 py-3.5 space-y-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="relative flex h-2 w-2">
-              {ingestStatus?.mqtt_connected && (
-                <span className="animate-pulse-ring absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
+            <span
+              className={cn(
+                "inline-flex h-2 w-2 rounded-full",
+                ingestStatus?.mqtt_connected
+                  ? "bg-[var(--ok)]"
+                  : ingestStatus?.broker_mode === "disabled"
+                    ? "bg-[var(--text-muted)]"
+                    : "bg-[var(--fault)]",
               )}
-              <span
-                className={cn(
-                  "relative inline-flex h-2 w-2 rounded-full",
-                  ingestStatus?.mqtt_connected
-                    ? "bg-emerald-500"
-                    : ingestStatus?.broker_mode === "disabled"
-                      ? "bg-zinc-400"
-                      : "bg-amber-400",
-                )}
-              />
-            </span>
-            <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
+            />
+            <span className="font-mono text-xs font-medium text-[var(--text)]">
               {brokerLabel}
             </span>
             <Badge variant={ingestStatus?.mqtt_subscriber_active ? "ok" : "neutral"}>
               {ingestStatus?.mqtt_subscriber_active ? "MQTT 订阅就绪" : "MQTT 待命"}
             </Badge>
-            <Badge variant={ingestStatus?.live_stream_running ? "info" : "neutral"}>
+            <Badge variant="neutral">
               {ingestStatus?.live_stream_running ? "实时协议流运行中" : "实时流待命"}
             </Badge>
             {(ingestStatus?.custom_mqtt_devices ?? 0) > 0 && (
@@ -1643,12 +1639,12 @@ export function AssetIngestView({
               type="button"
               data-public-endpoints-btn="true"
               onClick={openPublicEndpointsModal}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              className="claude-btn-secondary h-7 px-3 text-[11.5px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
             >
               <Globe className="h-3 w-3" />
               <span>公网接入地址</span>
               {publicEndpoints?.source === "custom" && (
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
               )}
             </button>
           </div>
@@ -1738,7 +1734,7 @@ export function AssetIngestView({
       </AppleSurface>
 
       {errorMsg && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+        <div className="flex items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
@@ -1752,14 +1748,14 @@ export function AssetIngestView({
       {canWrite && justCreatedConn && (
         <div
           data-just-created-banner="true"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] px-4 py-3 text-xs"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--ok-border)] bg-[var(--ok-soft)] px-4 py-3 text-xs"
         >
           <div className="min-w-0">
-            <span className="font-medium text-emerald-800 dark:text-emerald-200">
+            <span className="font-medium text-[var(--ok)]">
               设备 <code className="font-mono">{justCreatedConn.device.device_id}</code>（
               {justCreatedConn.device.name}）已创建就绪
             </span>
-            <span className="ml-2 text-emerald-700/85 dark:text-emerald-300/85">
+            <span className="ml-2 text-[var(--text-secondary)]">
               可立即查看 X-Device-Token 与推送命令，或发送首帧 HTTP 测试遥测。
             </span>
           </div>
@@ -1813,7 +1809,7 @@ export function AssetIngestView({
                 aria-label={`删除当前产线 ${selectedLineSummary.line_id}`}
                 data-mobile-delete-selected-line="true"
                 onClick={() => requestDeleteLineFromSummary(selectedLineSummary)}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               >
                 <Trash2 className="h-3 w-3" />
                 <span>删除产线</span>
@@ -1844,7 +1840,8 @@ export function AssetIngestView({
           className="hidden lg:block"
         >
         <AppleSurface
-          className="liquid-glass-elevated flex flex-col overflow-hidden rounded-2xl"
+          spotlight={false}
+          className="claude-card flex flex-col overflow-hidden"
         >
           <div className="space-y-2.5 border-b border-[var(--glass-hairline)] p-3.5">
             <div className="flex items-center justify-between gap-2">
@@ -1866,7 +1863,7 @@ export function AssetIngestView({
                   aria-label="快速新建产线"
                   title="新建产线"
                   onClick={openCreateLineModal}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
@@ -1883,7 +1880,7 @@ export function AssetIngestView({
                 placeholder="搜索产线名称或 ID…"
                 aria-label="搜索产线"
                 data-assets-line-search="true"
-                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               />
               {lineSearchQuery && (
                 <button
@@ -1910,14 +1907,14 @@ export function AssetIngestView({
                 setCurrentPage(1);
               }}
               className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                 selectedLineFilter === "all"
-                  ? "bg-black/[0.06] dark:bg-white/[0.09] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
-                  : "hover:bg-[var(--surface-subtle)]",
+                  ? "bg-[var(--surface-hover)] border border-[var(--border)]"
+                  : "border border-transparent hover:bg-[var(--surface-subtle)]",
               )}
             >
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)]">
                   <span>全部产线</span>
                   <span className="font-mono text-[10.5px] font-normal tabular-nums text-[var(--text-muted)]">
                     {lines.length} 条
@@ -1925,13 +1922,13 @@ export function AssetIngestView({
                 </div>
                 <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                   <span>设备 {lineTotals.deviceCount}</span>
-                  <span className="text-emerald-600/90 dark:text-emerald-400/90">
+                  <span className="text-[var(--ok)]">
                     在线 {lineTotals.onlineCount}
                   </span>
                   <span
                     className={cn(
                       lineTotals.alertCount > 0
-                        ? "font-medium text-amber-600 dark:text-amber-400"
+                        ? "font-medium text-[var(--warn)]"
                         : "text-[var(--text-muted)]",
                     )}
                   >
@@ -1979,10 +1976,10 @@ export function AssetIngestView({
                     data-line-card={line.line_id}
                     data-selected={isSelected ? "true" : undefined}
                     className={cn(
-                      "group relative flex items-start gap-1 rounded-xl p-1 transition-colors",
+                      "group relative flex items-start gap-1 rounded-xl border p-1 transition-colors",
                       isSelected
-                        ? "bg-black/[0.06] dark:bg-white/[0.09] ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.1]"
-                        : "hover:bg-[var(--surface-subtle)]",
+                        ? "border-[var(--border)] bg-[var(--surface-hover)]"
+                        : "border-transparent hover:bg-[var(--surface-subtle)]",
                     )}
                   >
                     <button
@@ -1994,16 +1991,16 @@ export function AssetIngestView({
                         setSelectedLineFilter(line.line_id);
                         setCurrentPage(1);
                       }}
-                      className="min-w-0 flex-1 rounded-lg px-1.5 py-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                      className="min-w-0 flex-1 rounded-lg px-1.5 py-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                     >
                       <div className="flex items-center gap-1.5">
                         {hasAlert && (
                           <span
                             aria-hidden="true"
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-400"
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]"
                           />
                         )}
-                        <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                        <span className="truncate text-xs font-medium text-[var(--text)]">
                           {line.name}
                         </span>
                       </div>
@@ -2017,13 +2014,13 @@ export function AssetIngestView({
                       </div>
                       <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                         <span>设备 {line.device_count}</span>
-                        <span className="text-emerald-600/90 dark:text-emerald-400/90">
+                        <span className="text-[var(--ok)]">
                           在线 {line.online_count}
                         </span>
                         <span
                           className={cn(
                             hasAlert
-                              ? "font-medium text-amber-600 dark:text-amber-400"
+                              ? "font-medium text-[var(--warn)]"
                               : "text-[var(--text-muted)]",
                           )}
                         >
@@ -2038,7 +2035,7 @@ export function AssetIngestView({
                         aria-label={`删除产线 ${line.line_id}`}
                         data-line-delete-btn={line.line_id}
                         onClick={() => requestDeleteLineFromSummary(line)}
-                        className="mt-1 mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-colors hover:bg-rose-500/10 hover:text-rose-500 hover:opacity-100 focus-visible:opacity-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                        className="mt-1 mr-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] opacity-60 transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] hover:opacity-100 focus-visible:opacity-100 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -2084,7 +2081,7 @@ export function AssetIngestView({
                     setSelectedLineFilter("all");
                     setCurrentPage(1);
                   }}
-                  className="text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md px-1"
+                  className="text-[11px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-md px-1"
                 >
                   查看全部产线
                 </button>
@@ -2121,7 +2118,7 @@ export function AssetIngestView({
                 placeholder="搜索设备名 / device_id / 类型…"
                 aria-label="搜索台账设备"
                 data-assets-device-search="true"
-                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="h-8 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-8 pr-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--glass-border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               />
               {deviceSearchQuery && (
                 <button
@@ -2168,7 +2165,7 @@ export function AssetIngestView({
                         setCurrentPage(1);
                       }}
                       className={cn(
-                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         opt.id !== "all" && "font-mono",
                         active
                           ? "text-[var(--text-primary)]"
@@ -2217,7 +2214,7 @@ export function AssetIngestView({
                         setCurrentPage(1);
                       }}
                       className={cn(
-                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "relative whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         active
                           ? "text-[var(--text-primary)]"
                           : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -2240,7 +2237,7 @@ export function AssetIngestView({
           </div>
 
           {/* Device List Container */}
-          <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
+          <AppleSurface spotlight={false} className="claude-card overflow-hidden">
             {loading && devices.length === 0 ? (
               <div className="space-y-2 p-4">
                 {[0, 1, 2, 3].map((i) => (
@@ -2407,7 +2404,7 @@ export function AssetIngestView({
                           {isCustomMqtt && dev.external_mqtt_error && (
                             <div
                               data-device-ext-mqtt-error={dev.device_id}
-                              className="mt-1 truncate text-[11px] text-amber-600 dark:text-amber-400"
+                              className="mt-1 truncate text-[11px] text-[var(--warn)]"
                               title={dev.external_mqtt_error}
                             >
                               外部 Broker：{dev.external_mqtt_error}
@@ -2419,7 +2416,7 @@ export function AssetIngestView({
                               className={cn(
                                 "mt-1 truncate text-[11px]",
                                 dev.http_pull_last_ok === false
-                                  ? "text-amber-600 dark:text-amber-400"
+                                  ? "text-[var(--warn)]"
                                   : "text-[var(--text-muted)]",
                               )}
                               title={dev.http_pull_last_error || undefined}
@@ -2505,7 +2502,7 @@ export function AssetIngestView({
                                 type="button"
                                 aria-label={`编辑设备 ${dev.device_id}`}
                                 onClick={() => openEditDeviceModal(dev)}
-                                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                                className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                               >
                                 <Pencil className="h-3 w-3" />
                               </button>
@@ -2516,7 +2513,7 @@ export function AssetIngestView({
                               type="button"
                               aria-label={`删除设备 ${dev.device_id}`}
                               onClick={() => setDeleteDeviceTarget(dev)}
-                              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                             >
                               <Trash2 className="h-3 w-3" />
                             </button>
@@ -2548,7 +2545,7 @@ export function AssetIngestView({
                     data-assets-page-prev="true"
                     disabled={paginatedDevices.page <= 1}
                     onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
                     <span>上一页</span>
@@ -2563,7 +2560,7 @@ export function AssetIngestView({
                         Math.min(paginatedDevices.totalPages, p + 1),
                       )
                     }
-                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer disabled:pointer-events-none disabled:opacity-35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                   >
                     <span>下一页</span>
                     <ChevronRight className="h-3.5 w-3.5" />
@@ -2986,7 +2983,7 @@ export function AssetIngestView({
 
                     {deviceModalMode === "edit" && devHasExistingBrokerPass && (
                       <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                        <span className="inline-flex items-center gap-1 text-[var(--ok)]">
                           <ShieldCheck className="h-3.5 w-3.5" />
                           <span>
                             {devClearBrokerPass
@@ -3004,8 +3001,8 @@ export function AssetIngestView({
                           className={cn(
                             "rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
                             devClearBrokerPass
-                              ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
-                              : "text-[var(--text-muted)] hover:text-rose-500",
+                              ? "bg-[var(--fault-soft)] text-[var(--fault)]"
+                              : "text-[var(--text-muted)] hover:text-[var(--fault)]",
                           )}
                         >
                           {devClearBrokerPass ? "撤销清空" : "显式清空密码"}
@@ -3261,7 +3258,7 @@ export function AssetIngestView({
                             rule.enabled
                               ? "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)]"
                               : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)]/60 opacity-65",
-                            rangeInvalid && "border-rose-500/50",
+                            rangeInvalid && "border-[var(--fault)]",
                           )}
                         >
                           {/* Rule Card Header: Enable Switch + Metric Key / Type Badge + Severity + Delete */}
@@ -3282,8 +3279,8 @@ export function AssetIngestView({
                                 className={cn(
                                   "rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
                                   rule.is_builtin
-                                    ? "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
-                                    : "border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+                                    ? "border-[var(--border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)]"
+                                    : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]",
                                 )}
                               >
                                 {rule.is_builtin ? "通用" : "扩展"}
@@ -3319,8 +3316,8 @@ export function AssetIngestView({
                                 className={cn(
                                   "h-7 rounded-full border px-2 text-[11px] font-medium focus:outline-none disabled:cursor-not-allowed",
                                   rule.severity === "critical"
-                                    ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                                    : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                                    ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]"
+                                    : "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]",
                                 )}
                               >
                                 <option value="warning">告警 (Warning)</option>
@@ -3334,7 +3331,7 @@ export function AssetIngestView({
                                   title="移除此指标规则"
                                   data-rule-delete-btn={rowKeyTag}
                                   onClick={() => handleDeleteMetricRule(rule.id)}
-                                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-hairline)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer"
+                                  className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] text-[var(--text-muted)] transition-colors hover:border-[var(--fault-border)] hover:text-[var(--fault)] cursor-pointer"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -3475,7 +3472,7 @@ export function AssetIngestView({
                           </div>
 
                           {rangeInvalid && (
-                            <p className="m-0 text-[10.5px] text-rose-600 dark:text-rose-400">
+                            <p className="m-0 text-[10.5px] text-[var(--fault)]">
                               下限阈值必须严格小于上限阈值。
                             </p>
                           )}
@@ -3681,7 +3678,7 @@ export function AssetIngestView({
                         className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         {copiedKey === "pull-url" ? (
-                          <Check className="h-3 w-3 text-emerald-500" />
+                          <Check className="h-3 w-3 text-[var(--ok)]" />
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
@@ -3733,7 +3730,7 @@ export function AssetIngestView({
                 </div>
 
                 {connData.http_pull_last_error && (
-                  <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                  <div className="rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3 py-2 text-xs text-[var(--fault)]">
                     最近异常：{connData.http_pull_last_error}
                   </div>
                 )}
@@ -3815,7 +3812,7 @@ export function AssetIngestView({
                       </div>
                     </div>
                   ) : (
-                    <div className="text-rose-700 dark:text-rose-200">
+                    <div className="text-[var(--fault)]">
                       {connPullReceipt.error || "目标接口不可达或载荷校验失败"}
                     </div>
                   )}
@@ -3828,10 +3825,10 @@ export function AssetIngestView({
               {connData.protocol === "mqtt" && connData.mqtt_broker_mode === "custom" && (
                 <div
                   data-conn-custom-mqtt-banner="true"
-                  className="space-y-1.5 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3.5 py-2.5 text-xs"
+                  className="space-y-1.5 rounded-xl border border-[var(--border)] bg-[var(--glass-subtle-bg)] px-3.5 py-2.5 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-sky-800 dark:text-sky-200">
+                    <span className="font-medium text-[var(--text)]">
                       自定义外部 MQTT Broker ·{" "}
                       <code className="font-mono">
                         {connData.mqtt_use_tls ? "mqtts://" : "mqtt://"}
@@ -3854,7 +3851,7 @@ export function AssetIngestView({
                     <span>密码：{connData.has_mqtt_password ? "已加密保存（不回传明文）" : "未设置"}</span>
                   </div>
                   {connData.external_mqtt_error && (
-                    <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                    <div className="text-[11px] text-[var(--warn)]">
                       连接状态：{connData.external_mqtt_error}
                     </div>
                   )}
@@ -3875,7 +3872,7 @@ export function AssetIngestView({
                     className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     {copiedKey === "http-url" ? (
-                      <Check className="h-3 w-3 text-emerald-500" />
+                      <Check className="h-3 w-3 text-[var(--ok)]" />
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
@@ -3915,7 +3912,7 @@ export function AssetIngestView({
                       className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       {copiedKey === "device-token" ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
+                        <Check className="h-3 w-3 text-[var(--ok)]" />
                       ) : (
                         <Copy className="h-3 w-3" />
                       )}
@@ -3925,7 +3922,7 @@ export function AssetIngestView({
                       type="button"
                       disabled={rotatingToken}
                       onClick={() => void handleRotateToken()}
-                      className="inline-flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400 hover:underline cursor-pointer disabled:opacity-45"
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--warn)] hover:underline cursor-pointer disabled:opacity-45"
                     >
                       <RotateCw
                         className={cn("h-3 w-3", rotatingToken && "animate-spin")}
@@ -3999,7 +3996,7 @@ export function AssetIngestView({
                     className="inline-flex items-center gap-1 rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     {copiedKey === "snippet" ? (
-                      <Check className="h-3 w-3 text-emerald-500" />
+                      <Check className="h-3 w-3 text-[var(--ok)]" />
                     ) : (
                       <Copy className="h-3 w-3" />
                     )}
@@ -4098,7 +4095,7 @@ export function AssetIngestView({
                         type="button"
                         data-preset-extra-oil="true"
                         onClick={handleFillOilPressurePreset}
-                        className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                        className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                       >
                         + 填入液压油压 (oil_pressure = 4.8)
                       </button>
@@ -4194,7 +4191,7 @@ export function AssetIngestView({
                 </div>
 
                 {testError && (
-                  <div className="rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
+                  <div className="rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3 py-2 text-xs text-[var(--fault)]">
                     {testError}
                   </div>
                 )}
@@ -4202,17 +4199,17 @@ export function AssetIngestView({
                 {testReceipt && (
                   <div
                     data-http-test-receipt="true"
-                    className="space-y-2.5 rounded-xl border border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] p-3.5 text-xs"
+                    className="space-y-2.5 rounded-xl border border-[var(--ok-border)] bg-[var(--ok-soft)] p-3.5 text-xs"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium text-emerald-800 dark:text-emerald-200">
+                      <span className="font-medium text-[var(--ok)]">
                         入库成功回执 · Telemetry #{testReceipt.telemetry_record_id}
                       </span>
                       <Badge variant={testReceipt.is_anomaly ? "warn" : "ok"}>
                         {testReceipt.is_anomaly ? "触发异常评估" : "指标正常"}
                       </Badge>
                     </div>
-                    <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
+                    <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--text)]">
                       <div>健康分：{testReceipt.health_score.toFixed(1)}</div>
                       <div>设备状态：{testReceipt.device_status}</div>
                       <div>
@@ -4221,7 +4218,7 @@ export function AssetIngestView({
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <span className="text-[11px] text-emerald-700/90 dark:text-emerald-300/90">
+                      <span className="text-[11px] text-[var(--text-secondary)]">
                         {lastSentExtraCount > 0
                           ? `已携带 ${lastSentExtraCount} 项扩展字段 · 未注册字段已自动发现为物模型指标`
                           : "数据已实时写入遥测时序库"}

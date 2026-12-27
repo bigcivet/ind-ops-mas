@@ -3,30 +3,30 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[transform,opacity,background-color,border-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--surface-canvas)] disabled:pointer-events-none disabled:opacity-50 cursor-pointer select-none active:scale-[0.98]",
+  "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer select-none",
   {
     variants: {
       variant: {
         default:
-          "bg-[var(--surface-subtle)] text-[var(--text-primary)] border border-[var(--border-default)] hover:bg-[var(--surface-hover)] hover:border-[var(--border-strong)]",
+          "bg-transparent text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-hover)] hover:border-[var(--border-strong)]",
         primary:
-          "bg-blue-600 text-white border border-blue-500/80 shadow-sm shadow-blue-950/25 hover:bg-blue-500 dark:bg-blue-600 dark:hover:bg-blue-500",
+          "bg-[var(--accent)] text-[#fffdf9] border border-transparent hover:bg-[var(--accent-hover)]",
         secondary:
-          "bg-[var(--accent-blue-soft)] text-blue-600 dark:text-blue-400 border border-[var(--accent-blue-border)] hover:bg-blue-500/20",
+          "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)] hover:opacity-90",
         outline:
-          "bg-transparent text-[var(--text-primary)] border border-[var(--border-default)] hover:bg-[var(--surface-subtle)] hover:border-[var(--border-strong)]",
+          "bg-transparent text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-hover)] hover:border-[var(--border-strong)]",
         ghost:
-          "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]",
+          "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]",
         approve:
-          "bg-emerald-600 text-white border border-emerald-500/80 shadow-sm shadow-emerald-950/25 hover:bg-emerald-500",
+          "bg-[var(--accent)] text-[#fffdf9] border border-transparent hover:bg-[var(--accent-hover)]",
         reject:
-          "bg-[var(--semantic-danger-soft)] text-red-600 dark:text-red-400 border border-[var(--semantic-danger-border)] hover:bg-red-500/20",
+          "bg-[var(--fault-soft)] text-[var(--fault)] border border-[var(--fault-border)] hover:opacity-90",
         destructive:
-          "bg-red-600 text-white border border-red-500/80 shadow-sm hover:bg-red-500",
+          "bg-[var(--fault)] text-[#fffdf9] border border-transparent hover:opacity-90",
       },
       size: {
-        sm: "h-8 px-3 text-xs rounded-md",
-        md: "h-9 px-4 text-sm",
+        sm: "h-8 px-3.5 text-xs",
+        md: "h-9 px-4 text-[13px]",
         lg: "h-10 px-5 text-sm",
         icon: "h-8 w-8 p-0",
       },

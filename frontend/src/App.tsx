@@ -1038,7 +1038,7 @@ export function App() {
       toastOptions={{
         classNames: {
           toast:
-            "rounded-2xl font-sans text-xs backdrop-blur-md border border-[var(--glass-border)] shadow-xl",
+            "rounded-[16px] font-sans text-xs bg-[var(--surface)] text-[var(--text)] border border-[var(--border)] shadow-[var(--shadow-card)]",
         },
       }}
     />
@@ -1136,16 +1136,16 @@ export function App() {
 
       {/* Minimal Claude-Style Editorial Top Bar (Max 1100px, Warm Border, Zero Glow) */}
       <header className="sticky top-0 z-40 w-full border-b border-[var(--border)] bg-[var(--bg)]">
-        <div className="mx-auto grid h-14 max-w-[1100px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
+        <div className="mx-auto grid h-14 max-w-[1100px] grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-3 px-3 sm:px-6">
           {/* Left Column: Serif System Name (Weight 500, No Gradient, No Decoration) */}
           <button
             type="button"
             data-header-brand="true"
             onClick={() => setActiveTab("home")}
             aria-label="返回工业运维协同工作台首页"
-            className="justify-self-start shrink-0 flex items-center whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-md"
+            className="justify-self-start min-w-0 max-w-full flex items-center whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-md"
           >
-            <span className="font-serif-display text-[17px] leading-none text-[var(--text)]">
+            <span className="truncate font-serif-display text-[15px] sm:text-[17px] leading-none text-[var(--text)]">
               MAS · 工业运维协同
             </span>
           </button>
@@ -1264,7 +1264,7 @@ export function App() {
           {/* Right Column: Live Clock (tabular-nums) + MQTT Status Dot + Theme Toggle + Identity */}
           <div
             data-header-right="true"
-            className="justify-self-end shrink-0 flex items-center gap-2 sm:gap-2.5"
+            className="justify-self-end shrink-0 flex items-center gap-1.5 sm:gap-2.5"
           >
             <TopBarClock />
 
@@ -1292,7 +1292,7 @@ export function App() {
                       setStatusOpen((v) => !v);
                     }
                   }}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-1.5 sm:px-2 py-1 text-[11px] sm:text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                 >
                   <span
                     data-mqtt-status-dot="true"
@@ -1430,7 +1430,7 @@ export function App() {
                 userMenuOpen && "border-[var(--border-strong)]",
               )}
             >
-              <span className="max-w-[78px] truncate">
+              <span className="max-w-[60px] sm:max-w-[78px] truncate">
                 {auth.user ? auth.user.display_name : "本地模式"}
               </span>
               <span
@@ -1694,7 +1694,7 @@ export function App() {
                           className={cn(
                             "flex w-full items-start gap-3 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer",
                             active
-                              ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                              ? "bg-[var(--surface-hover)]"
                               : "hover:bg-[var(--surface-hover)]",
                           )}
                         >
@@ -1883,7 +1883,7 @@ export function App() {
                       onFocus={() => preloadTabView(item.id)}
                       onClick={() => setActiveTab(item.id)}
                       className={cn(
-                        "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "relative rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         active
                           ? "text-[var(--text-primary)]"
                           : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -2037,7 +2037,7 @@ export function App() {
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.16 }}
                   onClick={() => setMobileConfigOpen(false)}
-                  className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+                  className="absolute inset-0 bg-[#1c1a17]/45 dark:bg-[#0e0d0b]/70"
                 />
                 <motion.div
                   id={mobileConfigSheetId}
@@ -2070,7 +2070,7 @@ export function App() {
                           className={cn(
                             "flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors cursor-pointer",
                             active
-                              ? "bg-black/[0.05] dark:bg-white/[0.08]"
+                              ? "bg-[var(--surface-hover)]"
                               : "hover:bg-[var(--surface-hover)]",
                           )}
                         >
@@ -2192,7 +2192,7 @@ export function App() {
               }
             }}
             className={cn(
-              "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+              "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
               isConfigActive || mobileConfigOpen
                 ? "text-[var(--text-primary)]"
                 : "text-[var(--text-muted)]",

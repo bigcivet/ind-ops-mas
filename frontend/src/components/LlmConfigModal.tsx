@@ -44,20 +44,20 @@ const SOURCE_META: Record<
   custom: {
     label: "自定义热配置",
     className:
-      "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-    dotClass: "bg-emerald-500",
+      "border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--ok)]",
+    dotClass: "bg-[var(--ok)]",
   },
   env: {
     label: ".env 环境变量",
     className:
-      "border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
-    dotClass: "bg-zinc-400",
+      "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
+    dotClass: "bg-[var(--text-muted)]",
   },
   offline: {
     label: "离线确定性兜底",
     className:
-      "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-    dotClass: "bg-amber-500",
+      "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]",
+    dotClass: "bg-[var(--warn)]",
   },
 };
 
@@ -453,8 +453,8 @@ export function LlmConfigModal({
                           className={cn(
                             "rounded-md border px-2 py-0.5",
                             config.has_api_key
-                              ? "border-emerald-500/20 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300"
-                              : "border-[var(--glass-hairline)] bg-[var(--glass-code-bg)] text-[var(--text-muted)]",
+                              ? "border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--ok)]"
+                              : "border-[var(--border)] bg-[var(--glass-code-bg)] text-[var(--text-muted)]",
                           )}
                         >
                           {config.has_api_key
@@ -471,7 +471,7 @@ export function LlmConfigModal({
                   )}
 
                   {errorMsg && (
-                    <div className="flex items-start gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200">
+                    <div className="flex items-start gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3.5 py-2.5 text-xs text-[var(--fault)]">
                       <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                       <span>{errorMsg}</span>
                     </div>
@@ -495,18 +495,18 @@ export function LlmConfigModal({
                               disabled={isBusy}
                               onClick={() => handleSelectPreset(preset)}
                               className={cn(
-                                "group flex flex-col items-start rounded-xl border p-2.5 text-left transition-[background-color,border-color,color] duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:opacity-50",
+                                "group flex flex-col items-start rounded-xl border p-2.5 text-left transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:opacity-50",
                                 selected
-                                  ? "border-[var(--text-primary)]/40 bg-[var(--surface-hover)] shadow-sm"
-                                  : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
+                                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                                  : "border-[var(--border)] bg-[var(--glass-subtle-bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]",
                               )}
                             >
                               <div className="flex w-full items-center justify-between gap-1">
-                                <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                <span className="truncate text-xs font-semibold text-[var(--text)]">
                                   {preset.label}
                                 </span>
                                 {!preset.requires_api_key && (
-                                  <span className="shrink-0 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-[1px] text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  <span className="shrink-0 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--ok)]">
                                     免 Key
                                   </span>
                                 )}
@@ -663,12 +663,12 @@ export function LlmConfigModal({
                                 setClearApiKey(e.target.checked);
                                 if (e.target.checked) setApiKeyInput("");
                               }}
-                              className="h-3.5 w-3.5 rounded border-[var(--glass-border-strong)] accent-rose-500"
+                              className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--fault)]"
                             />
                             <span>清空当前已加密保存的 API Key</span>
                           </label>
                           {testBlockedByClearKey && (
-                            <p className="m-0 text-[11px] text-amber-700 dark:text-amber-300/90">
+                            <p className="m-0 text-[11px] text-[var(--warn)]">
                               已勾选清空密钥，请先保存以生效，或取消勾选后再执行「测试连通」。
                             </p>
                           )}
@@ -678,9 +678,9 @@ export function LlmConfigModal({
                       {isSwitchingFromEnv && (
                         <div
                           data-llm-env-switch-hint="true"
-                          className="mt-1.5 flex items-start gap-2 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-3 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200"
+                          className="mt-1.5 flex items-start gap-2 rounded-xl border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text)]"
                         >
-                          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warn)]" />
                           <span>
                             当前正在沿用 <code className="font-mono">.env</code> 环境变量密钥。首次保存自定义配置需重新填写 API Key，或点击「重置为 .env 默认」继续使用环境默认配置。
                           </span>
@@ -697,16 +697,16 @@ export function LlmConfigModal({
                       className={cn(
                         "rounded-2xl border px-4 py-3 text-xs",
                         testResult.ok
-                          ? "border-[var(--semantic-ok-border)] bg-[var(--semantic-ok-soft)] text-emerald-900 dark:text-emerald-100"
-                          : "border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] text-rose-800 dark:text-rose-200",
+                          ? "border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--text)]"
+                          : "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]",
                       )}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 font-semibold">
                           {testResult.ok ? (
-                            <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                            <CheckCircle2 className="h-4 w-4 text-[var(--ok)]" />
                           ) : (
-                            <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                            <AlertCircle className="h-4 w-4 text-[var(--fault)]" />
                           )}
                           <span>
                             {testResult.ok ? "模型连通探活成功" : "模型连通探活失败"}
@@ -806,7 +806,7 @@ export function LlmConfigModal({
           if (!resetting) setResetConfirmOpen(next);
         }}
       >
-        <DialogContent className="max-w-[400px] rounded-[24px] p-6">
+        <DialogContent className="max-w-[400px] rounded-[16px] p-6">
           <div className="space-y-4">
             <div>
               <DialogTitle className="text-base font-semibold">

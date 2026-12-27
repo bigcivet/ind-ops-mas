@@ -298,10 +298,10 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
   const editingSelf = isSelf(editingUser);
 
   return (
-    <div data-users-view="true" className="mx-auto max-w-4xl space-y-5">
+    <div data-users-view="true" className="w-full space-y-5">
       {/* Minimal Editorial Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h2 className="m-0 text-xl sm:text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+        <h2 className="m-0 font-serif-display text-[28px] sm:text-[30px] leading-tight text-[var(--text)]">
           用户与角色管理
         </h2>
 
@@ -320,7 +320,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
             aria-label="刷新用户列表"
             onClick={() => void loadUsers(true)}
             disabled={refreshing}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text)] cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
           >
             <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
           </button>
@@ -328,7 +328,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
       </div>
 
       {/* Compact Summary Bar */}
-      <AppleSurface className="liquid-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+      <AppleSurface spotlight={false} className="claude-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--glass-border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
             <Users className="h-3.5 w-3.5" />
@@ -402,7 +402,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                 data-user-role-filter={opt.id}
                 onClick={() => setRoleFilter(opt.id)}
                 className={cn(
-                  "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                   active
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -432,7 +432,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
       </div>
 
       {errorMsg && (
-        <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-3 text-xs text-rose-700 dark:text-rose-200">
+        <div className="flex items-center justify-between gap-3 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-3 text-xs text-[var(--fault)]">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
@@ -443,8 +443,8 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
         </div>
       )}
 
-      {/* Clean Aligned User List */}
-      <AppleSurface className="liquid-glass-elevated overflow-hidden rounded-2xl">
+      {/* Clean Aligned User Table */}
+      <AppleSurface spotlight={false} className="claude-card overflow-hidden">
         {loading && users.length === 0 ? (
           <div className="space-y-2 p-4">
             {[0, 1, 2].map((i) => (
@@ -456,7 +456,12 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
             当前筛选条件下暂无用户记录。
           </div>
         ) : (
-          <div key={roleFilter} className="divide-y divide-[var(--glass-hairline)]">
+          <>
+            <div className="hidden sm:flex items-center justify-between border-b border-[var(--border)] px-5 py-2.5 text-[12px] font-medium text-[var(--text-muted)]">
+              <span>账号与权限范围</span>
+              <span>启停与操作</span>
+            </div>
+            <div key={roleFilter} className="divide-y divide-[var(--border)]">
             {filteredUsers.map((user, idx) => {
               const roleInfo = getRoleMeta(user.role);
               const selfRow = isSelf(user);
@@ -545,7 +550,7 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                       }
                       aria-label={`删除账号 ${user.username}`}
                       onClick={() => setDeleteTarget(user)}
-                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] transition-colors hover:border-[var(--semantic-danger-border)] hover:text-rose-500 cursor-pointer disabled:pointer-events-none disabled:opacity-35"
+                      className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--fault-border)] hover:text-[var(--fault)] cursor-pointer disabled:pointer-events-none disabled:opacity-35"
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -553,7 +558,8 @@ export function UsersView({ currentUser, onCurrentUserUpdated }: UsersViewProps)
                 </motion.div>
               );
             })}
-          </div>
+            </div>
+          </>
         )}
       </AppleSurface>
 

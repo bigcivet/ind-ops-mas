@@ -15,7 +15,7 @@ export const TooltipContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        "liquid-glass-elevated z-50 max-w-xs overflow-hidden rounded-xl px-3 py-1.5 text-xs text-[var(--text-primary)]",
+        "claude-card z-50 max-w-xs overflow-hidden rounded-xl px-3 py-1.5 text-xs text-[var(--text)]",
         className,
       )}
       {...props}

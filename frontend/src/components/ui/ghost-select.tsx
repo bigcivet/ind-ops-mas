@@ -377,7 +377,7 @@ export function GhostSelect({
         }}
         onKeyDown={handleTriggerKeyDown}
         className={cn(
-          "inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:pointer-events-none disabled:opacity-45",
+          "inline-flex h-8 items-center gap-1 rounded-full px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:pointer-events-none disabled:opacity-45",
           open && "bg-[var(--surface-hover)] text-[var(--text-primary)]",
           mono && "font-mono tabular-nums",
           triggerClassName,

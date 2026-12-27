@@ -14,12 +14,10 @@ import {
 import { toast } from "sonner";
 import { ApiClientError, apiClient, setAuthToken } from "../api/client";
 import { useTheme } from "../context/ThemeContext";
-import { APPLE_EASE, APPLE_PRESS_TAP } from "../lib/motion";
+import { APPLE_EASE } from "../lib/motion";
 import { cn } from "../lib/utils";
 import type { LoginResponse, UserRole } from "../types/api";
 import { AmbientMeshBackground } from "./fx/AmbientMeshBackground";
-import { AppleSurface } from "./fx/AppleSurface";
-import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
 import { RippleButton } from "./fx/RippleButton";
 
 interface LoginViewProps {
@@ -73,7 +71,6 @@ export function LoginView({
   const prefersReduced = useReducedMotion();
   const [username, setUsername] = useState<string>("");
   const [password, setPassword] = useState<string>("");
-  const [formFocused, setFormFocused] = useState<boolean>(false);
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [demoOpen, setDemoOpen] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -119,81 +116,60 @@ export function LoginView({
   return (
     <div
       data-login-view="true"
-      className="relative flex min-h-screen flex-col items-center justify-center px-4 py-10"
+      className="relative flex min-h-screen flex-col items-center justify-center bg-[var(--bg)] px-4 py-12"
     >
       <AmbientMeshBackground />
-      <div
-        aria-hidden="true"
-        className="apple-login-aurora pointer-events-none fixed inset-0 z-0"
-      />
 
       {/* Top-right quiet theme switcher */}
       <div className="fixed right-5 top-4 z-30 flex items-center gap-2">
-        <motion.button
+        <button
           type="button"
-          whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
           onClick={toggleTheme}
           aria-label={
-            theme === "dark" ? "切换至浅色珍珠白模式" : "切换至深色纯黑模式"
+            theme === "dark" ? "切换至暖米色浅色模式" : "切换至暖炭深色模式"
           }
-          className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] backdrop-blur-md transition-colors hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+          className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
         >
           {theme === "dark" ? (
             <Sun className="h-3.5 w-3.5" />
           ) : (
             <Moon className="h-3.5 w-3.5" />
           )}
-        </motion.button>
+        </button>
       </div>
 
-      <div className="relative z-10 w-full max-w-[404px] space-y-6">
-        {/* Sculptural Orb & Minimal Editorial Brand (Apple Staggered Entrance) */}
-        <div className="flex flex-col items-center text-center">
-          <motion.div
-            initial={prefersReduced ? false : { opacity: 0, scale: 0.92, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ duration: 0.28, ease: APPLE_EASE }}
-          >
-            <DotMatrixThinkingOrb
-              active={submitting}
-              focused={formFocused}
-              size={74}
-            />
-          </motion.div>
-
-          <motion.div
-            initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.28, delay: 0.055, ease: APPLE_EASE }}
-            className="flex flex-col items-center"
-          >
-            <h1 className="apple-hero-sheen mt-3 text-[22px] font-semibold tracking-tight">
-              工业运维协同控制台
-            </h1>
-          </motion.div>
-        </div>
-
-        {/* Pure Restrained Login Surface with Apple Specular Refraction */}
+      <div className="relative z-10 w-full max-w-[408px] space-y-6">
+        {/* Quiet Editorial Serif Brand Header */}
         <motion.div
-          initial={prefersReduced ? false : { opacity: 0, y: 12, scale: 0.99 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.3, delay: 0.11, ease: APPLE_EASE }}
+          initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, ease: APPLE_EASE }}
+          className="flex flex-col items-center text-center"
         >
-          <AppleSurface
-            onFocus={() => setFormFocused(true)}
-            onBlur={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                setFormFocused(false);
-              }
-            }}
-            className="minimal-composer liquid-glass-rim rounded-[24px] p-6 sm:p-7"
-          >
+          <span className="font-mono text-[11px] tracking-wider text-[var(--accent)]">
+            MAS · INDUSTRIAL OPS
+          </span>
+          <h1 className="mt-2.5 mb-0 font-serif-display text-[28px] sm:text-[32px] leading-[1.2] text-[var(--text)]">
+            工业运维协同控制台
+          </h1>
+          <p className="mt-2 mb-0 text-[13px] text-[var(--text-muted)]">
+            登录账号以进入设备监测、协同诊断与人工审批工作台
+          </p>
+        </motion.div>
+
+        {/* Warm Paper Surface Login Card (16px radius, 1px warm border, subtle shadow) */}
+        <motion.div
+          initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.26, delay: 0.05, ease: APPLE_EASE }}
+          className="claude-card p-6 sm:p-7"
+        >
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {notice && (
               <div
                 role="status"
                 data-login-notice="true"
-                className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+                className="rounded-xl border border-[var(--border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
               >
                 {notice}
               </div>
@@ -215,7 +191,7 @@ export function LoginView({
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="例如 admin / operator / viewer"
                   disabled={submitting}
-                  className="h-10 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-9 pr-3 font-mono text-[13px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--glass-border-strong)] focus:outline-none disabled:opacity-50"
+                  className="h-10 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-input)] pl-9 pr-3 font-mono text-[13px] text-[var(--text)] placeholder:font-sans placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-strong)] focus:outline-none disabled:opacity-50"
                 />
               </div>
             </label>
@@ -235,14 +211,14 @@ export function LoginView({
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="输入登录密码"
                   disabled={submitting}
-                  className="h-10 w-full rounded-xl border border-[var(--glass-border)] bg-[var(--glass-input-bg)] pl-9 pr-10 font-mono text-[13px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--glass-border-strong)] focus:outline-none disabled:opacity-50"
+                  className="h-10 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-input)] pl-9 pr-10 font-mono text-[13px] text-[var(--text)] placeholder:font-sans placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--border-strong)] focus:outline-none disabled:opacity-50"
                 />
                 <button
                   type="button"
                   tabIndex={-1}
                   aria-label={showPassword ? "隐藏密码" : "显示密码"}
                   onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-2.5 flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+                  className="absolute right-2.5 flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:text-[var(--text)] cursor-pointer"
                 >
                   {showPassword ? (
                     <EyeOff className="h-3.5 w-3.5" />
@@ -256,7 +232,7 @@ export function LoginView({
             {errorMsg && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-3 py-2.5 text-xs text-rose-700 dark:text-rose-200"
+                className="flex items-start gap-2 rounded-xl border border-[var(--fault-border)] bg-[var(--fault-soft)] px-3 py-2.5 text-xs text-[var(--fault)]"
               >
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>{errorMsg}</span>
@@ -269,7 +245,7 @@ export function LoginView({
               size="lg"
               disabled={submitting || !username.trim() || !password}
               data-login-submit="true"
-              className="mt-1 w-full font-semibold"
+              className="mt-1 w-full"
             >
               {submitting ? (
                 <>
@@ -283,12 +259,12 @@ export function LoginView({
           </form>
 
           {/* Subtle Collapsible Demo Quick-Fill (Still Submits Real /api/auth/login) */}
-          <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4">
+          <div className="mt-5 border-t border-[var(--border)] pt-4">
             <button
               type="button"
               onClick={() => setDemoOpen((v) => !v)}
               aria-expanded={demoOpen}
-              className="flex w-full items-center justify-between text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+              className="flex w-full items-center justify-between text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text)] cursor-pointer"
             >
               <span>本地演示账号快捷填入</span>
               <ChevronDown
@@ -319,13 +295,13 @@ export function LoginView({
                           onClick={() => fillDemoAccount(acct)}
                           title={`${acct.title}：${acct.summary}`}
                           className={cn(
-                            "flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-[background-color,border-color,transform] duration-150 active:scale-[0.975] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                            "flex flex-col items-start rounded-xl border px-2.5 py-2 text-left transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                             active
-                              ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]"
-                              : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)]",
+                              ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border)] bg-[var(--glass-subtle-bg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]",
                           )}
                         >
-                          <span className="font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
+                          <span className="font-mono text-[11.5px] font-medium text-[var(--text)]">
                             {acct.username}
                           </span>
                           <span className="mt-0.5 text-[10px] text-[var(--text-muted)]">
@@ -342,7 +318,6 @@ export function LoginView({
               )}
             </AnimatePresence>
           </div>
-          </AppleSurface>
         </motion.div>
 
         {!authRequired && onContinueAnonymous && (
@@ -351,7 +326,7 @@ export function LoginView({
               type="button"
               data-continue-anonymous-btn="true"
               onClick={onContinueAnonymous}
-              className="text-xs font-medium text-[var(--text-muted)] underline-offset-4 transition-colors hover:text-[var(--text-primary)] hover:underline cursor-pointer"
+              className="text-xs font-medium text-[var(--text-muted)] underline-offset-4 transition-colors hover:text-[var(--text)] hover:underline cursor-pointer"
             >
               暂不登录，返回匿名本地模式
             </button>

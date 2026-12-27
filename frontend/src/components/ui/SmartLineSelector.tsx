@@ -325,7 +325,7 @@ export function SmartLineSelector({
             data-monitor-line-tab="all"
             onClick={() => onChange("all")}
             className={cn(
-              "relative shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+              "relative shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
               value === "all"
                 ? "text-[var(--text-primary)]"
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -355,7 +355,7 @@ export function SmartLineSelector({
                 data-monitor-line-tab={line.line_id}
                 onClick={() => onChange(line.line_id)}
                 className={cn(
-                  "relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                   active
                     ? "text-[var(--text-primary)]"
                     : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
@@ -410,7 +410,7 @@ export function SmartLineSelector({
           if (open) closePopover(false);
         }}
         className={cn(
-          "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+          "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
           value === "all"
             ? "liquid-pill-active border-[var(--glass-border-strong)] text-[var(--text-primary)]"
             : "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-muted)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]",
@@ -439,7 +439,7 @@ export function SmartLineSelector({
             else openPopover();
           }}
           className={cn(
-            "flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-full border px-3 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+            "flex h-8 w-full min-w-0 items-center justify-between gap-2 rounded-full border px-3 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
             selectedLine
               ? "border-[var(--glass-border-strong)] bg-[var(--glass-pill-active)] text-[var(--text-primary)] pr-8"
               : "border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border-strong)] hover:text-[var(--text-primary)]",
@@ -507,7 +507,7 @@ export function SmartLineSelector({
               onChange("all");
               if (open) closePopover(false);
             }}
-            className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+            className="absolute right-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
           >
             <X className="h-3 w-3" />
           </button>
@@ -622,7 +622,7 @@ export function SmartLineSelector({
                         closePopover(true);
                       }}
                       className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                        "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                         value === "all"
                           ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
                           : activeIndex === 0
@@ -688,7 +688,7 @@ export function SmartLineSelector({
                               closePopover(true);
                             }}
                             className={cn(
-                              "flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                              "flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                               isSelected
                                 ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
                                 : isHighlighted
@@ -743,7 +743,7 @@ export function SmartLineSelector({
                                 closePopover(false);
                                 onRequestDeleteLine(line);
                               }}
-                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

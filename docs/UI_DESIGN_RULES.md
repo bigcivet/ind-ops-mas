@@ -1,94 +1,115 @@
-# UI 设计规范：克制版 Apple 液态玻璃质感 + 去冗余实用减法
+# UI 设计规范：Claude 暖米色 / 暖炭深色设计语言
 
-本文档沉淀 `ind-ops-mas` 控制台的长期视觉与交互约束，融合 **Apple 液态玻璃通透质感** 与 **Linear / Apple 专业工作台实用减法**，确保页面既高级通透、层次温润，又克制耐看、首屏直达，彻底告别“死板扁平灰白”与“花花绿绿 AI 模板感”。
+本文档沉淀 `ind-ops-mas` 工业运维多智能体控制台的长期全站视觉与交互规范。设计语言以**暖米色纸质底色、克制衬线标题、陶土橙主强调、安静高信息密度**为核心，同步提供独立调校的**暖炭深色模式**（非简单反色），彻底告别工业大屏冷蓝霓虹、重毛玻璃滥用与花哨渐变模板感。
 
 ---
 
-## 1. 材质、光感与色彩秩序（Liquid Glass & Color Restraint）
+## 1. 设计令牌（Design Tokens）
 
-1. **克制通透的 Apple 液态玻璃材质**
-   - 深色主题以深炭黑（`#09090b`）配合顶部微弱静态柔光场为基底，浅色主题以苹果珍珠浅灰（`#f5f5f7`）配合顶部柔白光场为基底；环境光场与登录页极光层（`.apple-login-aurora`）严格保持**纯静态零动画**。
-   - 核心浮层与主舞台容器使用 `.liquid-glass` / `.liquid-glass-elevated` / `.liquid-glass-subtle` / `.liquid-glass-island`（`backdrop-filter` 半径严格控制在 **12px ~ 18px** 流畅区间）并搭配顶部 1px 折射高光（`inset 0 1px 0` / `.liquid-glass-rim`）与柔和多层景深阴影。
-   - 弹窗内容（`.liquid-glass-dialog`）使用温润半透明渐变 + 顶部折射高光 + 景深阴影，**不在 `DialogOverlay`（`backdrop-blur-[6px]`）之上叠加第二层 `backdrop-filter`**，确保弹窗弹簧动效零掉帧。
-   - 品牌字标（`.liquid-metal-text`）与工作台标题/关键数字（`.apple-hero-sheen`）允许采用**静态无动画**的克制金属微光泽，禁止彩虹流光、霓虹外晕及无限空转动画。
-2. **有呼吸感的语义色层次（主次分明，拒绝花花绿绿）**
-   - **重要业务状态保留 Apple 级半透明毛玻璃微 tint 与清晰区分度**（`badge.tsx` 与状态指示器）：
-     - 运行正常 / 在线健康：**温润微绿（Emerald，`--semantic-ok-*`）**
-     - 预警 / 待人工审批 / 需关注：**温润琥珀（Amber，`--semantic-warn-*`）**
-     - 故障 / 高危告警 / 不可逆删除：**清亮红（Rose，`--semantic-danger-*`）**
-     - 实时数据流 / 活跃曲线 / 活跃操作焦点：**克制天蓝（Apple Sky，`--accent-blue-*`）**
-     - 每页唯一实心主按钮：**高对比黑白（深色白底黑字 / 浅色黑底白字）** + 顶部微高光边
-   - **普通元数据一律中性毛玻璃化**：协议类型（`MQTT` / `HTTP Push` / `HTTP Pull`）、设备型号、产线名、文件格式（`PDF` / `DOCX` / `MD`）、知识库作用域、角色名、普通计数与时间戳等，**禁止**套用大片刺眼彩虹徽章，统一使用中性半透明毛玻璃胶囊或简洁排版。
-3. **消除卡片套卡片**
-   - 严禁“外层大圆角阴影卡 -> 中层边框卡 -> 内层小灰底卡”三层套娃。
-   - 优先使用**留白 + 1px 发丝分隔线（`var(--glass-hairline)`）+ 字号字重层级**划分信息区块，只保留最外层必要玻璃容器。
+全站所有页面与弹窗严格以 `frontend/src/styles.css` 中定义的 CSS 变量为唯一色彩源，禁止在业务视图中散落硬编码冷蓝/靛紫/青绿/霓虹/渐变色板。
+
+### 1.1 浅色主题（默认主视觉 · Warm Parchment）
+
+```css
+:root,
+[data-theme="light"] {
+  --bg: #f5f0e8;            /* 页面底色：暖米色 */
+  --surface: #fffdf9;       /* 卡片与弹窗底色：纸白 */
+  --surface-dark: #2d2a26;  /* 深色强调卡（工作台待审批锚点） */
+  --border: #e8e0d0;        /* 常规边框与表格分割线：暖灰 */
+  --border-strong: #d5cab7; /* 悬停与聚焦强调边框 */
+  --text: #2d2a26;          /* 主文字 */
+  --text-muted: #7a7264;    /* 次要说明与表头文字 */
+  --accent: #d97757;        /* 陶土橙：唯一主按钮与关键焦点 */
+  --accent-hover: #c56445;  /* 主按钮 hover 轻微加深 */
+  --ok: #3d7a4a;            /* 状态绿：运行正常 / 在线 / 已通过 */
+  --warn: #c9a227;          /* 状态琥珀：预警 / 待关注 / HITL 写保护 */
+  --fault: #c0392b;         /* 状态红：故障 / 严重越限 / 不可逆删除 */
+  --radius-card: 16px;
+  --radius-pill: 999px;
+  --shadow-card: 0 2px 12px rgba(90, 70, 40, 0.05);
+}
+```
+
+### 1.2 深色主题（独立调校 · Warm Charcoal）
+
+```css
+[data-theme="dark"] {
+  --bg: #1c1a17;            /* 暖炭底色 */
+  --surface: #25221e;       /* 暖石卡片/弹窗表面 */
+  --surface-dark: #14120f;  /* 深色强调卡 */
+  --border: #38332c;        /* 暖炭边框 */
+  --border-strong: #4b443b;
+  --text: #ece6dc;          /* 暖米白主文字 */
+  --text-muted: #9e9587;    /* 暖灰次要文字 */
+  --accent: #d97757;        /* 陶土橙 */
+  --accent-hover: #c56445;
+  --ok: #5ba36a;
+  --warn: #dfb94a;
+  --fault: #e05a4d;
+  --shadow-card: 0 2px 14px rgba(0, 0, 0, 0.28);
+}
+```
+
+### 1.3 严格色彩边界
+
+- **状态色只表达状态**：`--ok`（正常/在线）、`--warn`（预警/待审批/受控写）、`--fault`（故障/报错/不可逆删除）。
+- **陶土橙 `--accent` 极度克制**：每页 / 每组工具栏**严格最多 1 个**陶土橙实心胶囊主按钮（`RippleButton variant="apple"` / `.claude-btn-primary`），以及焦点环、活跃待审批计数等极少量点缀。
+- **普通元数据全面中性化**：协议类型（`MQTT` / `HTTP Push` / `HTTP Pull`）、设备型号、产线名、文件格式（`PDF` / `DOCX` / `MD` / `TXT`）、知识库作用域、角色名与时间戳，统一使用极克制的暖灰细边（`--border`）与次要文字，禁止花花绿绿彩色标签堆砌。
 
 ---
 
 ## 2. 字体与排版（Typography）
 
-1. **正文字体 vs 等宽字体严格分离**
-   - 导航、页面标题、按钮、普通状态标签、正文说明一律使用无衬线正文字体（`Inter Variable` + 系统中文无衬线）。
-   - 等宽字体（`font-mono` + `tabular-nums`）**严格仅用于**：设备 ID、产线 ID、数值读数、时间戳、耗时、URL/Topic、命令与 JSON/日志片段。
-2. **中文排版克制**
-   - 禁止对中文标签滥用 `uppercase` 和宽字母间距（如 `tracking-[0.2em]`）。
-   - 数值变动区域必须加 `tabular-nums`，防止实时刷新导致数字宽度抖动。
+1. **三类字体严格分工**
+   - **衬线标题与大数字（`.font-serif-display`）**：`Georgia, "Times New Roman", "Noto Serif SC", "Songti SC", "STSong", serif`。字重严格固定为 **`500`**（**严禁加粗到 `700`**），用于顶栏系统名、各页面大标题（`28–32px`）及概览核心大数字（`26–32px`）。
+   - **无衬线正文与 UI（`--font-sans`）**：`Inter Variable` + 系统中文无衬线（`PingFang SC` / `Microsoft YaHei`），用于正文、导航、表单、按钮、卡片标题（`15px 600`）与次要说明（`13px muted`）。禁止全站正文衬线化。
+   - **等宽数据与代码（`font-mono` + `tabular-nums`）**：`JetBrains Mono`（本地自托管 latin 子集，零外链 CDN），严格用于设备 ID、产线 ID、时间戳、遥测读数、URL/Topic、命令、JSON/Schema、Trace ID 与日志片段，确保数值跳动时布局零抖动。
 
 ---
 
-## 3. 文案与信息减法（Copy & Noise Removal）
+## 3. 布局密度与核心组件（Layout & Components）
 
-1. **删除废话与装饰噪声**
-   - **全局禁止装饰性 `Sparkles` 星星图标**及其他删掉不影响理解的纯装饰图标。
-   - **禁止**在页面主标题上方放置无意义的英文全大写眉标（如 `HUMAN-IN-THE-LOOP`、`UNIFIED PROTOCOL INGESTION`）。
-   - **禁止**在主标题下方堆砌解释性/AI 宣传性长副标题；表单的必填限制、安全校验与错误提示必须完整保留，但避免同一含义重复说三遍。
-   - **禁止**无意义的补零编号（`01 / 02 / 03`）与花哨中点/竖线胶囊硬拼。
-2. **按钮动作具体化**
-   - 禁止使用模糊的「确认」「提交」「确认添加」「确认删除」按钮文案。
-   - 统一为明确动词 + 对象，如「添加设备」「创建产线」「删除产线」「删除设备」「保存配置」「批准执行」「删除用户」「删除手册」。
-
----
-
-## 4. 视觉焦点、首屏密度与交互性能护栏（Focus, Density & 113fps Performance）
-
-1. **每页/工具栏唯一实心主按钮**
-   - 同一页面或同一工具栏区域**严格最多 1 个实心主按钮**（`variant="apple"`）。
-   - 其余次要操作统一降级为描边或幽灵按钮（`variant="glass"` / `variant="ghost"`）；列表行内操作默认轻量，不抢主按钮视觉焦点。
-2. **14 寸笔记本首屏直达**
-   - 重点保障 `1440×900` 与 `1280×720` 首屏信息密度：顶部导航保持紧凑单行（`h-13`），避免大块装饰横幅挤压核心操作区，确保工作台输入框、设备监控主曲线、审批队列与设备台账首屏直达。
-3. **URL 状态同步（安全白名单）**
-   - 顶层导航 Tab 与核心非敏感筛选条件（如 `tab`、`line`、`status`、`protocol`、`density`、`section`、`filter`）通过 `history.replaceState` 同步至 URL 查询参数，刷新后可自动恢复上下文，登出自动清理，且不污染浏览器返回栈。
-   - **安全红线**：严格仅允许白名单非敏感参数，**严禁**将 Token、密码、密钥、自由输入凭据或敏感载荷写入 URL。
-4. **113fps 流畅性能与包体积红线**
-   - 严禁重新引入 `<AnimatePresence mode="wait">` 整页模糊切换、严禁引入无限空转 CSS 动画、严禁在弹窗内叠加多层大半径 `backdrop-filter`。
-   - 构建产物必须保持 **0 个 `>500 kB` JS chunk** 与 **0 循环 chunk 依赖**，延迟加载非首屏视图与图表/Markdown 依赖。
-5. **防闪烁与防抖动**
-   - 数据首次加载时展示 Skeleton，绝不闪现「暂无数据」空状态。
-   - 悬停、激活或切换筛选时**禁止改变字重或元素外框尺寸**导致排版位移（`0px` 布局抖动）。
-   - 长诊断报告、JSON 载荷、历史轨迹默认摘要/折叠展示，按需展开。
+1. **容器与信息密度**
+   - 顶栏与主内容区统一 `max-w-[1100px]` 居中对齐，区块间距 `20–24px`。
+   - **疏密有致**：工作台与概览页保持清晰呼吸感；**设备台账、审批列表、SOP 知识库、MCP 服务、用户管理、审计日志等内页保持紧凑、一屏看全**。
+2. **卡片与深色强调卡**
+   - 标准卡片（`.claude-card`）：`var(--surface)` 底 + `1px solid var(--border)` + `16px` 圆角 + `var(--shadow-card)` 淡暖阴影，无重投影、无渐变、无卡片套卡片。
+   - 深色强调卡（`.claude-approval-card`）：`var(--surface-dark)` 底 + 米色字 + 陶土橙主钮 + 描边次钮，作为概览/工作台唯一的深色待审批抓眼锚点。
+3. **按钮（胶囊形）**
+   - 主按钮：陶土橙实心胶囊（`rounded-full bg-[var(--accent)] text-[#fffdf9]`），hover 仅轻微加深至 `--accent-hover`，**无放大跳动**。
+   - 次按钮：透明底 + `1px solid var(--border)` 描边胶囊（`.claude-btn-secondary` / `variant="glass"`），hover 轻微填充 `--surface-hover`。
+   - 危险不可逆按钮（删除）：故障红实心胶囊（`variant="danger"`，`bg-[var(--fault)]`）。
+   - 按钮文案具体化：统一明确动词 + 对象（如「批准执行」「添加设备」「新建产线」「上传手册」「接入外部 MCP」「新建用户」「删除设备」）。
+4. **表格与列表**
+   - 行高宽松适度，分割线统一 `1px solid var(--border)`，**无斑马纹**，表头采用 `12px` `var(--text-muted)` 小字。
+5. **弹窗（Dialog）**
+   - 遮罩采用克制暖炭半透明层（无重毛玻璃叠加），弹窗本体统一 `--surface` 纸白 + `1px solid var(--border)` + `16px` 圆角 + 暖灰输入框。
+6. **顶部栏与移动端导航**
+   - 顶部栏极简：左衬线系统名、中 4 入口胶囊导航（含 `平台配置` 分组菜单，统一无底部小圆点）、右等宽实时时钟 + MQTT 状态圆点 + 主题切换 + 身份菜单。
+   - 审批页顶栏 `[待审批 | 维修工单]` 胶囊切换组跨角色保持 `0.0px` 零偏移。
+   - 移动端（`< 768px`）采用底部 4 列暖纸 Dock，所有列表与筛选栏优雅折行、零横向溢出。
 
 ---
 
-## 5. 组件复用规范
+## 4. 禁区（出现即打回）
 
-- 公共原子组件统一维护于 `frontend/src/components/ui/`（`badge`、`button`、`dialog`、`ghost-select`、`switch`、`tooltip`、`SmartLineSelector`、`skeleton`、`markdown-report`）与 `frontend/src/components/fx/`（`AmbientMeshBackground`、`RippleButton`、`AppleSurface`、`NumberTicker`）。
-- 新增页面或弹窗优先复用上述基础组件和 CSS 变量（`--surface-*`、`--glass-*`、`--text-*`、`--accent-blue-*`、`--semantic-*`），禁止在业务视图中散落硬编码彩虹色板。
+- 深蓝 / 深青 / 靛紫 / 荧光绿等冷色工业大屏风、发光边框、网格背景纹
+- 渐变按钮、渐变标题字、彩虹流光或无限空转动画（如 `animate-pulse-ring`、`.apple-login-aurora`）
+- 彩色标签堆砌（非状态元数据禁止使用彩色 badge）
+- emoji 当图标（统一使用 `lucide-react` 线框图标）
+- 重投影、重毛玻璃拟态滥用（`backdrop-blur-*`）
+- 全站衬线正文或将衬线标题加粗到 `700`
+- 破坏业务状态逻辑、RBAC 权限守卫、URL 白名单状态同步或前端包体积红线（`0` 个 `>500 kB` chunk、`0` 循环依赖、`0` 外链 CDN）
 
 ---
 
-## 6. 四视口真机 / CDP 视觉验收清单
+## 5. 视觉与回归验收清单
 
-每次涉及布局或样式改动，必须在无头 Chrome CDP（深色 + 浅色双主题）下逐项校验以下视口：
+每次涉及样式或布局改动，必须通过以下全部检查：
 
-| 视口 | 代表设备 | 必查项 |
-| --- | --- | --- |
-| `1920 × 1080` | 桌面大屏 | 居中版心克制、液态玻璃通透层次与静态光场自然、0 报错 |
-| `1440 × 900` | 14 寸笔记本（参考基准） | 核心操作区与主列表首屏直达、玻璃高光与语义色彩主次分明、每页仅 1 个实心主按钮 |
-| `1280 × 720` | 小屏笔记本 | 首屏不挤压、顶部导航单行不折行、0 横向溢出 |
-| `390 × 844` | 移动端 | 底部 4 列毛玻璃 Dock 清晰无溢出、筛选栏优雅折行、0 横向溢出 |
-
-通用硬指标：
-- `0` Console Error / `0` Uncaught Page Error
-- `scrollWidth <= clientWidth + 1`（0 横向溢出）
-- `0` `Sparkles` 装饰图标
-- URL 参数刷新后能准确恢复当前 Tab 与安全筛选状态，且 URL 不含任何敏感字段
+1. **静态色板审计**：扫描 `frontend/src/`，确保 `0` 遗漏 `sky-`/`blue-`/`indigo-`/`violet-`/`purple-`/`cyan-`/`teal-`/`emerald-`/`amber-`/`rose-`/`pink-`/`red-`/`green-`/`orange-` 等硬编码色、`0` 渐变按钮/标题、`0` `backdrop-blur`、`0` `Sparkles`/emoji 图标。
+2. **全量自动化校验**：
+   - 前端：`npm run typecheck`、`npm run build`、`npm test`（全部 7 套回归套件全绿）。
+   - 后端：`ruff check .`、`pytest -v`。
+3. **无头 Chrome CDP 实测验收**：在 `1440×900`（暖米色浅色 + 暖炭深色）与 `390×844` 逐页检查登录页、工作台、设备监控、人工审批、设备接入、SOP 知识库、MCP 服务、用户管理、审计日志，确认 `0` JS 报错、`0` 横向溢出（`scrollWidth <= clientWidth + 1`）、全站视觉语言高度统一。

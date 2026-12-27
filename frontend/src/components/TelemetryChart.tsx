@@ -957,7 +957,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   }
                   onClick={() => setActiveMetricKey(m.metric_key)}
                   className={cn(
-                    "relative inline-flex h-[28px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                    "relative inline-flex h-[28px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                     active
                       ? "text-[var(--text-primary)]"
                       : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
