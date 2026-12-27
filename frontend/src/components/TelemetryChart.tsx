@@ -272,10 +272,12 @@ function TelemetryTooltip({ active, payload, activeMetric }: CustomTooltipProps)
             className={cn(
               "h-1.5 w-1.5 rounded-full",
               evalResult.exceeded
-                ? "bg-rose-500/90 dark:bg-rose-400"
+                ? activeMetric.severity === "critical"
+                  ? "bg-[var(--fault)]"
+                  : "bg-[var(--warn)]"
                 : hasVal
-                  ? "bg-emerald-500/80"
-                  : "bg-zinc-400/70",
+                  ? "bg-[var(--ok)]"
+                  : "bg-[var(--text-muted)]",
             )}
           />
           <span>{statusLabel}</span>
@@ -301,7 +303,9 @@ function TelemetryTooltip({ active, payload, activeMetric }: CustomTooltipProps)
             className={cn(
               "font-mono tabular-nums",
               evalResult.exceeded
-                ? "text-rose-600 dark:text-rose-400"
+                ? activeMetric.severity === "critical"
+                  ? "text-[var(--fault)]"
+                  : "text-[var(--warn)]"
                 : "text-[var(--text-secondary)]",
             )}
           >
@@ -571,30 +575,38 @@ export const TelemetryChart = memo(function TelemetryChart({
     [visibleMetrics],
   );
 
-  // Restrained Apple luminous telemetry curve: sky-blue glass glow when healthy, amber/rose on breach
+  // Strictly aligned with Claude status palette: fault red / warn amber / healthy sage green (zero cold blue)
   const isCriticalRule = activeMetric?.severity === "critical";
   const strokeColor = stats?.anyExceeded
     ? isCriticalRule
       ? theme === "dark"
-        ? "#fb7185"
-        : "#e11d48"
+        ? "#e05a4d"
+        : "#c0392b"
       : theme === "dark"
-        ? "#fbbf24"
-        : "#d97706"
-    : theme === "dark"
-      ? "#38bdf8"
-      : "#0284c7";
+        ? "#dfb94a"
+        : "#c9a227"
+    : device.status === "fault"
+      ? theme === "dark"
+        ? "#e05a4d"
+        : "#c0392b"
+      : device.status === "warning"
+        ? theme === "dark"
+          ? "#dfb94a"
+          : "#c9a227"
+        : theme === "dark"
+          ? "#5ba36a"
+          : "#3d7a4a";
 
   const areaTopOpacity = stats?.anyExceeded
     ? theme === "dark"
       ? 0.16
-      : 0.1
+      : 0.11
     : theme === "dark"
-      ? 0.15
-      : 0.09;
+      ? 0.14
+      : 0.08;
 
-  const gridStroke = theme === "dark" ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.045)";
-  const axisStroke = theme === "dark" ? "#71717a" : "#71717a";
+  const gridStroke = theme === "dark" ? "#38332c" : "#e8e0d0";
+  const axisStroke = theme === "dark" ? "#9e9587" : "#7a7264";
   const gradientId = `tel-grad-${safeUid}`;
   const lastFiniteIndex = stats?.lastFiniteIndex ?? -1;
   const tickerResetKey = `${device.device_id}:${activeMetric?.metric_key ?? "none"}`;
@@ -629,7 +641,7 @@ export const TelemetryChart = memo(function TelemetryChart({
         return <g key={`empty-dot-${index ?? "x"}`} />;
       }
 
-      const ringBg = theme === "dark" ? "#141418" : "#ffffff";
+      const ringBg = theme === "dark" ? "#25221e" : "#fffdf9";
       const animateBreath = liveEnabled && !prefersReduced;
 
       return (
@@ -747,9 +759,17 @@ export const TelemetryChart = memo(function TelemetryChart({
             <div className="flex min-w-0 items-baseline gap-x-3 sm:gap-x-3.5 overflow-hidden">
               <div
                 data-hero-reading="true"
-                className="flex h-[46px] sm:h-[48px] shrink-0 items-baseline whitespace-nowrap font-sans text-[40px] sm:text-[46px] font-light leading-none tracking-[-0.035em] tabular-nums text-[var(--text-primary)]"
+                className="flex h-[44px] sm:h-[48px] shrink-0 items-baseline whitespace-nowrap font-mono text-[32px] sm:text-[38px] font-medium leading-none tracking-[-0.02em] tabular-nums text-[var(--text)]"
               >
-                <span className="apple-hero-sheen">
+                <span
+                  className={cn(
+                    stats.isExceeded
+                      ? isCriticalRule
+                        ? "text-[var(--fault)]"
+                        : "text-[var(--warn)]"
+                      : "text-[var(--text)]",
+                  )}
+                >
                   {stats.latestVal !== null && Number.isFinite(stats.latestVal) ? (
                     <NumberTicker
                       value={stats.latestVal}
@@ -761,7 +781,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   )}
                 </span>
                 {activeMetric.unit && (
-                  <span className="ml-1.5 text-base font-normal leading-none tracking-normal text-[var(--text-muted)]">
+                  <span className="ml-1.5 font-sans text-sm font-normal leading-none tracking-normal text-[var(--text-muted)]">
                     {activeMetric.unit}
                   </span>
                 )}
@@ -774,7 +794,9 @@ export const TelemetryChart = memo(function TelemetryChart({
                   className={cn(
                     "min-w-0 truncate whitespace-nowrap text-[13px] leading-none font-medium tabular-nums",
                     stats.isExceeded
-                      ? "text-rose-600/90 dark:text-rose-400/95"
+                      ? isCriticalRule
+                        ? "text-[var(--fault)]"
+                        : "text-[var(--warn)]"
                       : "text-[var(--text-muted)]",
                   )}
                 >
@@ -855,7 +877,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   {activeMetric.severity === "critical" && (
                     <span
                       data-threshold-severity-badge="critical"
-                      className="rounded-full border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.2 font-sans text-[10px] font-medium text-rose-600 dark:text-rose-300"
+                      className="rounded-full border border-[var(--fault-border)] bg-[var(--fault-soft)] px-1.5 py-0.2 font-sans text-[10px] font-medium text-[var(--fault)]"
                     >
                       严重
                     </span>
@@ -872,7 +894,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       type="button"
                       data-inline-config-metric-btn="true"
                       onClick={onOpenThingModel}
-                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-sky-600 dark:text-sky-400 underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded"
+                      className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--accent)] underline-offset-2 hover:underline leading-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded"
                     >
                       <span>配置物模型指标</span>
                     </button>
@@ -953,7 +975,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       <span
                         data-metric-discovered-dot={m.metric_key}
                         aria-label="自动发现指标"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/85 dark:bg-sky-400/90"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
                       />
                     )}
                     <span>{m.display_name}</span>
@@ -974,7 +996,10 @@ export const TelemetryChart = memo(function TelemetryChart({
                       <span
                         data-metric-exceeded-dot={m.metric_key}
                         title={`${m.display_name}${evalTab.overMax ? "超过上限阈值" : "低于下限阈值"}`}
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-500/90 dark:bg-rose-400/95"
+                        className={cn(
+                          "h-1.5 w-1.5 shrink-0 rounded-full",
+                          m.severity === "critical" ? "bg-[var(--fault)]" : "bg-[var(--warn)]",
+                        )}
                       />
                     )}
                   </span>
@@ -1018,23 +1043,23 @@ export const TelemetryChart = memo(function TelemetryChart({
                   "inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11.5px] transition-colors cursor-pointer",
                   evalExt.exceeded
                     ? ext.severity === "critical"
-                      ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200"
-                      : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                      ? "border-[var(--fault-border)] bg-[var(--fault-soft)] text-[var(--fault)]"
+                      : "border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]"
                     : selected
-                      ? "border-[var(--glass-border-strong)] bg-[var(--surface-hover)] text-[var(--text-primary)]"
-                      : "border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)] hover:border-[var(--glass-border)]",
+                      ? "border-[var(--border-strong)] bg-[var(--surface-hover)] text-[var(--text)]"
+                      : "border-[var(--border)] bg-[var(--glass-subtle-bg)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]",
                 )}
               >
                 <span
                   className={cn(
                     "h-1.5 w-1.5 shrink-0 rounded-full",
                     !isEnabled
-                      ? "bg-zinc-400/70"
+                      ? "bg-[var(--text-muted)]"
                       : evalExt.exceeded
                         ? ext.severity === "critical"
-                          ? "bg-rose-500"
-                          : "bg-amber-500"
-                        : "bg-emerald-500/80",
+                          ? "bg-[var(--fault)]"
+                          : "bg-[var(--warn)]"
+                        : "bg-[var(--ok)]",
                   )}
                 />
                 <span className="font-medium text-[var(--text-primary)]">
@@ -1144,8 +1169,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                 {activeMetric && (
                   <Tooltip
                     cursor={{
-                      stroke:
-                        theme === "dark" ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)",
+                      stroke: theme === "dark" ? "#4b443b" : "#d5cab7",
                       strokeWidth: 1,
                       strokeDasharray: "3 3",
                     }}
@@ -1160,11 +1184,11 @@ export const TelemetryChart = memo(function TelemetryChart({
                     stroke={
                       stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.44)"
-                          : "rgba(225,29,72,0.40)"
+                          ? "rgba(224,90,77,0.55)"
+                          : "rgba(192,57,43,0.48)"
                         : theme === "dark"
-                          ? "rgba(255,255,255,0.18)"
-                          : "rgba(0,0,0,0.18)"
+                          ? "rgba(158,149,135,0.4)"
+                          : "rgba(122,114,100,0.4)"
                     }
                     strokeWidth={1}
                     strokeDasharray="4 4"
@@ -1173,11 +1197,11 @@ export const TelemetryChart = memo(function TelemetryChart({
                       position: "insideTopRight",
                       fill: stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.85)"
-                          : "rgba(190,18,60,0.88)"
+                          ? "#e05a4d"
+                          : "#c0392b"
                         : theme === "dark"
-                          ? "rgba(161,161,170,0.88)"
-                          : "rgba(82,82,91,0.88)",
+                          ? "#9e9587"
+                          : "#7a7264",
                       fontSize: 10.5,
                       fontWeight: 500,
                     }}
@@ -1191,11 +1215,11 @@ export const TelemetryChart = memo(function TelemetryChart({
                     stroke={
                       stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.44)"
-                          : "rgba(225,29,72,0.40)"
+                          ? "rgba(224,90,77,0.55)"
+                          : "rgba(192,57,43,0.48)"
                         : theme === "dark"
-                          ? "rgba(56,189,248,0.34)"
-                          : "rgba(2,132,199,0.34)"
+                          ? "rgba(158,149,135,0.4)"
+                          : "rgba(122,114,100,0.4)"
                     }
                     strokeWidth={1}
                     strokeDasharray="4 4"
@@ -1204,11 +1228,11 @@ export const TelemetryChart = memo(function TelemetryChart({
                       position: "insideBottomRight",
                       fill: stats?.anyExceeded
                         ? theme === "dark"
-                          ? "rgba(251,113,133,0.85)"
-                          : "rgba(190,18,60,0.88)"
+                          ? "#e05a4d"
+                          : "#c0392b"
                         : theme === "dark"
-                          ? "rgba(125,211,252,0.88)"
-                          : "rgba(3,105,161,0.88)",
+                          ? "#9e9587"
+                          : "#7a7264",
                       fontSize: 10.5,
                       fontWeight: 500,
                     }}
@@ -1226,7 +1250,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   activeDot={{
                     r: 4,
                     fill: strokeColor,
-                    stroke: theme === "dark" ? "#141418" : "#ffffff",
+                    stroke: theme === "dark" ? "#25221e" : "#fffdf9",
                     strokeWidth: 2,
                   }}
                 />

@@ -37,24 +37,22 @@ import {
 import {
   APPLE_EASE,
   APPLE_POPOVER_TRANSITION,
-  APPLE_PRESS_TAP,
   APPLE_SPRING,
-  appleStaggerDelay,
 } from "../lib/motion";
 import { cn, formatShortTime } from "../lib/utils";
 import type {
   AgentRole,
   AgentRunSummary,
+  AgentStepTrace,
   AlertItem,
   AlertSeverity,
+  ApprovalItem,
   CollaborationResponse,
   DeviceItem,
   RunMode,
   UserRole,
 } from "../types/api";
-import { AnimatedBeamFlow } from "./fx/AnimatedBeamFlow";
 import { AppleSurface } from "./fx/AppleSurface";
-import { DotMatrixThinkingOrb } from "./fx/DotMatrixThinkingOrb";
 import { NumberTicker } from "./fx/NumberTicker";
 import { RippleButton } from "./fx/RippleButton";
 import { Badge } from "./ui/badge";
@@ -67,6 +65,7 @@ interface CollaborationViewProps {
   initialDeviceId?: string | null;
   initialQuery?: string;
   pendingApprovalCount: number;
+  pendingApprovalItems?: ApprovalItem[];
   onApprovalsChanged: () => void;
   onJumpToApprovals: () => void;
   onJumpToMonitor: () => void;
@@ -78,6 +77,29 @@ const ROLE_LABELS: Record<AgentRole, string> = {
   diagnostics: "诊断",
   operations: "运维执行",
 };
+
+const ROLE_EN_LABELS: Record<AgentRole, string> = {
+  coordinator: "Coordinator",
+  diagnostics: "Diagnostics",
+  operations: "Operations",
+};
+
+function getTimelineDotStyle(step: AgentStepTrace): {
+  bg: string;
+  halo: boolean;
+  label: string;
+} {
+  if (step.tool_calls.some((tc) => !tc.ok)) {
+    return { bg: "var(--fault)", halo: false, label: "安全拦截" };
+  }
+  if (step.agent === "coordinator") {
+    return { bg: "var(--accent)", halo: false, label: "Coordinator" };
+  }
+  if (step.agent === "diagnostics") {
+    return { bg: "var(--warn)", halo: false, label: "Diagnostics" };
+  }
+  return { bg: "var(--text-muted)", halo: false, label: "Operations" };
+}
 
 const MODE_LABELS: Record<RunMode, string> = {
   multi_agent: "多智能体",
@@ -150,6 +172,7 @@ export const CollaborationView = memo(function CollaborationView({
   initialDeviceId,
   initialQuery,
   pendingApprovalCount,
+  pendingApprovalItems = [],
   onApprovalsChanged,
   onJumpToApprovals,
   onJumpToMonitor,
@@ -162,7 +185,6 @@ export const CollaborationView = memo(function CollaborationView({
   const [loadingSummary, setLoadingSummary] = useState<boolean>(true);
 
   const [query, setQuery] = useState<string>(initialQuery || "");
-  const [composerFocused, setComposerFocused] = useState<boolean>(false);
   const [deviceId, setDeviceId] = useState<string>(initialDeviceId ?? "cnc-01");
   const [mode, setMode] = useState<RunMode>("multi_agent");
   const [maxSteps, setMaxSteps] = useState<number>(6);
@@ -352,6 +374,20 @@ export const CollaborationView = memo(function CollaborationView({
     if (scored.length === 0) return 100;
     return scored.reduce((a, b) => a + b, 0) / scored.length;
   }, [devices]);
+
+  const fleetCounts = useMemo(() => {
+    let fault = 0;
+    let warning = 0;
+    let online = 0;
+    for (const d of devices) {
+      if (d.status === "fault") fault += 1;
+      else if (d.status === "warning") warning += 1;
+      if (d.status !== "offline") online += 1;
+    }
+    return { fault, warning, online, total: devices.length };
+  }, [devices]);
+
+  const topPendingApproval = pendingApprovalItems[0] ?? null;
 
   const applyActiveRun = useCallback((run: CollaborationResponse) => {
     setActiveRun(run);
@@ -590,45 +626,38 @@ export const CollaborationView = memo(function CollaborationView({
   const isHomeIdle = !activeRun && !running;
 
   return (
-    <div className="mx-auto max-w-[780px] space-y-5">
-      {/* Compact Workbench Hero */}
+    <div className="mx-auto max-w-[920px] space-y-6">
+      {/* Quiet Editorial Serif Hero */}
       <div
         className={cn(
           "flex flex-col items-center text-center transition-[padding] duration-200",
-          isHomeIdle ? "pt-3 sm:pt-5" : "pt-0",
+          isHomeIdle ? "pt-4 sm:pt-7" : "pt-0",
         )}
       >
-        <DotMatrixThinkingOrb
-          active={running}
-          thinking={running}
-          focused={composerFocused}
-          size={isHomeIdle ? 68 : 44}
-        />
-
-        <h2
+        <h1
           className={cn(
-            "apple-hero-sheen mt-3 font-semibold tracking-tight leading-[1.18]",
-            isHomeIdle ? "text-[24px] sm:text-[30px]" : "text-lg sm:text-xl",
+            "m-0 font-serif-display leading-[1.2] text-[var(--text)]",
+            isHomeIdle ? "text-[28px] sm:text-[32px]" : "text-[22px] sm:text-[26px]",
           )}
         >
           {running ? "多智能体正在协同诊断…" : "今天先排查哪台设备？"}
-        </h2>
+        </h1>
+        {isHomeIdle && (
+          <p className="mt-2 mb-0 text-[13px] text-[var(--text-muted)]">
+            遥测核验 · SOP 知识溯源 · 受控工单起草与人工安全审批
+          </p>
+        )}
       </div>
 
       {/* ================================================================
-          CLEAN APPLE / LINEAR COMMAND COMPOSER (NO COLORED BOTTOM STRIP)
+          QUIET WARM SURFACE COMMAND COMPOSER
          ================================================================ */}
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
         <AppleSurface
+          spotlight={false}
           data-composer-shell="true"
           data-running={running ? "true" : undefined}
-          onFocus={() => setComposerFocused(true)}
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setComposerFocused(false);
-            }
-          }}
-          className="minimal-composer liquid-glass-rim relative rounded-[24px] p-4 sm:p-5"
+          className="minimal-composer relative rounded-[16px] p-4 sm:p-5"
         >
           <div className="relative z-10">
             <textarea
@@ -642,17 +671,16 @@ export const CollaborationView = memo(function CollaborationView({
                   : "只读巡检视角：可浏览下方实时态势与历史协同轨迹（发起诊断需运维员或管理员权限）"
               }
               disabled={!canRun}
-              className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
+              className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-65"
             />
 
-            {/* Clean Bottom Composer Bar (Claude / Linear Ghost Selectors) */}
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-2">
+            {/* Clean Bottom Composer Bar */}
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
               <div className="flex items-center gap-2">
-                <motion.button
+                <button
                   ref={presetTriggerRef}
                   type="button"
                   disabled={running || !canRun}
-                  whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
                   aria-label={presetsOpen ? "收起快捷故障场景" : "展开快捷故障场景"}
                   aria-haspopup="menu"
                   aria-expanded={presetsOpen}
@@ -664,9 +692,8 @@ export const CollaborationView = memo(function CollaborationView({
                   }}
                   onKeyDown={handlePresetTriggerKeyDown}
                   className={cn(
-                    "flex h-8 w-8 items-center justify-center rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 disabled:pointer-events-none disabled:opacity-45",
-                    presetsOpen &&
-                      "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+                    "flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border)] bg-transparent text-[var(--text)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 disabled:pointer-events-none disabled:opacity-45",
+                    presetsOpen && "border-[var(--border-strong)] bg-[var(--surface-hover)]",
                   )}
                 >
                   <motion.span
@@ -676,7 +703,7 @@ export const CollaborationView = memo(function CollaborationView({
                   >
                     <Plus className="h-4 w-4" />
                   </motion.span>
-                </motion.button>
+                </button>
 
                 {query.length > 0 && (
                   <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -685,7 +712,7 @@ export const CollaborationView = memo(function CollaborationView({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <GhostSelect
                   ariaLabel="选择目标设备"
                   value={deviceId}
@@ -719,7 +746,7 @@ export const CollaborationView = memo(function CollaborationView({
                   size="sm"
                   disabled={running || !canRun}
                   data-start-diagnosis-btn="true"
-                  className="ml-1 px-4 font-semibold"
+                  className="ml-1 px-4"
                 >
                   {running ? (
                     <>
@@ -738,7 +765,7 @@ export const CollaborationView = memo(function CollaborationView({
         {!canRun && (
           <div
             data-viewer-readonly-notice="true"
-            className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-4 py-2 text-xs text-[var(--text-muted)]"
+            className="flex items-center justify-center gap-2 rounded-[16px] border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs text-[var(--text-muted)]"
           >
             <span>
               只读巡检视角：当前账号可查看全厂态势与历史诊断记录，发起多智能体协同诊断需运维员或管理员权限。
@@ -747,7 +774,7 @@ export const CollaborationView = memo(function CollaborationView({
         )}
 
         {errorState && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--semantic-danger-border)] bg-[var(--semantic-danger-soft)] px-4 py-2.5 text-xs text-rose-700 dark:text-rose-200">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[16px] border border-[var(--fault-border)] bg-[var(--fault-soft)] px-4 py-2.5 text-xs text-[var(--fault)]">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span>{errorState.message}</span>
@@ -854,29 +881,64 @@ export const CollaborationView = memo(function CollaborationView({
         )}
 
       {/* ================================================================
-          NAKED EDITORIAL HORIZONTAL STATS & ACTIONS ROW
+          SOLE DARK APPROVAL CARD + QUIET OVERVIEW CARDS (IDLE HOME)
          ================================================================ */}
       {!activeRun && (
-        <div className="space-y-4 pt-1">
+        <div className="space-y-5">
+          {pendingApprovalCount > 0 && (
+            <div
+              data-home-approval-anchor="true"
+              className="claude-approval-card px-5 py-5 sm:px-6"
+            >
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 space-y-1.5">
+                  <div className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--card-dark-muted)]">
+                    <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
+                    <span>待人工审批 · HITL 安全护栏</span>
+                  </div>
+                  <h2 className="m-0 font-serif-display text-[20px] sm:text-[22px] leading-snug text-[var(--card-dark-text)]">
+                    当前有 <span className="tabular-nums">{pendingApprovalCount}</span> 项受控写操作待确认
+                  </h2>
+                  <p className="m-0 line-clamp-1 text-[13px] text-[var(--card-dark-muted)]">
+                    {topPendingApproval
+                      ? `${topPendingApproval.target_id} · ${topPendingApproval.summary}`
+                      : "涉及设备状态变更或维修工单下发，需运维员或管理员人工批准后执行。"}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onJumpToApprovals}
+                    className="claude-btn-primary h-9 px-5 text-[13px]"
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    <span>前往审批</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onJumpToMonitor}
+                    className="claude-btn-dark-outline h-9 px-4 text-[13px]"
+                  >
+                    <span>查看设备监控</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {loadingSummary ? (
-            <div className="grid grid-cols-1 gap-5 border-t border-[var(--glass-hairline)] pt-5 sm:grid-cols-3">
-              <Skeleton className="h-[72px]" />
-              <Skeleton className="h-[72px]" />
-              <Skeleton className="h-[72px]" />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <Skeleton className="h-[136px] rounded-[16px]" />
+              <Skeleton className="h-[136px] rounded-[16px]" />
+              <Skeleton className="h-[136px] rounded-[16px]" />
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-5 border-t border-[var(--glass-hairline)] pt-5 sm:grid-cols-3 sm:gap-8">
-              {/* Naked Stat 1: Priority Alert */}
-              <motion.div
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              {/* Overview Card 1: Priority Alert */}
+              <div
                 role="button"
                 tabIndex={0}
-                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{
-                  duration: 0.28,
-                  delay: appleStaggerDelay(0, 0.035),
-                  ease: APPLE_EASE,
-                }}
                 onClick={() => {
                   if (topAlert && canRun) {
                     const q = `${topAlert.device_id} 触发 ${topAlert.category} 告警（${topAlert.message}），请协同诊断根因、检索 SOP 并起草维修工单`;
@@ -893,90 +955,48 @@ export const CollaborationView = memo(function CollaborationView({
                     e.currentTarget.click();
                   }
                 }}
-                className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="claude-card group flex flex-col justify-between p-5 text-left transition-colors hover:border-[var(--border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               >
-                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
-                  <span
+                <div>
+                  <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+                    <span
+                      className={cn(
+                        "h-2 w-2 rounded-full",
+                        topAlert
+                          ? topAlert.severity === "critical"
+                            ? "bg-[var(--fault)]"
+                            : "bg-[var(--warn)]"
+                          : "bg-[var(--ok)]",
+                      )}
+                    />
+                    <span>优先告警</span>
+                  </div>
+                  <div
                     className={cn(
-                      "h-1.5 w-1.5 rounded-full",
+                      "mt-2.5 font-serif-display text-[26px] leading-tight",
                       topAlert
-                        ? "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.55)]"
-                        : "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]",
+                        ? topAlert.severity === "critical"
+                          ? "text-[var(--fault)]"
+                          : "text-[var(--warn)]"
+                        : "text-[var(--ok)]",
                     )}
-                  />
-                  <span>优先告警</span>
+                  >
+                    {topAlert ? topAlert.device_id : "运行平稳"}
+                  </div>
+                  <p className="mt-1.5 mb-0 line-clamp-1 text-[13px] text-[var(--text-muted)]">
+                    {topAlert ? topAlert.message : "全部设备处于安全阈值内"}
+                  </p>
                 </div>
-                <div className="apple-hero-sheen mt-2 font-mono text-xl font-semibold tracking-tight">
-                  {topAlert ? topAlert.device_id : "运行平稳"}
-                </div>
-                <p className="mt-1 line-clamp-1 text-xs text-[var(--text-secondary)]">
-                  {topAlert ? topAlert.message : "全部设备处于安全阈值内"}
-                </p>
-                <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
-                  <span>{topAlert ? (canRun ? "一键诊断" : "查看监控") : "查看监控"}</span>
-                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
+                <span className="mt-4 inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--accent)]">
+                  <span>{topAlert ? (canRun ? "一键协同诊断" : "查看监控") : "查看设备监控"}</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
                 </span>
-              </motion.div>
+              </div>
 
-              {/* Naked Stat 2: Pending Approvals */}
-              <motion.div
+              {/* Overview Card 2: Fleet Fault / Warning Counts */}
+              <div
                 role="button"
                 tabIndex={0}
-                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{
-                  duration: 0.28,
-                  delay: appleStaggerDelay(1, 0.035),
-                  ease: APPLE_EASE,
-                }}
-                onClick={onJumpToApprovals}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onJumpToApprovals();
-                  }
-                }}
-                className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
-              >
-                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
-                  <ShieldAlert className="h-3 w-3" />
-                  <span>待人工审批</span>
-                </div>
-                <div
-                  className={cn(
-                    "mt-2 font-mono text-2xl font-medium tabular-nums tracking-tight",
-                    pendingApprovalCount > 0
-                      ? "text-amber-600 dark:text-amber-300"
-                      : "apple-hero-sheen",
-                  )}
-                >
-                  <NumberTicker value={pendingApprovalCount} />
-                  <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
-                    项
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                  {pendingApprovalCount > 0
-                    ? "受控写操作等待人工授权"
-                    : "当前无待审批工单"}
-                </p>
-                <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
-                  <span>进入审批</span>
-                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
-                </span>
-              </motion.div>
-
-              {/* Naked Stat 3: Plant Health */}
-              <motion.div
-                role="button"
-                tabIndex={0}
-                initial={prefersReduced ? false : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{
-                  duration: 0.28,
-                  delay: appleStaggerDelay(2, 0.035),
-                  ease: APPLE_EASE,
-                }}
                 onClick={onJumpToMonitor}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -984,34 +1004,90 @@ export const CollaborationView = memo(function CollaborationView({
                     onJumpToMonitor();
                   }
                 }}
-                className="group text-left cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                className="claude-card group flex flex-col justify-between p-5 text-left transition-colors hover:border-[var(--border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
               >
-                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
-                  <Activity className="h-3 w-3" />
-                  <span>产线健康指数</span>
+                <div>
+                  <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+                    <Activity className="h-3.5 w-3.5" />
+                    <span>设备运行态势</span>
+                  </div>
+                  <div className="mt-2.5 flex items-baseline gap-4 font-serif-display text-[26px] leading-tight tabular-nums">
+                    <span
+                      className={
+                        fleetCounts.fault > 0 ? "text-[var(--fault)]" : "text-[var(--text-muted)]"
+                      }
+                    >
+                      {fleetCounts.fault}
+                      <span className="ml-1 font-sans text-[12px] text-[var(--text-muted)]">
+                        故障
+                      </span>
+                    </span>
+                    <span
+                      className={
+                        fleetCounts.warning > 0 ? "text-[var(--warn)]" : "text-[var(--text-muted)]"
+                      }
+                    >
+                      {fleetCounts.warning}
+                      <span className="ml-1 font-sans text-[12px] text-[var(--text-muted)]">
+                        预警
+                      </span>
+                    </span>
+                  </div>
+                  <p className="mt-1.5 mb-0 text-[13px] tabular-nums text-[var(--text-muted)]">
+                    {fleetCounts.online} / {fleetCounts.total} 台设备在线上报
+                  </p>
                 </div>
-                <div className="mt-2 flex items-baseline font-mono text-2xl font-medium tabular-nums tracking-tight">
-                  <span
-                    className={cn(
-                      plantAvgHealth >= 85
-                        ? "text-emerald-600 dark:text-emerald-300"
-                        : "apple-hero-sheen",
-                    )}
-                  >
-                    <NumberTicker value={plantAvgHealth} decimals={1} />
-                  </span>
-                  <span className="ml-1 text-xs font-normal text-[var(--text-muted)]">
-                    / 100
-                  </span>
-                </div>
-                <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                  已接入 {devices.length} 台设备实时遥测
-                </p>
-                <span className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-primary)] opacity-75 transition-opacity group-hover:opacity-100">
-                  <span>查看曲线</span>
-                  <ArrowRight className="h-3 w-3 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:translate-x-[3px]" />
+                <span className="mt-4 inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--text)]">
+                  <span>进入设备概览</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
                 </span>
-              </motion.div>
+              </div>
+
+              {/* Overview Card 3: Plant Health Index */}
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={onJumpToMonitor}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onJumpToMonitor();
+                  }
+                }}
+                className="claude-card group flex flex-col justify-between p-5 text-left transition-colors hover:border-[var(--border-strong)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
+              >
+                <div>
+                  <div className="flex items-center gap-2 text-[13px] text-[var(--text-muted)]">
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    <span>产线健康指数</span>
+                  </div>
+                  <div className="mt-2.5 flex items-baseline font-mono text-[28px] font-medium leading-tight tabular-nums">
+                    <span
+                      className={cn(
+                        plantAvgHealth >= 85
+                          ? "text-[var(--ok)]"
+                          : plantAvgHealth >= 70
+                            ? "text-[var(--warn)]"
+                            : "text-[var(--fault)]",
+                      )}
+                    >
+                      <NumberTicker value={plantAvgHealth} decimals={1} />
+                    </span>
+                    <span className="ml-1.5 font-sans text-[12px] font-normal text-[var(--text-muted)]">
+                      / 100
+                    </span>
+                  </div>
+                  <p className="mt-1.5 mb-0 text-[13px] text-[var(--text-muted)]">
+                    {pendingApprovalCount > 0
+                      ? `另有 ${pendingApprovalCount} 项待审批工单`
+                      : "当前无待审批阻塞项"}
+                  </p>
+                </div>
+                <span className="mt-4 inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--text)]">
+                  <span>查看遥测趋势</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </span>
+              </div>
             </div>
           )}
 
@@ -1023,13 +1099,13 @@ export const CollaborationView = memo(function CollaborationView({
                   type="button"
                   data-history-toggle="true"
                   onClick={() => setHistoryOpen((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="claude-btn-secondary h-8 px-4 text-xs"
                 >
-                  <History className="h-3.5 w-3.5" />
+                  <History className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <span>最近运行轨迹 ({runs.length})</span>
                   <ChevronDown
                     className={cn(
-                      "h-3.5 w-3.5 transition-transform duration-150",
+                      "h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150",
                       historyOpen && "rotate-180",
                     )}
                   />
@@ -1045,7 +1121,7 @@ export const CollaborationView = memo(function CollaborationView({
                     transition={{ duration: 0.2, ease: APPLE_EASE }}
                     className="overflow-hidden"
                   >
-                    <div className="mt-2.5 space-y-1.5 rounded-2xl border border-[var(--glass-border)] bg-[var(--surface-card)] p-2">
+                    <div className="claude-card mt-3 divide-y divide-[var(--border)] overflow-hidden">
                       {runs.slice(0, 6).map((r) => (
                         <button
                           key={r.run_id}
@@ -1053,17 +1129,17 @@ export const CollaborationView = memo(function CollaborationView({
                           data-history-run-id={r.run_id}
                           disabled={loadingRunId === r.run_id}
                           onClick={() => void handleSelectRun(r.run_id)}
-                          className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50"
+                          className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-[13px] transition-colors hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50"
                         >
                           <div className="flex min-w-0 items-center gap-2.5">
-                            <span className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">
+                            <span className="font-mono text-[11.5px] text-[var(--text-muted)] shrink-0">
                               {r.run_id}
                             </span>
-                            <span className="truncate text-[var(--text-primary)]">
+                            <span className="truncate text-[var(--text)]">
                               {r.query}
                             </span>
                           </div>
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
                             {r.step_count}步 · {formatMs(r.total_latency_ms, 0)} ·{" "}
                             {formatShortTime(r.created_at)}
                           </span>
@@ -1079,24 +1155,67 @@ export const CollaborationView = memo(function CollaborationView({
       )}
 
       {/* ================================================================
-          FOCUSED RESULT STAGE (Notion/Linear Document + Compact Tool Chips)
+          FOCUSED RESULT STAGE (DIAGNOSIS DOCUMENT + VERTICAL TIMELINE)
          ================================================================ */}
       {activeRun && (
         <motion.div
-          initial={prefersReduced ? false : { opacity: 0, y: 10, scale: 0.995 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.24, ease: APPLE_EASE }}
-          className="space-y-4"
+          initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2, ease: APPLE_EASE }}
+          className="space-y-5"
         >
-          <AppleSurface className="liquid-glass-elevated rounded-2xl p-5 sm:p-6">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[var(--glass-hairline)]">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--text-primary)]">
+          {/* Sole Dark Approval Card Inside Result Stage When Pending Approvals Exist */}
+          {activeRun.pending_approvals.length > 0 && (
+            <div
+              data-run-approval-anchor="true"
+              className="claude-approval-card px-5 py-5 sm:px-6"
+            >
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 space-y-1.5">
+                  <div className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--card-dark-muted)]">
+                    <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
+                    <span>人工审批拦截 · 受控写操作已挂起</span>
+                  </div>
+                  <div className="font-serif-display text-[20px] leading-snug text-[var(--card-dark-text)]">
+                    已拦截 {activeRun.pending_approvals.length} 项写操作进入人工审批队列
+                  </div>
+                  <p className="m-0 font-mono text-[12px] text-[var(--card-dark-muted)]">
+                    {activeRun.pending_approvals
+                      .map((p) => `${p.approval_id} (${p.target_id})`)
+                      .join(" · ")}
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onJumpToApprovals}
+                    className="claude-btn-primary h-9 px-5 text-[13px]"
+                  >
+                    <span>立即前往审批</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveRun(null)}
+                    className="claude-btn-dark-outline h-9 px-4 text-[13px]"
+                  >
+                    <span>返回概览</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Diagnosis Conclusion Card */}
+          <AppleSurface spotlight={false} className="claude-card p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[var(--border)]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="m-0 text-[15px] font-semibold text-[var(--text)]">
                   诊断结论
-                </span>
+                </h2>
                 <Badge variant="mono">{activeRun.run_id}</Badge>
                 <Badge variant="neutral">{MODE_LABELS[activeRun.mode]}</Badge>
-                <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
                   <Clock className="h-3 w-3" />
                   {activeRun.step_count}/{activeRun.max_steps} 步 ·{" "}
                   {formatMs(activeRun.total_latency_ms, 0)}
@@ -1107,34 +1226,12 @@ export const CollaborationView = memo(function CollaborationView({
                 type="button"
                 aria-label="返回工作台概览"
                 onClick={() => setActiveRun(null)}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="claude-btn-secondary h-7 px-3 text-xs"
               >
                 <X className="h-3.5 w-3.5" />
                 <span>返回概览</span>
               </button>
             </div>
-
-            {activeRun.pending_approvals.length > 0 && (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--semantic-warn-border)] bg-[var(--semantic-warn-soft)] px-4 py-3">
-                <div className="flex items-start gap-2.5 text-xs">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-                  <div>
-                    <span className="font-medium text-amber-950 dark:text-amber-100">
-                      已拦截 {activeRun.pending_approvals.length} 项受控写操作进入人工审批：
-                    </span>{" "}
-                    <span className="font-mono text-amber-800 dark:text-amber-200/90">
-                      {activeRun.pending_approvals
-                        .map((p) => `${p.approval_id} (${p.target_id})`)
-                        .join("、")}
-                    </span>
-                  </div>
-                </div>
-                <RippleButton variant="apple" size="xs" onClick={onJumpToApprovals}>
-                  <span>前往审批</span>
-                  <ArrowRight className="h-3 w-3" />
-                </RippleButton>
-              </div>
-            )}
 
             <div className="mt-4">
               <div className="relative">
@@ -1151,7 +1248,7 @@ export const CollaborationView = memo(function CollaborationView({
                   <div
                     aria-hidden="true"
                     data-markdown-fade-mask="true"
-                    className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-white via-white/85 to-transparent dark:from-[#151519] dark:via-[#151519]/85 dark:to-transparent"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[var(--surface)] via-[var(--surface)]/85 to-transparent"
                   />
                 )}
               </div>
@@ -1160,7 +1257,7 @@ export const CollaborationView = memo(function CollaborationView({
                   type="button"
                   data-expand-answer-btn="true"
                   onClick={() => setExpandAnswer((v) => !v)}
-                  className="mt-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="mt-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:opacity-85 cursor-pointer"
                 >
                   <ChevronDown
                     className={cn(
@@ -1174,8 +1271,8 @@ export const CollaborationView = memo(function CollaborationView({
             </div>
 
             {activeRun.citations.length > 0 && (
-              <div className="mt-5 border-t border-[var(--glass-hairline)] pt-4">
-                <div className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]">
+              <div className="mt-5 border-t border-[var(--border)] pt-4">
+                <div className="mb-2.5 flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-muted)]">
                   <BookOpen className="h-3.5 w-3.5" />
                   <span>SOP 知识库依据 ({activeRun.citations.length})</span>
                 </div>
@@ -1191,9 +1288,9 @@ export const CollaborationView = memo(function CollaborationView({
                       <div
                         key={`${c.doc_id ?? c.doc_name}-${idx}`}
                         data-sop-citation-item={idx}
-                        className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
+                        className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--glass-subtle-bg)] px-3 py-2 text-xs"
                       >
-                        <span className="font-medium text-[var(--text-primary)]">
+                        <span className="font-medium text-[var(--text)]">
                           《{c.doc_name} — {c.section}》
                         </span>
                         {c.scope_label && (
@@ -1218,112 +1315,196 @@ export const CollaborationView = memo(function CollaborationView({
             )}
           </AppleSurface>
 
-          <AppleSurface className="liquid-glass rounded-2xl p-5">
-            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[var(--text-primary)]">
-                协同调用链与 MCP 工具审计
-              </span>
-              <span className="text-[11px] text-[var(--text-muted)]">
-                点击任意工具行展开参数 JSON
-              </span>
+          {/* Vertical Agent Execution Timeline (2px --border rail, role-colored dots, soft red halo on pending approval) */}
+          <AppleSurface
+            spotlight={false}
+            data-agent-vertical-timeline="true"
+            className="claude-card p-5 sm:p-6"
+          >
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3.5">
+              <div>
+                <h3 className="m-0 text-[15px] font-semibold text-[var(--text)]">
+                  多智能体运行轨迹
+                </h3>
+                <p className="mt-0.5 mb-0 text-[12.5px] text-[var(--text-muted)]">
+                  点击工具调用行可展开参数审计 JSON
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-[var(--text-muted)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
+                  <span>调度</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[var(--warn)]" />
+                  <span>诊断</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[var(--text-muted)]" />
+                  <span>运维</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-[var(--fault)]" />
+                  <span>审批 / 拦截</span>
+                </span>
+              </div>
             </div>
 
-            <AnimatedBeamFlow route={activeRun.route} />
+            <div className="relative pl-7">
+              {/* Vertical 2px --border Connector Line */}
+              <div
+                aria-hidden="true"
+                className="absolute left-[7px] top-2 bottom-3 w-[2px] bg-[var(--border)]"
+              />
 
-            <div className="mt-3.5 divide-y divide-[var(--glass-hairline)]">
-              {activeRun.route.map((step) => (
-                <div key={step.step_index} className="py-3 first:pt-1 last:pb-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                        #{step.step_index}
-                      </span>
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {ROLE_LABELS[step.agent]}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                        {step.action}
-                      </span>
-                    </div>
-                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                      {formatMs(step.latency_ms, 1)}
-                    </span>
-                  </div>
+              <div className="space-y-6">
+                {activeRun.route.map((step) => {
+                  const dot = getTimelineDotStyle(step);
+                  return (
+                    <div
+                      key={step.step_index}
+                      data-timeline-step={step.step_index}
+                      className="relative"
+                    >
+                      <span
+                        aria-hidden="true"
+                        title={dot.label}
+                        className={cn(
+                          "absolute -left-[27px] top-1 h-3.5 w-3.5 rounded-full border-2 border-[var(--surface)]",
+                          dot.halo && "claude-timeline-halo",
+                        )}
+                        style={{ backgroundColor: dot.bg }}
+                      />
 
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                    {step.thought_summary}
-                  </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
+                            #{step.step_index}
+                          </span>
+                          <span className="font-semibold text-[var(--text)]">
+                            {ROLE_LABELS[step.agent]}
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            {ROLE_EN_LABELS[step.agent]} · {step.action}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-muted)]">
+                          {formatMs(step.latency_ms, 1)}
+                        </span>
+                      </div>
 
-                  {step.tool_calls.length > 0 && (
-                    <div className="mt-2 space-y-1">
-                      {step.tool_calls.map((tc, tcIdx) => {
-                        const toolKey = `${step.step_index}-${tcIdx}-${tc.trace_id}`;
-                        const isOpen = Boolean(expandedTools[toolKey]);
-                        return (
-                          <div
-                            key={toolKey}
-                            className="rounded-lg border border-[var(--glass-hairline)] bg-[var(--glass-subtle-bg)]"
-                          >
-                            <button
-                              type="button"
-                              aria-expanded={isOpen}
-                              data-tool-toggle={tc.tool_name}
-                              onClick={() => toggleToolDetail(toolKey)}
-                              className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-lg"
-                            >
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                {tc.ok ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500/90" />
-                                ) : (
-                                  <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-500/90" />
-                                )}
-                                <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                                  {tc.server_name}
-                                </span>
-                                <span className="text-[var(--text-muted)]">·</span>
-                                <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
-                                  {tc.tool_name}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
-                                <span>{formatMs(tc.latency_ms, 1)}</span>
-                                {isOpen ? (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5" />
-                                )}
-                              </div>
-                            </button>
+                      <p className="mt-1.5 mb-0 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                        {step.thought_summary}
+                      </p>
 
-                            <AnimatePresence initial={false}>
-                              {isOpen && (
-                                <motion.div
-                                  initial={{ opacity: 0, height: 0 }}
-                                  animate={{ opacity: 1, height: "auto" }}
-                                  exit={{ opacity: 0, height: 0 }}
-                                  transition={{ duration: 0.18, ease: APPLE_EASE }}
-                                  className="overflow-hidden"
+                      {step.tool_calls.length > 0 && (
+                        <div className="mt-2.5 space-y-1.5">
+                          {step.tool_calls.map((tc, tcIdx) => {
+                            const toolKey = `${step.step_index}-${tcIdx}-${tc.trace_id}`;
+                            const isOpen = Boolean(expandedTools[toolKey]);
+                            return (
+                              <div
+                                key={toolKey}
+                                className="rounded-xl border border-[var(--border)] bg-[var(--glass-subtle-bg)]"
+                              >
+                                <button
+                                  type="button"
+                                  aria-expanded={isOpen}
+                                  data-tool-toggle={tc.tool_name}
+                                  onClick={() => toggleToolDetail(toolKey)}
+                                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-xl"
                                 >
-                                  <div className="border-t border-[var(--glass-hairline)] px-2.5 py-2">
-                                    <pre className="overflow-x-auto rounded-md bg-[var(--glass-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                                      {JSON.stringify(tc.arguments, null, 2)}
-                                    </pre>
-                                    {!tc.ok && tc.error_message && (
-                                      <div className="mt-1.5 text-xs text-rose-600 dark:text-rose-400">
-                                        拦截原因：{tc.error_message}
-                                      </div>
+                                  <div className="flex min-w-0 items-center gap-2">
+                                    {tc.ok ? (
+                                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" />
+                                    ) : (
+                                      <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--fault)]" />
+                                    )}
+                                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                      {tc.server_name}
+                                    </span>
+                                    <span className="text-[var(--text-muted)]">·</span>
+                                    <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text)]">
+                                      {tc.tool_name}
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                                    <span>{formatMs(tc.latency_ms, 1)}</span>
+                                    {isOpen ? (
+                                      <ChevronDown className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <ChevronRight className="h-3.5 w-3.5" />
                                     )}
                                   </div>
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
-                          </div>
-                        );
-                      })}
+                                </button>
+
+                                <AnimatePresence initial={false}>
+                                  {isOpen && (
+                                    <motion.div
+                                      initial={{ opacity: 0, height: 0 }}
+                                      animate={{ opacity: 1, height: "auto" }}
+                                      exit={{ opacity: 0, height: 0 }}
+                                      transition={{ duration: 0.18, ease: APPLE_EASE }}
+                                      className="overflow-hidden"
+                                    >
+                                      <div className="border-t border-[var(--border)] px-3 py-2.5">
+                                        <pre className="m-0 overflow-x-auto rounded-lg bg-[var(--glass-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                          {JSON.stringify(tc.arguments, null, 2)}
+                                        </pre>
+                                        {!tc.ok && tc.error_message && (
+                                          <div className="mt-1.5 text-xs text-[var(--fault)]">
+                                            拦截原因：{tc.error_message}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              ))}
+                  );
+                })}
+
+                {/* Dedicated Pending-Approval Vertical Timeline Node with Soft Red Halo */}
+                {activeRun.pending_approvals.length > 0 && (
+                  <div
+                    data-timeline-pending-approval="true"
+                    className="relative"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="claude-timeline-halo absolute -left-[27px] top-1 h-3.5 w-3.5 rounded-full border-2 border-[var(--surface)] bg-[var(--fault)]"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[var(--fault)]">
+                          人工审批节点 · 等待确认
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          HITL Gate
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onJumpToApprovals}
+                        className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        前往处理 →
+                      </button>
+                    </div>
+                    <p className="mt-1 mb-0 text-[13px] text-[var(--text-muted)]">
+                      {activeRun.pending_approvals
+                        .map((p) => `${p.approval_id} · ${p.target_id}（${p.summary}）`)
+                        .join("；")}
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           </AppleSurface>
         </motion.div>

@@ -2,127 +2,189 @@
 
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
+/* ==========================================================================
+   Claude-Inspired Warm Editorial Design System (Phase 1 Tokens)
+   Light Primary: Warm Parchment (#f5f0e8) + Crisp Ivory Surface (#fffdf9)
+   Dark Adapted:  Warm Charcoal (#1c1a17) + Warm Stone Surface (#25221e)
+   Color Discipline: Strictly 3 Status Colors (--ok / --warn / --fault) + Terracotta (--accent)
+   ========================================================================== */
+
 :root,
-[data-theme="dark"] {
-  --surface-canvas: #09090b;
-  --surface-card: #121215;
-  --surface-elevated: #17171b;
-  --surface-subtle: rgba(255, 255, 255, 0.036);
-  --surface-hover: rgba(255, 255, 255, 0.068);
-  --surface-island: rgba(18, 18, 22, 0.82);
-  --surface-input: #141418;
-  --surface-code: #0c0c10;
+[data-theme="light"] {
+  /* Core Spec Design Tokens */
+  --bg: #f5f0e8;
+  --surface: #fffdf9;
+  --surface-dark: #2d2a26;
+  --border: #e8e0d0;
+  --border-strong: #d5cab7;
+  --text: #2d2a26;
+  --text-muted: #7a7264;
+  --accent: #d97757;
+  --accent-hover: #c56445;
+  --ok: #3d7a4a;
+  --warn: #c9a227;
+  --fault: #c0392b;
+  --radius-card: 16px;
+  --radius-pill: 999px;
+  --shadow-card: 0 2px 12px rgba(90, 70, 40, 0.05);
 
-  --glass-bg: linear-gradient(180deg, rgba(26, 26, 31, 0.86) 0%, rgba(18, 18, 22, 0.91) 100%);
-  --glass-bg-elevated: linear-gradient(180deg, rgba(31, 31, 37, 0.89) 0%, rgba(20, 20, 25, 0.94) 100%);
-  --glass-bg-island: rgba(18, 18, 22, 0.82);
-  --glass-pill-bg: rgba(255, 255, 255, 0.056);
-  --glass-pill-active: rgba(255, 255, 255, 0.13);
-  --glass-input-bg: rgba(14, 14, 18, 0.72);
-  --glass-code-bg: #0c0c10;
-  --glass-subtle-bg: rgba(255, 255, 255, 0.032);
+  /* Typography Stacks */
+  --font-serif: Georgia, "Times New Roman", "Noto Serif SC", "Songti SC", "STSong", serif;
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  --glass-border: rgba(255, 255, 255, 0.088);
-  --glass-border-strong: rgba(255, 255, 255, 0.165);
-  --glass-hairline: rgba(255, 255, 255, 0.068);
-  --glass-rim-top: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0) 0%,
-    rgba(255, 255, 255, 0.2) 32%,
-    rgba(255, 255, 255, 0.07) 76%,
-    rgba(255, 255, 255, 0) 100%
-  );
-  --glass-inner-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085);
-  --glass-outer-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.85),
-    0 2px 10px -2px rgba(0, 0, 0, 0.45);
-  --glass-island-shadow: 0 18px 46px -18px rgba(0, 0, 0, 0.82),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  /* Dark Emphasis Card Tokens */
+  --card-dark-text: #f5f0e8;
+  --card-dark-muted: #c2b8a8;
+  --card-dark-border: rgba(245, 240, 232, 0.14);
 
-  /* WCAG AA compliant text hierarchy */
-  --text-primary: #fafafa;
-  --text-secondary: #a1a1aa;
-  --text-muted: #8a8a95;
+  /* Status Soft Tints */
+  --ok-soft: rgba(61, 122, 74, 0.09);
+  --ok-border: rgba(61, 122, 74, 0.25);
+  --warn-soft: rgba(201, 162, 39, 0.12);
+  --warn-border: rgba(201, 162, 39, 0.3);
+  --fault-soft: rgba(192, 57, 43, 0.09);
+  --fault-border: rgba(192, 57, 43, 0.28);
+  --fault-halo: rgba(192, 57, 43, 0.2);
+  --accent-soft: rgba(217, 119, 87, 0.1);
+  --accent-border: rgba(217, 119, 87, 0.3);
 
-  --accent-blue: #0a84ff;
-  --accent-blue-soft: rgba(10, 132, 255, 0.14);
-  --accent-blue-border: rgba(56, 189, 248, 0.3);
+  /* Legacy Aliases (for smooth inheritance on untouched Phase 2 inner pages) */
+  --surface-canvas: var(--bg);
+  --surface-card: var(--surface);
+  --surface-elevated: var(--surface);
+  --surface-subtle: #efe9de;
+  --surface-hover: rgba(45, 42, 38, 0.05);
+  --surface-island: var(--surface);
+  --surface-input: var(--surface);
+  --surface-code: #efe9de;
 
-  --semantic-ok: #30d158;
-  --semantic-ok-soft: rgba(48, 209, 88, 0.13);
-  --semantic-ok-border: rgba(48, 209, 88, 0.28);
+  --glass-bg: var(--surface);
+  --glass-bg-elevated: var(--surface);
+  --glass-bg-island: var(--surface);
+  --glass-pill-bg: rgba(45, 42, 38, 0.048);
+  --glass-pill-active: var(--surface);
+  --glass-input-bg: var(--surface);
+  --glass-code-bg: #efe9de;
+  --glass-subtle-bg: #f8f3eb;
 
-  --semantic-warn: #ff9f0a;
-  --semantic-warn-soft: rgba(255, 159, 10, 0.13);
-  --semantic-warn-border: rgba(255, 159, 10, 0.28);
+  --glass-border: var(--border);
+  --glass-border-strong: var(--border-strong);
+  --glass-hairline: var(--border);
+  --glass-rim-top: transparent;
+  --glass-inner-shadow: none;
+  --glass-outer-shadow: var(--shadow-card);
+  --glass-island-shadow: var(--shadow-card);
 
-  --semantic-danger: #ff453a;
-  --semantic-danger-soft: rgba(255, 69, 58, 0.13);
-  --semantic-danger-border: rgba(255, 69, 58, 0.3);
+  --border-default: var(--border);
+  --border-subtle: var(--border);
 
-  --spotlight-color: rgba(255, 255, 255, 0.04);
-  --apple-spot-surface: rgba(255, 255, 255, 0.045);
-  --apple-spot-rim: rgba(255, 255, 255, 0.22);
+  --text-primary: var(--text);
+  --text-secondary: #524b41;
+
+  --accent-blue: var(--accent);
+  --accent-blue-soft: var(--accent-soft);
+  --accent-blue-border: var(--accent-border);
+
+  --semantic-ok: var(--ok);
+  --semantic-ok-soft: var(--ok-soft);
+  --semantic-ok-border: var(--ok-border);
+
+  --semantic-warn: var(--warn);
+  --semantic-warn-soft: var(--warn-soft);
+  --semantic-warn-border: var(--warn-border);
+
+  --semantic-danger: var(--fault);
+  --semantic-danger-soft: var(--fault-soft);
+  --semantic-danger-border: var(--fault-border);
+
+  --spotlight-color: transparent;
+  --apple-spot-surface: transparent;
+  --apple-spot-rim: transparent;
 }
 
-[data-theme="light"] {
-  --surface-canvas: #f5f5f7;
-  --surface-card: #ffffff;
-  --surface-elevated: #ffffff;
-  --surface-subtle: rgba(0, 0, 0, 0.028);
-  --surface-hover: rgba(0, 0, 0, 0.05);
-  --surface-island: rgba(255, 255, 255, 0.82);
-  --surface-input: #ffffff;
-  --surface-code: #f4f4f6;
+/* Purpose-built Warm Charcoal Dark Mode (not simple color inversion) */
+[data-theme="dark"] {
+  --bg: #1c1a17;
+  --surface: #25221e;
+  --surface-dark: #14120f;
+  --border: #38332c;
+  --border-strong: #4b443b;
+  --text: #ece6dc;
+  --text-muted: #9e9587;
+  --accent: #d97757;
+  --accent-hover: #c56445;
+  --ok: #5ba36a;
+  --warn: #dfb94a;
+  --fault: #e05a4d;
+  --shadow-card: 0 2px 14px rgba(0, 0, 0, 0.28);
 
-  --glass-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(255, 255, 255, 0.86) 100%);
-  --glass-bg-elevated: linear-gradient(180deg, rgba(255, 255, 255, 0.97) 0%, rgba(255, 255, 255, 0.91) 100%);
-  --glass-bg-island: rgba(255, 255, 255, 0.84);
-  --glass-pill-bg: rgba(0, 0, 0, 0.045);
-  --glass-pill-active: #ffffff;
-  --glass-input-bg: rgba(255, 255, 255, 0.88);
-  --glass-code-bg: #f4f4f6;
-  --glass-subtle-bg: rgba(255, 255, 255, 0.56);
+  --card-dark-text: #f5f0e8;
+  --card-dark-muted: #afa596;
+  --card-dark-border: #484036;
 
-  --glass-border: rgba(0, 0, 0, 0.078);
-  --glass-border-strong: rgba(0, 0, 0, 0.155);
-  --glass-hairline: rgba(0, 0, 0, 0.065);
-  --glass-rim-top: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0.5) 0%,
-    rgba(255, 255, 255, 1) 50%,
-    rgba(255, 255, 255, 0.5) 100%
-  );
-  --glass-inner-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --glass-outer-shadow: 0 12px 32px -18px rgba(0, 0, 0, 0.12),
-    0 1px 4px rgba(0, 0, 0, 0.045);
-  --glass-island-shadow: 0 14px 36px -16px rgba(0, 0, 0, 0.12),
-    0 1px 4px rgba(0, 0, 0, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --ok-soft: rgba(91, 163, 106, 0.14);
+  --ok-border: rgba(91, 163, 106, 0.32);
+  --warn-soft: rgba(223, 185, 74, 0.14);
+  --warn-border: rgba(223, 185, 74, 0.32);
+  --fault-soft: rgba(224, 90, 77, 0.14);
+  --fault-border: rgba(224, 90, 77, 0.34);
+  --fault-halo: rgba(224, 90, 77, 0.28);
+  --accent-soft: rgba(217, 119, 87, 0.15);
+  --accent-border: rgba(217, 119, 87, 0.36);
 
-  /* WCAG AA compliant text hierarchy */
-  --text-primary: #1d1d1f;
-  --text-secondary: #424245;
-  --text-muted: #59595e;
+  --surface-canvas: var(--bg);
+  --surface-card: var(--surface);
+  --surface-elevated: var(--surface);
+  --surface-subtle: #2b2722;
+  --surface-hover: rgba(236, 230, 220, 0.068);
+  --surface-island: var(--surface);
+  --surface-input: #1f1c19;
+  --surface-code: #181613;
 
-  --accent-blue: #0071e3;
-  --accent-blue-soft: rgba(0, 113, 227, 0.095);
-  --accent-blue-border: rgba(0, 113, 227, 0.24);
+  --glass-bg: var(--surface);
+  --glass-bg-elevated: var(--surface);
+  --glass-bg-island: var(--surface);
+  --glass-pill-bg: rgba(236, 230, 220, 0.06);
+  --glass-pill-active: #302c26;
+  --glass-input-bg: #1f1c19;
+  --glass-code-bg: #181613;
+  --glass-subtle-bg: #201d19;
 
-  --semantic-ok: #1b8a42;
-  --semantic-ok-soft: rgba(27, 138, 66, 0.095);
-  --semantic-ok-border: rgba(27, 138, 66, 0.24);
+  --glass-border: var(--border);
+  --glass-border-strong: var(--border-strong);
+  --glass-hairline: var(--border);
+  --glass-rim-top: transparent;
+  --glass-inner-shadow: none;
+  --glass-outer-shadow: var(--shadow-card);
+  --glass-island-shadow: var(--shadow-card);
 
-  --semantic-warn: #b25c00;
-  --semantic-warn-soft: rgba(217, 119, 6, 0.105);
-  --semantic-warn-border: rgba(217, 119, 6, 0.26);
+  --border-default: var(--border);
+  --border-subtle: var(--border);
 
-  --semantic-danger: #c81e32;
-  --semantic-danger-soft: rgba(200, 30, 50, 0.085);
-  --semantic-danger-border: rgba(200, 30, 50, 0.24);
+  --text-primary: var(--text);
+  --text-secondary: #c7bfb2;
 
-  --spotlight-color: rgba(0, 0, 0, 0.022);
-  --apple-spot-surface: rgba(15, 23, 42, 0.028);
-  --apple-spot-rim: rgba(15, 23, 42, 0.12);
+  --accent-blue: var(--accent);
+  --accent-blue-soft: var(--accent-soft);
+  --accent-blue-border: var(--accent-border);
+
+  --semantic-ok: var(--ok);
+  --semantic-ok-soft: var(--ok-soft);
+  --semantic-ok-border: var(--ok-border);
+
+  --semantic-warn: var(--warn);
+  --semantic-warn-soft: var(--warn-soft);
+  --semantic-warn-border: var(--warn-border);
+
+  --semantic-danger: var(--fault);
+  --semantic-danger-soft: var(--fault-soft);
+  --semantic-danger-border: var(--fault-border);
+
+  --spotlight-color: transparent;
+  --apple-spot-surface: transparent;
+  --apple-spot-rim: transparent;
 }
 
 @layer base {
@@ -130,24 +192,23 @@
   *::before,
   *::after {
     box-sizing: border-box;
-    border-color: var(--glass-border);
+    border-color: var(--border);
   }
 
   html {
-    font-family: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
-      "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    background-color: var(--surface-canvas);
-    color: var(--text-primary);
+    background-color: var(--bg);
+    color: var(--text);
     scrollbar-gutter: stable;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: var(--surface-canvas);
-    color: var(--text-primary);
+    background-color: var(--bg);
+    color: var(--text);
     line-height: 1.55;
     overflow-x: hidden;
   }
@@ -155,19 +216,13 @@
   code,
   pre,
   .font-mono {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
-
-/* ==========================================================================
-   Restrained Apple Liquid Glass Surfaces (inside @layer components so Tailwind
-   utilities such as fixed / absolute / z-50 / border-* always take priority)
-   Performant 12-18px backdrop-filter radii; zero nested modal blur; zero idle loops.
-   ========================================================================== */
 
 @layer components {
   .no-scrollbar {
@@ -179,368 +234,235 @@
     display: none;
   }
 
-  .liquid-glass {
-    position: relative;
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: blur(12px) saturate(135%);
-    backdrop-filter: blur(12px) saturate(135%);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
+  /* Serif display typography: strictly weight 500, never 700 */
+  .font-serif-display {
+    font-family: var(--font-serif);
+    font-weight: 500;
+    letter-spacing: -0.015em;
   }
 
+  /* Claude Card: ivory/warm-stone surface + 1px warm border + 16px radius + subtle shadow */
+  .claude-card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* Sole Dark Emphasis Card (Approvals visual anchor) */
+  .claude-approval-card {
+    background-color: var(--surface-dark);
+    color: var(--card-dark-text);
+    border: 1px solid var(--card-dark-border);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* Quiet Pill Buttons (hover only deepens slightly, zero scale/bounce) */
+  .claude-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: var(--radius-pill);
+    background-color: var(--accent);
+    color: #fffdf9;
+    font-weight: 500;
+    transition: background-color 150ms ease, opacity 150ms ease;
+    cursor: pointer;
+  }
+
+  .claude-btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+  }
+
+  .claude-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: var(--radius-pill);
+    background-color: transparent;
+    color: var(--text);
+    border: 1px solid var(--border);
+    font-weight: 500;
+    transition: background-color 150ms ease, border-color 150ms ease;
+    cursor: pointer;
+  }
+
+  .claude-btn-secondary:hover:not(:disabled) {
+    background-color: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+
+  .claude-btn-dark-outline {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    border-radius: var(--radius-pill);
+    background-color: transparent;
+    color: var(--card-dark-text);
+    border: 1px solid rgba(245, 240, 232, 0.32);
+    font-weight: 500;
+    transition: background-color 150ms ease, border-color 150ms ease;
+    cursor: pointer;
+  }
+
+  .claude-btn-dark-outline:hover:not(:disabled) {
+    background-color: rgba(245, 240, 232, 0.1);
+    border-color: rgba(245, 240, 232, 0.48);
+  }
+
+  /* Timeline pending-approval soft crimson halo */
+  .claude-timeline-halo {
+    box-shadow: 0 0 0 6px var(--fault-halo);
+  }
+
+  /* Quiet Clean Surfaces (legacy class names mapped without blur/gradient/heavy-shadow) */
+  .liquid-glass,
   .liquid-glass-elevated {
     position: relative;
-    background: var(--glass-bg-elevated);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-inner-shadow), var(--glass-outer-shadow);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
   }
 
   .liquid-glass-subtle {
     position: relative;
     background: var(--glass-subtle-bg);
-    -webkit-backdrop-filter: blur(12px) saturate(130%);
-    backdrop-filter: blur(12px) saturate(130%);
-    border: 1px solid var(--glass-hairline);
-    box-shadow: var(--glass-inner-shadow);
+    border: 1px solid var(--border);
   }
 
-  /* Dialog uses luminous translucent gradient without stacking a second backdrop-filter
-     on top of DialogOverlay's backdrop-blur-[6px] to maintain 113fps dialog springs */
   .liquid-glass-dialog {
     position: relative;
-    background: linear-gradient(180deg, rgba(28, 28, 34, 0.96) 0%, rgba(19, 19, 24, 0.985) 100%);
-    border: 1px solid var(--glass-border-strong);
-    box-shadow: var(--glass-inner-shadow), 0 28px 64px -20px rgba(0, 0, 0, 0.88),
-      0 4px 16px -4px rgba(0, 0, 0, 0.5);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 44px -16px rgba(45, 36, 24, 0.18);
   }
 
-  [data-theme="light"] .liquid-glass-dialog {
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.985) 0%, rgba(250, 250, 253, 0.99) 100%);
-    border: 1px solid rgba(0, 0, 0, 0.09);
-    box-shadow: var(--glass-inner-shadow), 0 24px 56px -18px rgba(0, 0, 0, 0.18),
-      0 2px 10px -2px rgba(0, 0, 0, 0.07);
+  [data-theme="dark"] .liquid-glass-dialog {
+    box-shadow: 0 22px 52px -16px rgba(0, 0, 0, 0.56);
   }
 
   .liquid-popover {
-    background: linear-gradient(180deg, rgba(30, 30, 36, 0.96) 0%, rgba(21, 21, 26, 0.98) 100%);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid rgba(255, 255, 255, 0.115);
-    box-shadow: 0 20px 44px -14px rgba(0, 0, 0, 0.78),
-      0 4px 14px -2px rgba(0, 0, 0, 0.42),
-      inset 0 1px 0 rgba(255, 255, 255, 0.095);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 12px 32px -12px rgba(45, 36, 24, 0.14);
   }
 
-  [data-theme="light"] .liquid-popover {
-    background: rgba(255, 255, 255, 0.94);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid rgba(0, 0, 0, 0.09);
-    box-shadow: 0 18px 42px -14px rgba(0, 0, 0, 0.15),
-      0 2px 8px -2px rgba(0, 0, 0, 0.06),
-      inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  [data-theme="dark"] .liquid-popover {
+    box-shadow: 0 16px 38px -12px rgba(0, 0, 0, 0.52);
   }
 
   .liquid-glass-island {
     position: relative;
-    background: var(--glass-bg-island);
-    -webkit-backdrop-filter: blur(18px) saturate(150%);
-    backdrop-filter: blur(18px) saturate(150%);
-    border: 1px solid var(--glass-border);
-    box-shadow: var(--glass-island-shadow);
-  }
-
-  .liquid-glass-rim::before {
-    content: "";
-    position: absolute;
-    inset: 0 12% auto 12%;
-    height: 1px;
-    background: var(--glass-rim-top);
-    pointer-events: none;
-    z-index: 2;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
   }
 
   .liquid-pill-active {
     background: var(--glass-pill-active);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.17),
-      0 2px 8px -2px rgba(0, 0, 0, 0.25);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid var(--border);
+    box-shadow: 0 1px 2px rgba(45, 36, 24, 0.05);
   }
 
-  [data-theme="light"] .liquid-pill-active {
-    box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.08),
-      0 0 0 1px rgba(0, 0, 0, 0.05),
-      inset 0 1px 0 rgba(255, 255, 255, 0.95);
-    border: 1px solid rgba(255, 255, 255, 0.92);
-  }
-
-  /* Restrained static brushed-titanium metallic sheen (zero idle animation) */
-  .liquid-metal-text {
-    background-image: linear-gradient(
-      112deg,
-      #c4c4cc 0%,
-      #ffffff 34%,
-      #bae6fd 56%,
-      #f4f4f5 78%,
-      #d4d4d8 100%
-    );
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-
-  [data-theme="light"] .liquid-metal-text {
-    background-image: linear-gradient(
-      112deg,
-      #18181b 0%,
-      #3f3f46 32%,
-      #0369a1 56%,
-      #3f3f46 78%,
-      #18181b 100%
-    );
-  }
-
-  /* Ultra-restrained static specular luster for workbench hero title & KPI metrics */
+  /* Plain typography without metallic/gradient text fills */
+  .liquid-metal-text,
   .apple-hero-sheen {
-    background-image: linear-gradient(180deg, #ffffff 0%, #f4f4f5 58%, #d4d4d8 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--text);
   }
 
-  [data-theme="light"] .apple-hero-sheen {
-    background-image: linear-gradient(180deg, #09090b 0%, #1d1d1f 62%, #3f3f46 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-
-  /* Restrained Apple Liquid Glass Command Composer (translucent depth, zero rainbow glow) */
+  /* Quiet Command Composer Surface */
   .minimal-composer {
     position: relative;
-    background: linear-gradient(180deg, rgba(24, 24, 29, 0.9) 0%, rgba(16, 16, 20, 0.94) 100%);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid rgba(255, 255, 255, 0.105);
-    box-shadow: 0 24px 54px -26px rgba(0, 0, 0, 0.78),
-      0 2px 10px -2px rgba(0, 0, 0, 0.35),
-      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-card);
     transition: border-color 160ms ease, box-shadow 160ms ease;
   }
 
   .minimal-composer:focus-within {
-    border-color: rgba(255, 255, 255, 0.22);
-    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.82),
-      0 0 0 3px rgba(255, 255, 255, 0.055),
-      inset 0 1px 0 rgba(255, 255, 255, 0.13);
+    border-color: var(--border-strong);
+    box-shadow: 0 4px 16px rgba(90, 70, 40, 0.08);
+  }
+
+  [data-theme="dark"] .minimal-composer:focus-within {
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.34);
   }
 
   .minimal-composer[data-running="true"] {
-    border-color: rgba(255, 255, 255, 0.2);
-    box-shadow: 0 24px 56px -24px rgba(0, 0, 0, 0.82),
-      0 0 0 2px rgba(255, 255, 255, 0.05),
-      inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  }
-
-  [data-theme="light"] .minimal-composer {
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0.9) 100%);
-    -webkit-backdrop-filter: blur(14px) saturate(140%);
-    backdrop-filter: blur(14px) saturate(140%);
-    border: 1px solid rgba(0, 0, 0, 0.09);
-    box-shadow: 0 20px 48px -24px rgba(0, 0, 0, 0.11),
-      0 2px 8px -2px rgba(0, 0, 0, 0.045),
-      inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  }
-
-  [data-theme="light"] .minimal-composer:focus-within {
-    border-color: rgba(0, 0, 0, 0.2);
-    box-shadow: 0 22px 52px -24px rgba(0, 0, 0, 0.14),
-      0 0 0 3px rgba(24, 24, 27, 0.045),
-      inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  }
-
-  [data-theme="light"] .minimal-composer[data-running="true"] {
-    border-color: rgba(0, 0, 0, 0.18);
-    box-shadow: 0 22px 52px -24px rgba(0, 0, 0, 0.14),
-      0 0 0 2px rgba(24, 24, 27, 0.04);
+    border-color: var(--accent-border);
   }
 
   .telemetry-tip-halo {
-    opacity: 0.34;
-  }
-
-  /* ========================================================================
-     Apple VisionOS / MacBook Specular Refraction Surface (Zero Re-Render)
-     ======================================================================== */
-  .apple-surface {
-    position: relative;
-    --spot-x: 50%;
-    --spot-y: 50%;
-    --spot-opacity: 0;
-  }
-
-  .apple-surface::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    pointer-events: none;
-    z-index: 1;
-    background: radial-gradient(
-      360px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-      var(--apple-spot-surface),
-      transparent 68%
-    );
-    opacity: var(--spot-opacity, 0);
-    transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .apple-surface::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    padding: 1px;
-    pointer-events: none;
-    z-index: 2;
-    background: radial-gradient(
-      280px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-      var(--apple-spot-rim),
-      transparent 65%
-    );
-    -webkit-mask:
-      linear-gradient(#fff 0 0) content-box,
-      linear-gradient(#fff 0 0);
-    -webkit-mask-composite: xor;
-    mask:
-      linear-gradient(#fff 0 0) content-box,
-      linear-gradient(#fff 0 0);
-    mask-composite: exclude;
-    opacity: var(--spot-opacity, 0);
-    transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  /* Primary Apple CTA — crisp top inner bevel highlight & refined hover depth */
-  .apple-cta-surface {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.16),
-      0 1px 2px rgba(0, 0, 0, 0.14);
-    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .apple-cta-surface:hover:not(:disabled) {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.28),
-      0 6px 18px -6px rgba(0, 0, 0, 0.32);
-  }
-
-  [data-theme="dark"] .apple-cta-surface {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.9),
-      0 2px 8px -2px rgba(0, 0, 0, 0.45);
-  }
-
-  [data-theme="dark"] .apple-cta-surface:hover:not(:disabled) {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 1),
-      0 6px 18px -6px rgba(255, 255, 255, 0.18);
-  }
-
-  /* GPU Compositor-only view entrance (runs off main thread during tab mount) */
-  .apple-view-enter {
-    animation: apple-view-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  }
-
-  /* macOS Sheet / Apple Spring Dialog Overlay & Content Motion */
-  .apple-dialog-overlay[data-state="open"] {
-    will-change: opacity;
-    animation: apple-overlay-in 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  }
-
-  .apple-dialog-overlay[data-state="closed"] {
-    will-change: opacity;
-    animation: apple-overlay-out 120ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
-  }
-
-  .apple-dialog-content[data-state="open"] {
-    will-change: transform, opacity;
-    animation: apple-dialog-in 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  }
-
-  .apple-dialog-content[data-state="closed"] {
-    will-change: transform, opacity;
-    animation: apple-dialog-out 120ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
-  }
-
-  /* Restrained Apple Static Status Halo (zero idle compositor/style invalidation inside sticky glass header) */
-  .apple-status-ring-outer {
-    transform: scale(1.85);
     opacity: 0.24;
   }
 
-  .apple-status-ring-inner {
-    opacity: 0;
+  .apple-surface {
+    position: relative;
   }
 
-  /* Apple Keynote Restrained Monochrome Ambient Glow for Login Hero (Static zero-cost light field) */
+  .apple-cta-surface {
+    transition: background-color 150ms ease, opacity 150ms ease;
+  }
+
+  /* Clean Table Style (loose row height, hairline border dividers, no zebra stripes) */
+  .claude-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .claude-table th {
+    padding: 0.65rem 0.75rem;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .claude-table td {
+    padding: 0.85rem 0.75rem;
+    font-size: 13px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .claude-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  /* Subtle view entrance */
+  .apple-view-enter {
+    animation: apple-view-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .apple-dialog-overlay[data-state="open"] {
+    animation: apple-overlay-in 150ms ease forwards;
+  }
+
+  .apple-dialog-overlay[data-state="closed"] {
+    animation: apple-overlay-out 110ms ease forwards;
+  }
+
+  .apple-dialog-content[data-state="open"] {
+    animation: apple-dialog-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .apple-dialog-content[data-state="closed"] {
+    animation: apple-dialog-out 110ms ease forwards;
+  }
+
   .apple-login-aurora {
-    background: radial-gradient(
-      ellipse 62% 54% at 50% 42%,
-      rgba(255, 255, 255, 0.055) 0%,
-      rgba(148, 163, 184, 0.025) 45%,
-      transparent 72%
-    );
+    background: transparent;
   }
-
-  [data-theme="light"] .apple-login-aurora {
-    background: radial-gradient(
-      ellipse 62% 54% at 50% 42%,
-      rgba(255, 255, 255, 0.94) 0%,
-      rgba(15, 23, 42, 0.032) 48%,
-      transparent 74%
-    );
-  }
-}
-
-/* ==========================================================================
-   Reference Video Craft: Keyframes
-   ========================================================================== */
-
-/* Brief chromatic refraction shimmer wave on approval decision */
-@keyframes distortion-wave-sweep {
-  0% {
-    transform: translateY(115%) scaleY(1.2);
-    opacity: 0;
-  }
-  25% {
-    opacity: 0.85;
-  }
-  100% {
-    transform: translateY(-120%) scaleY(0.85);
-    opacity: 0;
-  }
-}
-
-.animate-distortion-wave {
-  animation: distortion-wave-sweep 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-.animate-pulse-ring {
-  transform: scale(1.75);
-  opacity: 0.24;
-}
-
-.animate-beam-flow {
-  stroke-dasharray: 6 6;
 }
 
 @keyframes apple-view-in {
   0% {
     opacity: 0;
-    transform: translate3d(0, 4px, 0);
+    transform: translate3d(0, 3px, 0);
   }
   100% {
     opacity: 1;
@@ -569,7 +491,7 @@
 @keyframes apple-dialog-in {
   0% {
     opacity: 0;
-    transform: translate3d(0, 8px, 0) scale(0.96);
+    transform: translate3d(0, 6px, 0) scale(0.985);
   }
   100% {
     opacity: 1;
@@ -584,27 +506,11 @@
   }
   100% {
     opacity: 0;
-    transform: translate3d(0, 4px, 0) scale(0.975);
-  }
-}
-
-@media (hover: none) {
-  .apple-surface::before,
-  .apple-surface::after {
-    display: none;
+    transform: translate3d(0, 3px, 0) scale(0.99);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .liquid-metal-text,
-  .apple-hero-sheen,
-  .animate-distortion-wave,
-  .animate-pulse-ring,
-  .animate-beam-flow,
-  .telemetry-tip-halo,
-  .apple-status-ring-outer,
-  .apple-status-ring-inner,
-  .apple-login-aurora,
   .apple-view-enter,
   .apple-dialog-overlay[data-state="open"],
   .apple-dialog-overlay[data-state="closed"],
@@ -612,17 +518,11 @@
   .apple-dialog-content[data-state="closed"] {
     animation: none !important;
   }
-
-  .apple-surface::before,
-  .apple-surface::after {
-    opacity: 0 !important;
-    transition: none !important;
-  }
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -630,10 +530,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(161, 161, 170, 0.25);
+  background: rgba(122, 114, 100, 0.25);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 161, 170, 0.45);
+  background: rgba(122, 114, 100, 0.45);
 }
