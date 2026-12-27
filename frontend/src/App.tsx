@@ -1,5 +1,6 @@
 import {
   Suspense,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -51,7 +52,6 @@ import {
 } from "./lib/floating";
 import {
   APPLE_POPOVER_TRANSITION,
-  APPLE_PRESS_TAP,
   APPLE_SPRING,
 } from "./lib/motion";
 import { cn } from "./lib/utils";
@@ -70,7 +70,13 @@ import {
   preloadLoginView,
   preloadTabView,
 } from "./lib/viewLoaders";
-import type { HealthResponse, LoginResponse, UserItem, UserRole } from "./types/api";
+import type {
+  ApprovalItem,
+  HealthResponse,
+  LoginResponse,
+  UserItem,
+  UserRole,
+} from "./types/api";
 
 type PrimaryTabId = "home" | "monitor" | "approvals";
 type ConfigTabId = "assets" | "knowledge" | "mcp" | "users" | "audit-logs";
@@ -100,7 +106,36 @@ const PRIMARY_NAV_ITEMS: PrimaryNavSpec[] = [
 ];
 
 const TOP_NAV_ACTIVE_PILL_CLASS =
-  "pointer-events-none absolute inset-0 rounded-full bg-black/[0.06] ring-1 ring-inset ring-black/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.7)] dark:bg-white/[0.095] dark:ring-white/[0.11] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_1px_4px_-1px_rgba(0,0,0,0.4)]";
+  "pointer-events-none absolute inset-0 rounded-full bg-[var(--surface)] border border-[var(--border)] shadow-[0_1px_2px_rgba(45,36,24,0.05)]";
+
+function formatClockNow(): string {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+const TopBarClock = memo(function TopBarClock() {
+  const [clockText, setClockText] = useState<string>(() => formatClockNow());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setClockText(formatClockNow());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <span
+      data-topbar-clock="true"
+      aria-label="当前时间"
+      className="hidden sm:inline-block shrink-0 font-mono text-[12px] tabular-nums text-[var(--text-muted)]"
+    >
+      {clockText}
+    </span>
+  );
+});
 
 const CONFIG_NAV_ITEMS: ConfigNavSpec[] = [
   {
@@ -204,6 +239,7 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
   const [pendingApprovals, setPendingApprovals] = useState<number>(0);
+  const [pendingApprovalItems, setPendingApprovalItems] = useState<ApprovalItem[]>([]);
   const [statusOpen, setStatusOpen] = useState<boolean>(false);
   const [collabDraft, setCollabDraft] = useState<{
     deviceId: string | null;
@@ -293,6 +329,7 @@ export function App() {
     setLlmModalMounted(false);
     setStatusOpen(false);
     setPendingApprovals(0);
+    setPendingApprovalItems([]);
     lastHealthSigRef.current = "";
     setHealth(null);
     setHealthError(false);
@@ -560,7 +597,11 @@ export function App() {
 
         if (approvalsRes.status === "fulfilled") {
           const nextTotal = approvalsRes.value.total;
+          const nextItems = approvalsRes.value.approvals;
           setPendingApprovals((prev) => (prev === nextTotal ? prev : nextTotal));
+          setPendingApprovalItems((prev) =>
+            JSON.stringify(prev) === JSON.stringify(nextItems) ? prev : nextItems,
+          );
         }
       } finally {
         if (globalAbortRef.current === controller) {
@@ -1060,21 +1101,15 @@ export function App() {
             ? "offline_fallback"
             : "online";
 
-  const overallHealthy =
-    dbStatusState === "ok" && (health === null || enabledMcpCount === totalMcpCount);
+  const mqttConnected = Boolean(health?.mqtt_connected) && !healthError;
 
-  const statusPillLabel =
-    dbStatusState === "loading"
+  const mqttLabel = healthError
+    ? "离线"
+    : health === null
       ? "检测中"
-      : dbStatusState === "offline"
-        ? "离线"
-        : dbStatusState === "error"
-          ? "异常"
-          : dbStatusState === "degraded"
-            ? "降级"
-            : enabledMcpCount < totalMcpCount
-              ? `MCP ${enabledMcpCount}/${totalMcpCount}`
-              : "在线";
+      : mqttConnected
+        ? "MQTT"
+        : "MQTT 离线";
 
   const activeModelDisplay =
     healthError
@@ -1099,31 +1134,27 @@ export function App() {
       <AmbientMeshBackground />
       {toasterNode}
 
-      {/* Frameless Editorial Single-Line Top Bar — Strict 3-Column Grid (0.00px Shift Across Tabs) */}
-      <header className="sticky top-0 z-40 w-full border-b border-[var(--glass-hairline)]/60 bg-[var(--surface-canvas)]/82 backdrop-blur-md">
-        <div className="mx-auto grid h-13 max-w-[1160px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
-          {/* Left Column: Brand pinned to exact start */}
+      {/* Minimal Claude-Style Editorial Top Bar (Max 1100px, Warm Border, Zero Glow) */}
+      <header className="sticky top-0 z-40 w-full border-b border-[var(--border)] bg-[var(--bg)]">
+        <div className="mx-auto grid h-14 max-w-[1100px] grid-cols-[1fr_auto] md:grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:px-6">
+          {/* Left Column: Serif System Name (Weight 500, No Gradient, No Decoration) */}
           <button
             type="button"
             data-header-brand="true"
             onClick={() => setActiveTab("home")}
             aria-label="返回工业运维协同工作台首页"
-            className="justify-self-start shrink-0 flex items-center gap-2 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-md"
+            className="justify-self-start shrink-0 flex items-center whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-md"
           >
-            <span className="liquid-metal-text font-mono text-[13px] font-semibold tracking-tight">
-              MAS
-            </span>
-            <span className="h-3 w-[1px] bg-[var(--glass-border-strong)]" />
-            <span className="text-[13px] font-medium tracking-tight text-[var(--text-primary)]">
-              工业运维协同
+            <span className="font-serif-display text-[17px] leading-none text-[var(--text)]">
+              MAS · 工业运维协同
             </span>
           </button>
 
-          {/* Center Column: Minimal 4-Entry Top Navigation + Grouped Secondary Menu (0.000px Shift) */}
+          {/* Center Column: Quiet 4-Entry Top Navigation + Grouped Secondary Menu */}
           <nav
             aria-label="主导航"
             role="tablist"
-            className="hidden md:flex justify-self-center items-center gap-1 lg:gap-1.5"
+            className="hidden md:flex justify-self-center items-center gap-1"
           >
             {PRIMARY_NAV_ITEMS.map((item) => {
               const isActive = activeTab === item.id;
@@ -1141,10 +1172,10 @@ export function App() {
                     setActiveTab(item.id);
                   }}
                   className={cn(
-                    "relative px-3 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
+                    "relative px-3.5 py-1.5 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-full",
                     isActive
-                      ? "text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                      ? "text-[var(--text)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text)]",
                   )}
                 >
                   {isActive && (
@@ -1159,7 +1190,7 @@ export function App() {
                   <span className="relative z-10 inline-flex items-center gap-1.5">
                     <span>{item.label}</span>
                     {item.id === "approvals" && pendingApprovals > 0 && (
-                      <span className="font-mono text-[11px] font-medium tabular-nums text-amber-600 dark:text-amber-400">
+                      <span className="font-mono text-[11px] font-medium tabular-nums text-[var(--accent)]">
                         {pendingApprovals}
                       </span>
                     )}
@@ -1168,7 +1199,7 @@ export function App() {
               );
             })}
 
-            {/* 4th Entry: Platform Config Secondary Grouped Menu Trigger (Constant Width) */}
+            {/* 4th Entry: Platform Config Secondary Grouped Menu Trigger */}
             <button
               ref={platformTriggerRef}
               type="button"
@@ -1203,10 +1234,10 @@ export function App() {
                 }
               }}
               className={cn(
-                "relative px-3 py-1 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 rounded-full",
+                "relative px-3.5 py-1.5 whitespace-nowrap text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60 rounded-full",
                 isConfigActive || platformMenuOpen
-                  ? "text-[var(--text-primary)]"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]",
+                  ? "text-[var(--text)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text)]",
               )}
             >
               {isConfigActive && (
@@ -1230,11 +1261,13 @@ export function App() {
             </button>
           </nav>
 
-          {/* Right Column: Quiet Status + Theme Toggle + User Identity Capsule pinned to exact end */}
+          {/* Right Column: Live Clock (tabular-nums) + MQTT Status Dot + Theme Toggle + Identity */}
           <div
             data-header-right="true"
-            className="justify-self-end shrink-0 flex items-center gap-1.5 sm:gap-2"
+            className="justify-self-end shrink-0 flex items-center gap-2 sm:gap-2.5"
           >
+            <TopBarClock />
+
             <Tooltip open={statusOpen} onOpenChange={setStatusOpen}>
               <TooltipTrigger asChild>
                 <button
@@ -1242,8 +1275,8 @@ export function App() {
                   data-status-pill="true"
                   aria-label={
                     effectiveRole === "admin"
-                      ? "查看系统运行状态或打开大模型热配置"
-                      : "查看系统与 MCP 实时运行状态"
+                      ? "查看 MQTT 与系统状态或打开大模型热配置"
+                      : "查看 MQTT 与系统实时状态"
                   }
                   onMouseEnter={() => {
                     if (effectiveRole === "admin") preloadLlmConfigModal();
@@ -1259,34 +1292,38 @@ export function App() {
                       setStatusOpen((v) => !v);
                     }
                   }}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
                 >
-                  <span className="relative flex h-1.5 w-1.5">
-                    {overallHealthy && (
-                      <>
-                        <span className="apple-status-ring-outer absolute inline-flex h-full w-full rounded-full bg-emerald-400/75" />
-                        <span className="apple-status-ring-inner absolute inline-flex h-full w-full rounded-full bg-emerald-400/45" />
-                      </>
+                  <span
+                    data-mqtt-status-dot="true"
+                    className={cn(
+                      "inline-flex h-2 w-2 rounded-full",
+                      mqttConnected ? "bg-[var(--ok)]" : "bg-[var(--fault)]",
                     )}
-                    <span
-                      className={cn(
-                        "relative inline-flex h-1.5 w-1.5 rounded-full",
-                        overallHealthy
-                          ? "bg-emerald-500"
-                          : dbStatusState === "offline" || dbStatusState === "error"
-                            ? "bg-rose-500"
-                            : "bg-amber-500",
-                      )}
-                    />
-                  </span>
-                  <span className="tabular-nums">{statusPillLabel}</span>
+                  />
+                  <span className="tabular-nums">{mqttLabel}</span>
                 </button>
               </TooltipTrigger>
               <TooltipContent side="bottom" align="end" className="w-64 p-3">
                 <div className="space-y-2 text-[11px]">
                   <div className="flex items-center justify-between">
+                    <span className="text-[var(--text-muted)]">MQTT 代理连接</span>
+                    <span
+                      className={cn(
+                        "font-mono font-medium",
+                        mqttConnected ? "text-[var(--ok)]" : "text-[var(--fault)]",
+                      )}
+                    >
+                      {health === null && !healthError
+                        ? "检测中"
+                        : mqttConnected
+                          ? "已连接"
+                          : "未连接"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
                     <span className="text-[var(--text-muted)]">SQLite 数据层</span>
-                    <span className="font-mono font-medium text-[var(--text-primary)]">
+                    <span className="font-mono font-medium text-[var(--text)]">
                       {dbStatusState === "ok"
                         ? "正常"
                         : dbStatusState === "offline"
@@ -1300,7 +1337,7 @@ export function App() {
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-[var(--text-muted)]">MCP 工具网关</span>
-                    <span className="font-mono font-medium tabular-nums text-[var(--text-primary)]">
+                    <span className="font-mono font-medium tabular-nums text-[var(--text)]">
                       {health === null && !healthError
                         ? "检测中"
                         : `${enabledMcpCount}/${totalMcpCount} 在线`}
@@ -1308,7 +1345,7 @@ export function App() {
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <span className="shrink-0 text-[var(--text-muted)]">当前生效模型</span>
-                    <span className="truncate font-mono font-medium text-[var(--text-primary)]">
+                    <span className="truncate font-mono font-medium text-[var(--text)]">
                       {activeModelDisplay}
                     </span>
                   </div>
@@ -1327,7 +1364,7 @@ export function App() {
                     </span>
                   </div>
                   {effectiveRole === "admin" && (
-                    <div className="border-t border-[var(--glass-hairline)] pt-2 text-[10.5px] text-[var(--text-secondary)]">
+                    <div className="border-t border-[var(--border)] pt-2 text-[10.5px] text-[var(--text-muted)]">
                       点击可打开大模型 API Key 热配置
                     </div>
                   )}
@@ -1335,23 +1372,23 @@ export function App() {
               </TooltipContent>
             </Tooltip>
 
-            <motion.button
+            <button
               type="button"
-              whileTap={prefersReduced ? undefined : APPLE_PRESS_TAP}
               onClick={toggleTheme}
+              data-theme-toggle="true"
               aria-label={
-                theme === "dark" ? "切换至浅色珍珠白模式" : "切换至深色纯黑模式"
+                theme === "dark" ? "切换至暖米色浅色模式" : "切换至暖炭深色模式"
               }
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--glass-pill-bg)] hover:text-[var(--text-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
             >
               {theme === "dark" ? (
                 <Sun className="h-3.5 w-3.5" />
               ) : (
                 <Moon className="h-3.5 w-3.5" />
               )}
-            </motion.button>
+            </button>
 
-            {/* User Identity Capsule + Portal Menu (Interactive in both authenticated and local modes) */}
+            {/* User Identity Capsule + Portal Menu */}
             <button
               ref={userTriggerRef}
               type="button"
@@ -1389,8 +1426,8 @@ export function App() {
                 }
               }}
               className={cn(
-                "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--glass-border)] bg-[var(--glass-pill-bg)] pl-2.5 pr-2 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--glass-border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
-                userMenuOpen && "border-[var(--glass-border-strong)] bg-[var(--surface-hover)]",
+                "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] pl-2.5 pr-2 text-[11.5px] font-medium text-[var(--text)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                userMenuOpen && "border-[var(--border-strong)]",
               )}
             >
               <span className="max-w-[78px] truncate">
@@ -1556,7 +1593,7 @@ export function App() {
                         onMouseEnter={() => preloadLoginView()}
                         onFocus={() => preloadLoginView()}
                         onClick={() => void handleLogout({ switchAccount: false })}
-                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 transition-colors hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
+                        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-xs font-medium text-[var(--fault)] transition-colors hover:bg-[var(--fault-soft)] cursor-pointer disabled:opacity-45"
                       >
                         <LogOut className="h-3.5 w-3.5" />
                         <span>{loggingOut ? "正在退出…" : "退出登录"}</span>
@@ -1815,8 +1852,8 @@ export function App() {
           document.body,
         )}
 
-      {/* Main Content Stage */}
-      <main className="mx-auto w-full max-w-[1160px] flex-1 px-4 pt-3.5 pb-24 sm:px-6 sm:pt-4 md:pb-10">
+      {/* Main Content Stage (Max 1100px Centered with Generous Margins) */}
+      <main className="mx-auto w-full max-w-[1100px] flex-1 px-4 pt-6 pb-24 sm:px-6 sm:pt-7 md:pb-12">
         {/* Lightweight Secondary Sub-Navigation Strip When Inside Platform Config Domain */}
         {isConfigActive && (
           <div
@@ -1893,6 +1930,7 @@ export function App() {
                 initialDeviceId={collabDraft.deviceId}
                 initialQuery={collabDraft.query}
                 pendingApprovalCount={pendingApprovals}
+                pendingApprovalItems={pendingApprovalItems}
                 onApprovalsChanged={handleRefreshGlobalStatus}
                 onJumpToApprovals={handleJumpToApprovals}
                 onJumpToMonitor={handleJumpToMonitor}
@@ -1905,6 +1943,9 @@ export function App() {
                 initialLineFilter={monitorTarget.lineId}
                 initialDeviceId={monitorTarget.deviceId}
                 initialSelectSeq={monitorTarget.seq}
+                pendingApprovalCount={pendingApprovals}
+                pendingApprovalItems={pendingApprovalItems}
+                onJumpToApprovals={handleJumpToApprovals}
                 onJumpToCollaborate={handleJumpToDiagnose}
                 onJumpToMcp={handleJumpToMcp}
                 onJumpToAssets={handleJumpToAssets}
@@ -2083,14 +2124,14 @@ export function App() {
           document.body,
         )}
 
-      {/* Mobile Fixed Bottom Apple iOS Floating Tab Dock (< 768px, Ultra-Clean 4 Columns, Zero Overflow) */}
+      {/* Mobile Fixed Bottom Dock (< 768px) */}
       <nav
         aria-label="移动端底部导航"
         role="tablist"
         data-mobile-dock="true"
         className="md:hidden fixed bottom-3 inset-x-3 z-40"
       >
-        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--glass-border)] bg-white/94 dark:bg-[#121215]/94 p-1 shadow-[0_18px_40px_-14px_rgba(0,0,0,0.65)] backdrop-blur-md">
+        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-card)]">
           {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id && !mobileConfigOpen;
@@ -2106,9 +2147,9 @@ export function App() {
                   setActiveTab(item.id);
                 }}
                 className={cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400",
+                  "relative flex min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[10.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
                   isActive
-                    ? "text-[var(--text-primary)]"
+                    ? "text-[var(--text)]"
                     : "text-[var(--text-muted)]",
                 )}
               >
@@ -2122,7 +2163,7 @@ export function App() {
                 <span className="relative z-10 flex items-center justify-center">
                   <Icon className="h-4 w-4" />
                   {item.id === "approvals" && pendingApprovals > 0 && (
-                    <span className="absolute -right-2.5 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-rose-500 px-1 font-mono text-[9px] font-semibold tabular-nums text-white">
+                    <span className="absolute -right-2.5 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[var(--accent)] px-1 font-mono text-[9px] font-semibold tabular-nums text-[#fffdf9]">
                       {pendingApprovals}
                     </span>
                   )}

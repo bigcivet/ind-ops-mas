@@ -3,21 +3,21 @@
   Written by Ran Ji & Neon · 2026
   Where silicon intelligence meets the pulse of steel.
 -->
-<html lang="zh-CN" data-theme="dark" class="dark">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>用于工业设备运维的多智能体协同系统</title>
+    <title>MAS · 工业运维协同</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Crect x='9' y='9' width='14' height='14' rx='2.5' fill='none' stroke='white' stroke-width='2'/%3E%3Crect x='13' y='13' width='6' height='6' rx='1' fill='white'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23d97757'/%3E%3Crect x='9' y='9' width='14' height='14' rx='2.5' fill='none' stroke='%23fffdf9' stroke-width='2'/%3E%3Crect x='13' y='13' width='6' height='6' rx='1' fill='%23fffdf9'/%3E%3C/svg%3E"
     />
     <script>
       (function () {
         try {
           var saved = localStorage.getItem("ind-ops-mas-theme");
-          var theme = saved === "light" || saved === "dark" ? saved : "dark";
+          var theme = saved === "light" || saved === "dark" ? saved : "light";
           var root = document.documentElement;
           root.dataset.theme = theme;
           root.classList.toggle("dark", theme === "dark");

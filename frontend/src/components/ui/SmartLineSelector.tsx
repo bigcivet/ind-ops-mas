@@ -373,7 +373,7 @@ export function SmartLineSelector({
                 {hasAlert && (
                   <span
                     aria-hidden="true"
-                    className="relative z-10 h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400"
+                    className="relative z-10 h-1.5 w-1.5 rounded-full bg-[var(--warn)]"
                   />
                 )}
               </button>
@@ -468,7 +468,7 @@ export function SmartLineSelector({
                 {selectedAlertCount > 0 && (
                   <span
                     data-line-trigger-alert-badge="true"
-                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-amber-700 dark:text-amber-300"
+                    className="inline-flex items-center gap-0.5 rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--warn)]"
                   >
                     <AlertTriangle className="h-2.5 w-2.5" />
                     <span>{selectedAlertCount}</span>
@@ -480,9 +480,9 @@ export function SmartLineSelector({
                 <span
                   title={`${totalAlertingLineCount} 条产线存在告警`}
                   data-line-trigger-alert-badge="true"
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-500/14 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-amber-700 dark:text-amber-300"
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--warn)]"
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--warn)]" />
                   <span>{totalAlerts > 0 ? totalAlerts : totalAlertingLineCount}</span>
                 </span>
               )
@@ -639,11 +639,11 @@ export function SmartLineSelector({
                         </div>
                         <div className="mt-0.5 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                           <span>设备 {totalDevices}</span>
-                          <span className="text-emerald-600 dark:text-emerald-400">
+                          <span className="text-[var(--ok)]">
                             在线 {totalOnline}
                           </span>
                           {totalAlerts > 0 && (
-                            <span className="text-amber-600 dark:text-amber-400">
+                            <span className="text-[var(--warn)]">
                               告警 {totalAlerts}
                             </span>
                           )}
@@ -701,7 +701,7 @@ export function SmartLineSelector({
                                 {hasAlert && (
                                   <span
                                     aria-hidden="true"
-                                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500 dark:bg-amber-400"
+                                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--warn)]"
                                   />
                                 )}
                                 <span className="truncate font-medium text-[var(--text-primary)]">
@@ -713,13 +713,13 @@ export function SmartLineSelector({
                               </div>
                               <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
                                 <span>设备 {line.device_count}</span>
-                                <span className="text-emerald-600 dark:text-emerald-400">
+                                <span className="text-[var(--ok)]">
                                   在线 {line.online_count}
                                 </span>
                                 <span
                                   className={cn(
                                     hasAlert
-                                      ? "font-medium text-amber-600 dark:text-amber-400"
+                                      ? "font-medium text-[var(--warn)]"
                                       : "text-[var(--text-muted)]",
                                   )}
                                 >
@@ -743,7 +743,7 @@ export function SmartLineSelector({
                                 closePopover(false);
                                 onRequestDeleteLine(line);
                               }}
-                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-rose-500/10 hover:text-rose-500 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition-colors hover:bg-[var(--fault-soft)] hover:text-[var(--fault)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

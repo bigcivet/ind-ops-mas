@@ -131,7 +131,7 @@ function renderInline(input: string, depth = 0, keyPrefix = "in"): ReactNode[] {
         nodes.push(
           <span
             key={`${keyPrefix}-sop-${tokenSeq++}`}
-            className="rounded px-0.5 font-medium text-sky-700 dark:text-sky-300/95"
+            className="rounded px-0.5 font-medium text-[var(--accent)]"
           >
             《{titleText}》
           </span>,
