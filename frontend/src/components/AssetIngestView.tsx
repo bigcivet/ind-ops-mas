@@ -1843,6 +1843,7 @@ export function AssetIngestView({
           spotlight={false}
           className="claude-card flex flex-col overflow-hidden"
         >
+          {/* Navigation Control Layer: Title, Search & Factory Scope Filter */}
           <div className="space-y-2.5 border-b border-[var(--glass-hairline)] p-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -1850,12 +1851,6 @@ export function AssetIngestView({
                 <h3 className="m-0 text-xs font-semibold text-[var(--text-primary)]">
                   产线导航
                 </h3>
-                <span
-                  data-assets-line-count="true"
-                  className="rounded-full bg-[var(--glass-pill-bg)] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]"
-                >
-                  {lines.length}
-                </span>
               </div>
               {canWrite && (
                 <button
@@ -1894,58 +1889,94 @@ export function AssetIngestView({
                 </button>
               )}
             </div>
+
+            {/* Compact Single-Line Scope Filter Bar (Clearly separated from entity list) */}
+            <div
+              data-assets-scope-bar="true"
+              className="flex items-center justify-between gap-2 pt-0.5"
+            >
+              <div
+                title={`全厂 ${lineTotals.deviceCount} 台 · 在线 ${lineTotals.onlineCount} · 告警 ${lineTotals.alertCount}`}
+                className="min-w-0 flex items-center gap-1.5 truncate text-[11px] tabular-nums text-[var(--text-muted)]"
+              >
+                <span className="truncate">
+                  全厂{" "}
+                  <span className="font-mono font-medium text-[var(--text)]">
+                    {lineTotals.deviceCount}
+                  </span>{" "}
+                  台
+                </span>
+                <span aria-hidden="true" className="opacity-45">
+                  ·
+                </span>
+                <span
+                  className={cn(
+                    "font-mono",
+                    lineTotals.alertCount > 0
+                      ? "font-medium text-[var(--warn)]"
+                      : "text-[var(--text-muted)]",
+                  )}
+                >
+                  告警 {lineTotals.alertCount}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                aria-pressed={selectedLineFilter === "all"}
+                data-line-nav-item="all"
+                data-selected={selectedLineFilter === "all" ? "true" : undefined}
+                onClick={() => {
+                  setSelectedLineFilter("all");
+                  setCurrentPage(1);
+                }}
+                className={cn(
+                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
+                  selectedLineFilter === "all"
+                    ? "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]"
+                    : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text)] hover:border-[var(--accent)]",
+                )}
+              >
+                {selectedLineFilter === "all" ? (
+                  <>
+                    <SlidersHorizontal className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                    <span>全部设备</span>
+                  </>
+                ) : (
+                  <>
+                    <X className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                    <span>显示全部</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
-          {/* Pinned First Item: All Production Lines */}
-          <div className="border-b border-[var(--glass-hairline)] p-2">
-            <button
-              type="button"
-              data-line-nav-item="all"
-              data-selected={selectedLineFilter === "all" ? "true" : undefined}
-              onClick={() => {
-                setSelectedLineFilter("all");
-                setCurrentPage(1);
-              }}
-              className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60",
-                selectedLineFilter === "all"
-                  ? "bg-[var(--surface-hover)] border border-[var(--border)]"
-                  : "border border-transparent hover:bg-[var(--surface-subtle)]",
-              )}
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text)]">
-                  <span>全部产线</span>
-                  <span className="font-mono text-[10.5px] font-normal tabular-nums text-[var(--text-muted)]">
-                    {lines.length} 条
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
-                  <span>设备 {lineTotals.deviceCount}</span>
-                  <span className="text-[var(--ok)]">
-                    在线 {lineTotals.onlineCount}
-                  </span>
-                  <span
-                    className={cn(
-                      lineTotals.alertCount > 0
-                        ? "font-medium text-[var(--warn)]"
-                        : "text-[var(--text-muted)]",
-                    )}
-                  >
-                    告警 {lineTotals.alertCount}
-                  </span>
-                </div>
-              </div>
-              {selectedLineFilter === "all" && (
-                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
-              )}
-            </button>
+          {/* Entity List Layer: Real Production Lines Only */}
+          <div
+            data-assets-line-list-header="true"
+            className="flex items-center justify-between px-3.5 pt-2.5 pb-1 text-[11px] text-[var(--text-muted)]"
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <span>产线列表</span>
+              <span aria-hidden="true" className="opacity-50">
+                ·
+              </span>
+              <span
+                data-assets-line-count="true"
+                className="font-mono tabular-nums"
+              >
+                {lineSearchQuery.trim()
+                  ? `${filteredSidebarLines.length}/${lines.length}`
+                  : lines.length}
+              </span>
+            </span>
           </div>
 
           {/* Independently Scrollable Compact Line List */}
           <div
             data-assets-line-list="true"
-            className="max-h-[480px] overflow-y-auto p-2 space-y-1"
+            className="max-h-[480px] overflow-y-auto px-2 pb-2 pt-0.5 space-y-1"
           >
             {loading && lines.length === 0 ? (
               <div className="space-y-1.5 p-1">
@@ -1978,17 +2009,20 @@ export function AssetIngestView({
                     className={cn(
                       "group relative flex items-start gap-1 rounded-xl border p-1 transition-colors",
                       isSelected
-                        ? "border-[var(--border)] bg-[var(--surface-hover)]"
+                        ? "border-[var(--border-strong)] bg-[var(--surface-hover)]"
                         : "border-transparent hover:bg-[var(--surface-subtle)]",
                     )}
                   >
                     <button
                       type="button"
                       aria-pressed={isSelected}
+                      title={isSelected ? "再次点击取消产线筛选" : undefined}
                       data-line-nav-item={line.line_id}
                       data-selected={isSelected ? "true" : undefined}
                       onClick={() => {
-                        setSelectedLineFilter(line.line_id);
+                        setSelectedLineFilter((prev) =>
+                          prev === line.line_id ? "all" : line.line_id,
+                        );
                         setCurrentPage(1);
                       }}
                       className="min-w-0 flex-1 rounded-lg px-1.5 py-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/60"
@@ -2003,6 +2037,9 @@ export function AssetIngestView({
                         <span className="truncate text-xs font-medium text-[var(--text)]">
                           {line.name}
                         </span>
+                        {isSelected && (
+                          <Check className="ml-auto h-3 w-3 shrink-0 text-[var(--accent)]" />
+                        )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10.5px] text-[var(--text-muted)]">
                         <span className="truncate">{line.line_id}</span>
