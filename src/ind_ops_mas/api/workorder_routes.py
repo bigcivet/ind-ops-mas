@@ -522,20 +522,31 @@ def complete_workorder(
             current_device_status = DeviceStatus(device.status)
 
             # 2. Optional resolution of all active alerts strictly belonging to this device
+            resolved_alert_ids: list[str] = []
             resolved_alerts_count = 0
             if payload.resolve_related_alerts:
-                alert_upd = session.execute(
-                    update(Alert)
-                    .where(
-                        Alert.device_id == wo.device_id,
-                        Alert.status.in_(_ACTIVE_ALERT_STATUSES),
-                    )
-                    .values(
-                        status=AlertStatus.RESOLVED.value,
-                        resolved_at=now,
-                    )
+                resolved_alert_ids = list(
+                    session.scalars(
+                        select(Alert.alert_id).where(
+                            Alert.device_id == wo.device_id,
+                            Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                        )
+                    ).all()
                 )
-                resolved_alerts_count = int(alert_upd.rowcount or 0)
+                if resolved_alert_ids:
+                    alert_upd = session.execute(
+                        update(Alert)
+                        .where(
+                            Alert.device_id == wo.device_id,
+                            Alert.alert_id.in_(resolved_alert_ids),
+                            Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                        )
+                        .values(
+                            status=AlertStatus.RESOLVED.value,
+                            resolved_at=now,
+                        )
+                    )
+                    resolved_alerts_count = int(alert_upd.rowcount or 0)
 
             # 3. Optional one-click distillation into device-scoped SOP knowledge base
             if payload.save_as_sop:
@@ -577,6 +588,7 @@ def complete_workorder(
                             "current_device_status": current_device_status.value,
                             "resolve_related_alerts": payload.resolve_related_alerts,
                             "resolved_alerts_count": resolved_alerts_count,
+                            "resolved_alert_ids": resolved_alert_ids,
                             "save_as_sop": payload.save_as_sop,
                             "created_sop_doc_id": created_sop_doc_id,
                             "replaced_parts": payload.replaced_parts,

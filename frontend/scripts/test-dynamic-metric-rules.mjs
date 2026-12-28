@@ -175,6 +175,16 @@ async function runTests() {
   assert.match(chartSrc, /data-threshold-summary="disabled"/);
   assert.match(chartSrc, /activeMetric\.enabled !== false &&\s*activeMetric\.max_threshold !== null/);
   assert.match(chartSrc, /activeMetric\.enabled !== false &&\s*activeMetric\.min_threshold !== null/);
+  assert.match(
+    chartSrc,
+    /data-metric-discovered-dot=\{m\.metric_key\}[\s\S]*?border-\[var\(--text-muted\)\]/,
+    "Auto-discovered metric tab indicator must use neutral muted ring rather than alarm/accent red dot",
+  );
+  assert.match(
+    chartSrc,
+    /const strokeColor = stats\?\.isExceeded/,
+    "Telemetry chart curve color must track current live breach + device status so recovered devices turn green",
+  );
   assert.match(thingModalSrc, /data-edit-metric-severity="true"/);
   assert.match(thingModalSrc, /data-edit-metric-enabled="true"/);
   assert.doesNotMatch(thingModalSrc, /isUpperOnlyBuiltin/);
