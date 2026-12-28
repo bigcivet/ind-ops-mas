@@ -473,7 +473,6 @@ export const TelemetryChart = memo(function TelemetryChart({
         overMax: evalFallback.overMax,
         belowMin: evalFallback.belowMin,
         isExceeded: evalFallback.exceeded,
-        anyExceeded: evalFallback.exceeded,
         domain: [0, 10] as [number, number],
         yTicks: [0, 2.5, 5, 7.5, 10],
       };
@@ -503,15 +502,6 @@ export const TelemetryChart = memo(function TelemetryChart({
           activeMetric.max_threshold,
         )
       : { exceeded: false, overMax: false, belowMin: false, hasThreshold: false };
-    const anyOverMax =
-      ruleEnabled &&
-      activeMetric.max_threshold !== null &&
-      peak > activeMetric.max_threshold;
-    const anyBelowMin =
-      ruleEnabled &&
-      activeMetric.min_threshold !== null &&
-      trough < activeMetric.min_threshold;
-    const anyExceeded = anyOverMax || anyBelowMin;
 
     const effMinAnchor = ruleEnabled ? activeMetric.min_threshold : null;
     const effMaxAnchor = ruleEnabled ? activeMetric.max_threshold : null;
@@ -559,7 +549,6 @@ export const TelemetryChart = memo(function TelemetryChart({
       overMax: evalLatest.overMax,
       belowMin: evalLatest.belowMin,
       isExceeded: evalLatest.exceeded,
-      anyExceeded,
       domain: lockedDomain,
       yTicks,
     };
@@ -576,8 +565,10 @@ export const TelemetryChart = memo(function TelemetryChart({
   );
 
   // Strictly aligned with Claude status palette: fault red / warn amber / healthy sage green (zero cold blue)
+  // Color by live breach (stats.isExceeded) + current device.status so recovered devices immediately turn green
+  // even while older pre-recovery spikes remain visible in the sliding 30-point window.
   const isCriticalRule = activeMetric?.severity === "critical";
-  const strokeColor = stats?.anyExceeded
+  const strokeColor = stats?.isExceeded
     ? isCriticalRule
       ? theme === "dark"
         ? "#e05a4d"
@@ -597,7 +588,7 @@ export const TelemetryChart = memo(function TelemetryChart({
           ? "#5ba36a"
           : "#3d7a4a";
 
-  const areaTopOpacity = stats?.anyExceeded
+  const areaTopOpacity = stats?.isExceeded
     ? theme === "dark"
       ? 0.16
       : 0.11
@@ -1042,7 +1033,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                       <span
                         data-metric-discovered-dot={m.metric_key}
                         aria-label="自动发现指标"
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                        className="h-1.5 w-1.5 shrink-0 rounded-full border border-[var(--text-muted)]/75 bg-transparent"
                       />
                     )}
                     <span>{m.display_name}</span>
@@ -1180,7 +1171,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   <ReferenceLine
                     y={activeMetric.max_threshold}
                     stroke={
-                      stats?.anyExceeded
+                      stats?.overMax
                         ? theme === "dark"
                           ? "rgba(224,90,77,0.55)"
                           : "rgba(192,57,43,0.48)"
@@ -1193,7 +1184,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                     label={{
                       value: `${activeMetric.min_threshold !== null ? "上限" : "阈值"} ${formatFinite(activeMetric.max_threshold, activeDecimals)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`,
                       position: "insideTopRight",
-                      fill: stats?.anyExceeded
+                      fill: stats?.overMax
                         ? theme === "dark"
                           ? "#e05a4d"
                           : "#c0392b"
@@ -1211,7 +1202,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                   <ReferenceLine
                     y={activeMetric.min_threshold}
                     stroke={
-                      stats?.anyExceeded
+                      stats?.belowMin
                         ? theme === "dark"
                           ? "rgba(224,90,77,0.55)"
                           : "rgba(192,57,43,0.48)"
@@ -1224,7 +1215,7 @@ export const TelemetryChart = memo(function TelemetryChart({
                     label={{
                       value: `下限 ${formatFinite(activeMetric.min_threshold, activeDecimals)}${activeMetric.unit ? ` ${activeMetric.unit}` : ""}`,
                       position: "insideBottomRight",
-                      fill: stats?.anyExceeded
+                      fill: stats?.belowMin
                         ? theme === "dark"
                           ? "#e05a4d"
                           : "#c0392b"

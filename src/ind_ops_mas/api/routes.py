@@ -90,6 +90,17 @@ _APPROVALS_ADAPTER: TypeAdapter[list[PendingApprovalResult]] = TypeAdapter(
 _TERMINAL_WORKORDER_STATUSES: frozenset[WorkorderStatus] = frozenset(
     {WorkorderStatus.RESOLVED, WorkorderStatus.REJECTED}
 )
+_RESTORABLE_DEVICE_STATUSES: frozenset[DeviceStatus] = frozenset(
+    {DeviceStatus.MAINTENANCE, DeviceStatus.FAULT, DeviceStatus.WARNING}
+)
+_ACTIVE_ALERT_STATUSES: tuple[str, ...] = (
+    AlertStatus.OPEN.value,
+    AlertStatus.ACKNOWLEDGED.value,
+)
+_ACTIVE_WORKORDER_EXEC_STATUSES: tuple[str, ...] = (
+    WorkorderStatus.APPROVED.value,
+    WorkorderStatus.IN_PROGRESS.value,
+)
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -600,6 +611,8 @@ def decide_approval(
         auth_ctx.user.username if auth_ctx.user is not None else decision_req.reviewer
     )
     t0 = time.perf_counter()
+    restored_device_id: str | None = None
+    audit_extra: dict[str, Any] = {}
 
     with runtime.session_factory() as session:
         try:
@@ -891,10 +904,108 @@ def decide_approval(
 
                     wo.status = target_status.value
                     wo.updated_at = now
-                    executed_effect = (
-                        f"Workorder {approval.target_id} status transitioned to "
-                        f"{target_status.value}."
-                    )
+                    if target_status == WorkorderStatus.RESOLVED:
+                        wo.completed_by = effective_reviewer
+                        wo.completed_at = now
+                        if not (wo.resolution_notes or "").strip():
+                            fallback_note = (
+                                (decision_req.comment or "").strip()
+                                or str(payload.get("reason") or "").strip()
+                            )
+                            if fallback_note:
+                                wo.resolution_notes = fallback_note[:4000]
+
+                        other_active_wo_count = int(
+                            session.scalar(
+                                select(func.count(Workorder.workorder_id)).where(
+                                    Workorder.device_id == wo.device_id,
+                                    Workorder.workorder_id != wo.workorder_id,
+                                    Workorder.status.in_(_ACTIVE_WORKORDER_EXEC_STATUSES),
+                                )
+                            )
+                            or 0
+                        )
+                        has_other_active_workorders = other_active_wo_count > 0
+
+                        dev = session.scalar(
+                            select(Device).where(Device.device_id == wo.device_id)
+                        )
+                        device_restored = False
+                        prev_dev_status: str | None = None
+                        curr_dev_status: str | None = None
+                        if dev is not None:
+                            prev_status_enum = DeviceStatus(dev.status)
+                            prev_dev_status = prev_status_enum.value
+                            if (
+                                not has_other_active_workorders
+                                and prev_status_enum in _RESTORABLE_DEVICE_STATUSES
+                            ):
+                                dev.status = DeviceStatus.RUNNING.value
+                                dev.updated_at = now
+                                device_restored = True
+                                restored_device_id = dev.device_id
+                            curr_dev_status = dev.status
+
+                        # Never close `comm_loss` via workorder closure (P1-1), and when sibling
+                        # active workorders exist only close `wo.alert_id` (P1-2).
+                        alert_stmt = select(Alert.alert_id).where(
+                            Alert.device_id == wo.device_id,
+                            Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                            Alert.category != "comm_loss",
+                        )
+                        if has_other_active_workorders:
+                            if wo.alert_id:
+                                alert_stmt = alert_stmt.where(Alert.alert_id == wo.alert_id)
+                            else:
+                                alert_stmt = None
+                        resolved_alert_ids = (
+                            list(session.scalars(alert_stmt).all())
+                            if alert_stmt is not None
+                            else []
+                        )
+                        resolved_alerts_count = 0
+                        if resolved_alert_ids:
+                            alert_upd = session.execute(
+                                update(Alert)
+                                .where(
+                                    Alert.device_id == wo.device_id,
+                                    Alert.alert_id.in_(resolved_alert_ids),
+                                    Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                                    Alert.category != "comm_loss",
+                                )
+                                .values(
+                                    status=AlertStatus.RESOLVED.value,
+                                    resolved_at=now,
+                                )
+                            )
+                            resolved_alerts_count = int(alert_upd.rowcount or 0)
+
+                        audit_extra = {
+                            "device_id": wo.device_id,
+                            "other_active_workorders_count": other_active_wo_count,
+                            "device_restored": device_restored,
+                            "previous_device_status": prev_dev_status,
+                            "current_device_status": curr_dev_status,
+                            "resolved_alerts_count": resolved_alerts_count,
+                            "resolved_alert_ids": resolved_alert_ids,
+                        }
+                        effect_parts = [
+                            f"Workorder {approval.target_id} status transitioned to resolved."
+                        ]
+                        if device_restored:
+                            effect_parts.append(
+                                f"Device {wo.device_id} restored from {prev_dev_status} to running."
+                            )
+                        if resolved_alerts_count > 0:
+                            effect_parts.append(
+                                f"Resolved {resolved_alerts_count} active alert(s) on {wo.device_id}."
+                            )
+                        executed_effect = " ".join(effect_parts)
+                    else:
+                        executed_effect = (
+                            f"Workorder {approval.target_id} status transitioned to "
+                            f"{target_status.value}."
+                        )
                 else:
                     executed_effect = (
                         f"Status change request for workorder {approval.target_id} was rejected."
@@ -1061,6 +1172,7 @@ def decide_approval(
                             "decision": decision_req.decision,
                             "comment": decision_req.comment,
                             "executed_effect": executed_effect,
+                            **audit_extra,
                         },
                         ensure_ascii=False,
                     ),
@@ -1072,7 +1184,7 @@ def decide_approval(
             )
             session.commit()
 
-            return ApprovalDecisionResponse(
+            response_obj = ApprovalDecisionResponse(
                 approval_id=approval.approval_id,
                 status=decision_req.decision,
                 action_type=action_type,
@@ -1085,6 +1197,13 @@ def decide_approval(
         except Exception:
             session.rollback()
             raise
+
+    if restored_device_id and runtime.live_stream is not None:
+        clear_fn = getattr(runtime.live_stream, "clear_device_fault", None)
+        if callable(clear_fn):
+            clear_fn(restored_device_id)
+
+    return response_obj
 
 
 # ---------------------------------------------------------------------------

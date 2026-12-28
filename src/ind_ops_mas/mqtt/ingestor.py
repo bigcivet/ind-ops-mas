@@ -42,6 +42,7 @@ from ind_ops_mas.thing_model import (
     default_display_name_for_metric,
     extract_extra_metrics,
     is_valid_extra_metric_key,
+    parse_extra_json,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,61 @@ _SEVERITY_RANK: Final[dict[str, int]] = {
     AlertSeverity.WARNING.value: 2,
     AlertSeverity.CRITICAL.value: 3,
 }
+
+DEFAULT_RECOVERY_CONSECUTIVE_NORMAL_FRAMES: Final[int] = 3
+_OBSERVED_CORE_EXTRA_KEY: Final[str] = "_observed_core"
+_RECOVERY_SCAN_MAX_RECORDS: Final[int] = 100
+
+_CORE_CATEGORY_TO_METRIC: Final[dict[str, str]] = {
+    "over_temperature": "temperature",
+    "high_vibration": "vibration",
+    "overcurrent": "current",
+    "rpm_drop": "rpm",
+    "overspeed": "rpm",
+}
+
+
+def _parse_observed_core_metrics(raw_extra_json: str | None) -> frozenset[str]:
+    """Return the set of core metric keys genuinely observed on a telemetry record.
+
+    Full telemetry frames and legacy rows omit ``_observed_core`` and therefore
+    represent genuine observations of all 4 built-in core metrics. Partial frames
+    persist ``_observed_core`` inside ``extra_json`` (which ``parse_extra_json``
+    and auto-discovery strictly filter out) so backfilled values are never counted
+    as real recovery observations.
+    """
+    if raw_extra_json and isinstance(raw_extra_json, str):
+        try:
+            parsed = json.loads(raw_extra_json)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            raw_obs = parsed.get(_OBSERVED_CORE_EXTRA_KEY)
+            if isinstance(raw_obs, list):
+                return frozenset(
+                    k for k in raw_obs if isinstance(k, str) and k in BUILTIN_METRIC_KEYS
+                )
+    return frozenset(BUILTIN_METRIC_KEYS)
+
+
+def _compute_target_device_status(
+    remaining_active_alerts: Sequence[Alert],
+    *,
+    frame_breach_severity: AlertSeverity | None,
+    payload_is_anomaly: bool,
+) -> str:
+    """Compute target operational status from the max severity of live breaches and active alerts."""
+    highest_rank = 0
+    if frame_breach_severity is not None:
+        highest_rank = max(highest_rank, _SEVERITY_RANK.get(frame_breach_severity.value, 0))
+    for alert in remaining_active_alerts:
+        highest_rank = max(highest_rank, _SEVERITY_RANK.get(str(alert.severity), 0))
+
+    if highest_rank >= _SEVERITY_RANK[AlertSeverity.CRITICAL.value]:
+        return DeviceStatus.FAULT.value
+    if highest_rank >= _SEVERITY_RANK[AlertSeverity.WARNING.value] or payload_is_anomaly:
+        return DeviceStatus.WARNING.value
+    return DeviceStatus.RUNNING.value
 
 
 @dataclass(frozen=True)
@@ -150,6 +206,7 @@ class MqttIngestResult:
     telemetry_record_id: int | None = None
     alerts_created: list[str] = field(default_factory=list)
     alerts_updated: list[str] = field(default_factory=list)
+    alerts_resolved: list[str] = field(default_factory=list)
     device_status_updated: bool = False
     health_score: float | None = None
     is_anomaly: bool = False
@@ -1021,6 +1078,179 @@ class MqttTelemetryIngestor:
                 f"and rejects unauthenticated MQTT {channel.value} writes."
             )
 
+    @staticmethod
+    def _build_custom_readings_from_extra(
+        extra: Mapping[str, float],
+        metrics_by_key: Mapping[str, DeviceMetric],
+    ) -> list[CustomMetricReading]:
+        readings: list[CustomMetricReading] = []
+        for key, num_val in extra.items():
+            metric_row = metrics_by_key.get(key)
+            if (
+                metric_row is not None
+                and metric_row.source != "builtin"
+                and bool(metric_row.enabled)
+                and (
+                    metric_row.min_threshold is not None
+                    or metric_row.max_threshold is not None
+                )
+            ):
+                rule_sev = (
+                    AlertSeverity.CRITICAL
+                    if str(metric_row.severity or "").lower() == AlertSeverity.CRITICAL.value
+                    else AlertSeverity.WARNING
+                )
+                readings.append(
+                    CustomMetricReading(
+                        metric_key=metric_row.metric_key,
+                        display_name=metric_row.display_name,
+                        unit=metric_row.unit or "",
+                        value=float(num_val),
+                        min_threshold=metric_row.min_threshold,
+                        max_threshold=metric_row.max_threshold,
+                        precision=metric_row.precision,
+                        severity=rule_sev,
+                    )
+                )
+        return readings
+
+    def _auto_resolve_recovered_threshold_alerts(
+        self,
+        session: Session,
+        *,
+        device: Device,
+        active_alerts: Sequence[Alert],
+        current_breach_categories: set[str],
+        active_core_keys: set[str],
+        persisted_extra: Mapping[str, float],
+        metrics_by_key: Mapping[str, DeviceMetric],
+        builtin_rules: Mapping[str, BuiltinMetricRuleConfig],
+        eff_temp: float,
+        eff_vib: float,
+        eff_curr: float,
+        nominal_rpm: float | None,
+        resolved_at: datetime,
+        consecutive_frames: int = DEFAULT_RECOVERY_CONSECUTIVE_NORMAL_FRAMES,
+    ) -> list[str]:
+        """Auto-resolve threshold alerts after ``consecutive_frames`` genuine normal observations."""
+        candidates = [
+            alert
+            for alert in active_alerts
+            if alert.category not in current_breach_categories
+            and (
+                alert.category in _CORE_CATEGORY_TO_METRIC
+                or alert.category.startswith("custom_")
+            )
+        ]
+        if not candidates:
+            return []
+
+        # Pre-filter to candidates whose governing metric was genuinely observed on the current frame.
+        eligible_candidates: list[tuple[Alert, str | None, str | None]] = []
+        for alert in candidates:
+            core_metric = _CORE_CATEGORY_TO_METRIC.get(alert.category)
+            custom_key = (
+                alert.category[len("custom_") :]
+                if core_metric is None and alert.category.startswith("custom_")
+                else None
+            )
+            if core_metric is not None:
+                if core_metric not in active_core_keys:
+                    continue
+                eligible_candidates.append((alert, core_metric, None))
+            elif custom_key is not None:
+                if custom_key not in persisted_extra:
+                    continue
+                eligible_candidates.append((alert, None, custom_key))
+
+        if not eligible_candidates:
+            return []
+
+        required = max(1, int(consecutive_frames))
+        scan_limit = max(_RECOVERY_SCAN_MAX_RECORDS, required * 10)
+        min_created_at = min(_ensure_utc(a.created_at) for a, _, _ in eligible_candidates)
+        recent_records = list(
+            session.scalars(
+                select(TelemetryRecord)
+                .where(
+                    TelemetryRecord.device_id == device.device_id,
+                    TelemetryRecord.ts >= min_created_at,
+                )
+                .order_by(desc(TelemetryRecord.ts), desc(TelemetryRecord.id))
+                .limit(scan_limit)
+            ).all()
+        )
+        if len(recent_records) < required:
+            return []
+
+        evaluated_window: list[
+            tuple[TelemetryRecord, dict[str, float], frozenset[str], set[str]]
+        ] = []
+        for rec in recent_records:
+            rec_extra = parse_extra_json(rec.extra_json)
+            rec_observed_core = _parse_observed_core_metrics(rec.extra_json)
+            rec_custom = self._build_custom_readings_from_extra(rec_extra, metrics_by_key)
+            rec_assess = compute_health_and_anomaly(
+                temperature=float(rec.temperature),
+                vibration=float(rec.vibration),
+                current=float(rec.current),
+                rpm=float(rec.rpm),
+                temp_threshold=eff_temp,
+                vibration_threshold=eff_vib,
+                current_threshold=eff_curr,
+                nominal_rpm=nominal_rpm,
+                rpm_min_threshold=device.rpm_min_threshold,
+                rpm_max_threshold=device.rpm_max_threshold,
+                device_status=DeviceStatus.RUNNING,
+                custom_metrics=rec_custom,
+                evaluated_core_metrics=rec_observed_core,
+                builtin_rules=builtin_rules,
+            )
+            evaluated_window.append(
+                (
+                    rec,
+                    rec_extra,
+                    rec_observed_core,
+                    {b.category for b in rec_assess.breaches},
+                )
+            )
+
+        resolved_ids: list[str] = []
+        norm_resolved_at = _ensure_utc(resolved_at)
+
+        for alert, core_metric, custom_key in eligible_candidates:
+            category = alert.category
+            alert_created_utc = _ensure_utc(alert.created_at)
+            consecutive_normal = 0
+            recovered = False
+
+            for rec, rec_extra, rec_observed_core, rec_breach_cats in evaluated_window:
+                if _ensure_utc(rec.ts) < alert_created_utc:
+                    break
+                # Skip frames that did NOT genuinely report the governing metric (backfill guard, P1-3).
+                if core_metric is not None:
+                    if core_metric not in rec_observed_core:
+                        continue
+                elif custom_key is not None and custom_key not in rec_extra:
+                    continue
+
+                if (rec.is_anomaly and not rec_breach_cats) or (category in rec_breach_cats):
+                    break
+
+                consecutive_normal += 1
+                if consecutive_normal >= required:
+                    recovered = True
+                    break
+
+            if recovered:
+                alert.status = AlertStatus.RESOLVED.value
+                alert.resolved_at = norm_resolved_at
+                resolved_ids.append(alert.alert_id)
+
+        if resolved_ids:
+            session.flush()
+        return resolved_ids
+
     def _ingest_telemetry(
         self,
         session: Session,
@@ -1228,6 +1458,12 @@ class MqttTelemetryIngestor:
         )
         effective_health = round(max(0.0, min(100.0, effective_health)), 2)
 
+        stored_extra_payload: dict[str, Any] = dict(persisted_extra)
+        if evaluated_core_metrics is not None:
+            stored_extra_payload[_OBSERVED_CORE_EXTRA_KEY] = sorted(
+                k for k in active_core_keys if k in BUILTIN_METRIC_KEYS
+            )
+
         record = TelemetryRecord(
             device_id=device.device_id,
             ts=payload.ts,
@@ -1237,7 +1473,7 @@ class MqttTelemetryIngestor:
             rpm=payload.rpm,
             health_score=effective_health,
             is_anomaly=effective_anomaly,
-            extra_json=json.dumps(persisted_extra, ensure_ascii=False, sort_keys=True),
+            extra_json=json.dumps(stored_extra_payload, ensure_ascii=False, sort_keys=True),
         )
         session.add(record)
         self._touch_device_last_seen(device, payload.ts)
@@ -1253,7 +1489,16 @@ class MqttTelemetryIngestor:
         )
 
         if assessment.breaches:
+            if was_offline:
+                self.resolve_active_comm_loss_alerts(
+                    session,
+                    device_id=device.device_id,
+                    resolved_at=payload.ts,
+                )
+
+            breach_categories: set[str] = set()
             for breach in assessment.breaches:
+                breach_categories.add(breach.category)
                 alert_id, created = self._upsert_active_alert(
                     session,
                     device=device,
@@ -1267,33 +1512,154 @@ class MqttTelemetryIngestor:
                 else:
                     result.alerts_updated.append(alert_id)
 
+            active_alerts = list(
+                session.scalars(
+                    select(Alert).where(
+                        Alert.device_id == device.device_id,
+                        Alert.status.in_(
+                            (AlertStatus.OPEN.value, AlertStatus.ACKNOWLEDGED.value)
+                        ),
+                    )
+                ).all()
+            )
+
+            recovered_ids: list[str] = []
+            if device.status not in (
+                DeviceStatus.MAINTENANCE.value,
+                DeviceStatus.IDLE.value,
+            ):
+                recovered_ids = self._auto_resolve_recovered_threshold_alerts(
+                    session,
+                    device=device,
+                    active_alerts=active_alerts,
+                    current_breach_categories=breach_categories,
+                    active_core_keys=active_core_keys,
+                    persisted_extra=persisted_extra,
+                    metrics_by_key=metrics_by_key,
+                    builtin_rules=builtin_rules,
+                    eff_temp=eff_temp,
+                    eff_vib=eff_vib,
+                    eff_curr=eff_curr,
+                    nominal_rpm=nominal_rpm,
+                    resolved_at=payload.ts,
+                )
+                if recovered_ids:
+                    result.alerts_resolved.extend(recovered_ids)
+
             if device.status != DeviceStatus.MAINTENANCE.value:
-                target_status = (
-                    DeviceStatus.FAULT.value
-                    if assessment.severity == AlertSeverity.CRITICAL
-                    else DeviceStatus.WARNING.value
+                resolved_set = set(recovered_ids)
+                remaining_active = [a for a in active_alerts if a.alert_id not in resolved_set]
+                # Unified status recomputation: never downgrade fault -> warning while any
+                # unresolved CRITICAL alert remains active on this device (P2-1).
+                target_status = _compute_target_device_status(
+                    remaining_active,
+                    frame_breach_severity=assessment.severity,
+                    payload_is_anomaly=payload.is_anomaly,
                 )
                 if device.status != target_status:
                     device.status = target_status
                     device.updated_at = payload.ts
                     result.device_status_updated = True
-                if was_offline:
-                    self.resolve_active_comm_loss_alerts(
-                        session,
-                        device_id=device.device_id,
-                        resolved_at=payload.ts,
-                    )
                 session.flush()
         elif was_offline:
-            device.status = DeviceStatus.RUNNING.value
-            device.updated_at = payload.ts
-            result.device_status_updated = True
+            # 1. Resolve comm_loss first so status recomputation reflects only real remaining alerts.
             self.resolve_active_comm_loss_alerts(
                 session,
                 device_id=device.device_id,
                 resolved_at=payload.ts,
             )
+            active_alerts = list(
+                session.scalars(
+                    select(Alert).where(
+                        Alert.device_id == device.device_id,
+                        Alert.status.in_(
+                            (AlertStatus.OPEN.value, AlertStatus.ACKNOWLEDGED.value)
+                        ),
+                    )
+                ).all()
+            )
+            recovered_ids = []
+            if not payload.is_anomaly:
+                recovered_ids = self._auto_resolve_recovered_threshold_alerts(
+                    session,
+                    device=device,
+                    active_alerts=active_alerts,
+                    current_breach_categories=set(),
+                    active_core_keys=active_core_keys,
+                    persisted_extra=persisted_extra,
+                    metrics_by_key=metrics_by_key,
+                    builtin_rules=builtin_rules,
+                    eff_temp=eff_temp,
+                    eff_vib=eff_vib,
+                    eff_curr=eff_curr,
+                    nominal_rpm=nominal_rpm,
+                    resolved_at=payload.ts,
+                )
+                if recovered_ids:
+                    result.alerts_resolved.extend(recovered_ids)
+
+            resolved_set = set(recovered_ids)
+            remaining_active = [a for a in active_alerts if a.alert_id not in resolved_set]
+            # Recompute reconnect status strictly from remaining active alerts & anomaly flag (P1-4).
+            target_status = _compute_target_device_status(
+                remaining_active,
+                frame_breach_severity=None,
+                payload_is_anomaly=payload.is_anomaly,
+            )
+            if device.status != target_status:
+                device.status = target_status
+                device.updated_at = payload.ts
+                result.device_status_updated = True
             session.flush()
+        elif (
+            not payload.is_anomaly
+            and device.status
+            not in (
+                DeviceStatus.MAINTENANCE.value,
+                DeviceStatus.IDLE.value,
+            )
+        ):
+            active_alerts = list(
+                session.scalars(
+                    select(Alert).where(
+                        Alert.device_id == device.device_id,
+                        Alert.status.in_(
+                            (AlertStatus.OPEN.value, AlertStatus.ACKNOWLEDGED.value)
+                        ),
+                    )
+                ).all()
+            )
+            recovered_ids = self._auto_resolve_recovered_threshold_alerts(
+                session,
+                device=device,
+                active_alerts=active_alerts,
+                current_breach_categories=set(),
+                active_core_keys=active_core_keys,
+                persisted_extra=persisted_extra,
+                metrics_by_key=metrics_by_key,
+                builtin_rules=builtin_rules,
+                eff_temp=eff_temp,
+                eff_vib=eff_vib,
+                eff_curr=eff_curr,
+                nominal_rpm=nominal_rpm,
+                resolved_at=payload.ts,
+            )
+            if recovered_ids:
+                result.alerts_resolved.extend(recovered_ids)
+
+            resolved_set = set(recovered_ids)
+            remaining_active = [a for a in active_alerts if a.alert_id not in resolved_set]
+            if device.status in (DeviceStatus.FAULT.value, DeviceStatus.WARNING.value):
+                target_status = _compute_target_device_status(
+                    remaining_active,
+                    frame_breach_severity=None,
+                    payload_is_anomaly=False,
+                )
+                if device.status != target_status:
+                    device.status = target_status
+                    device.updated_at = payload.ts
+                    result.device_status_updated = True
+                    session.flush()
 
         return result
 
@@ -1489,6 +1855,7 @@ class MqttTelemetryIngestor:
 
 __all__ = [
     "DEFAULT_NOMINAL_RPM_BY_TYPE",
+    "DEFAULT_RECOVERY_CONSECUTIVE_NORMAL_FRAMES",
     "DEFAULT_THRESHOLDS_BY_TYPE",
     "BuiltinMetricRuleConfig",
     "CustomMetricReading",

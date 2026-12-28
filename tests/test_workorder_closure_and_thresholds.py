@@ -1072,3 +1072,1135 @@ def test_p2_start_workorder_forbids_extra_fields_while_accepting_empty_or_empty_
         assert WorkorderStartResponse.model_validate(r_no_body.json()).workorder.started_by == "operator"
 
 
+# ---------------------------------------------------------------------------
+# 6. External MQTT Device Workorder Closure & Debounced Telemetry Auto-Recovery
+# ---------------------------------------------------------------------------
+
+
+def test_external_mqtt_vibration_fault_workorder_closure_with_and_without_alert_id(
+    tmp_path: Path,
+) -> None:
+    """Reproduce owner screenshot scenario: external MQTT cnc_01 fault -> workorder closure -> running & 0 open alerts."""
+    from datetime import datetime, timedelta, timezone
+
+    from ind_ops_mas.contracts import AlertListResponse, DeviceListResponse
+    from ind_ops_mas.mcp_servers import WorkorderMcpService
+    from ind_ops_mas.mqtt import MqttTelemetryIngestor
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "ext_mqtt_wo_closure.db"),
+        settings=Settings(
+            _env_file=None,
+            auth_required=True,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            mqtt_enabled=False,
+        ),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        admin_hdrs, _ = _login_headers(client, "admin", "admin123")
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+
+        # Register line_01 and external MQTT device cnc_01 (matching real owner test topology)
+        assert (
+            client.post(
+                "/api/lines",
+                json={"line_id": "line_01", "name": "外部测试产线 01"},
+                headers=admin_hdrs,
+            ).status_code
+            == 201
+        )
+        dev_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "cnc_01",
+                "name": "外部 CNC 主轴 01",
+                "line_id": "line_01",
+                "device_type": "cnc_machine",
+                "protocol": "mqtt",
+                "simulator_enabled": False,
+                "temp_threshold": 75.0,
+                "vibration_threshold": 6.5,
+                "current_threshold": 38.0,
+            },
+            headers=admin_hdrs,
+        )
+        assert dev_resp.status_code == 201, dev_resp.text
+
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+        wo_svc = WorkorderMcpService(sf)
+        topic = "factory/line_01/cnc_01/telemetry"
+        t0 = datetime(2026, 12, 28, 9, 31, 57, tzinfo=timezone.utc)
+
+        # 1. External MQTT vibration breach (12.51 mm/s > 6.50 mm/s) -> fault + open high_vibration alert
+        breach_res = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.5,
+                "vibration": 12.51,
+                "current": 25.1,
+                "rpm": 3100.0,
+                "spindle_load": 57.4,
+                "coolant_temp": 24.3,
+                "timestamp": t0.isoformat(),
+            },
+        )
+        assert breach_res.is_anomaly is True
+        assert len(breach_res.alerts_created) == 1
+        vib_alert_id = breach_res.alerts_created[0]
+
+        # Also seed a second acknowledged alert on cnc_01 + an unrelated alert on pump-01
+        extra_alert_id = _seed_alert(
+            app,
+            device_id="cnc_01",
+            line_id="line_01",
+            severity=AlertSeverity.WARNING,
+            category="over_temperature",
+            message="历史温度预警",
+            status=AlertStatus.ACKNOWLEDGED,
+        )
+        other_dev_alert_id = _seed_alert(
+            app,
+            device_id="pump-01",
+            line_id="line-a",
+            severity=AlertSeverity.WARNING,
+            category="high_vibration",
+            message="其他设备独立告警",
+            status=AlertStatus.OPEN,
+        )
+
+        # Single normal telemetry frame arrives (health=100, vibration=3.05) -> does not flap-resolve yet
+        norm_res = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.5,
+                "vibration": 3.05,
+                "current": 25.1,
+                "rpm": 3100.0,
+                "spindle_load": 57.4,
+                "coolant_temp": 24.3,
+                "timestamp": (t0 + timedelta(seconds=10)).isoformat(),
+            },
+        )
+        assert norm_res.is_anomaly is False
+        assert norm_res.health_score == 100.0
+
+        # Scenario A: Workorder drafted with alert_id=None -> approve -> start -> complete
+        draft_a = wo_svc.draft_workorder(
+            {
+                "device_id": "cnc_01",
+                "alert_id": None,
+                "title": "cnc_01 振动异常检修工单（无显式 alert_id）",
+                "description": "排查主轴动平衡与刀具夹持松动。",
+                "priority": "high",
+                "caller_agent": "operations",
+            }
+        )
+        assert (
+            client.post(
+                f"/api/approvals/{draft_a.approval_id}/decision",
+                json={"decision": "approved", "reviewer": "operator"},
+                headers=op_hdrs,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/workorders/{draft_a.target_id}/start",
+                headers=op_hdrs,
+            ).status_code
+            == 200
+        )
+        comp_a = client.post(
+            f"/api/workorders/{draft_a.target_id}/complete",
+            json={
+                "resolution_notes": "已重新紧固主轴刀柄并复测振动 3.05 mm/s，运行平稳。",
+            },
+            headers=op_hdrs,
+        )
+        assert comp_a.status_code == 200, comp_a.text
+        rec_a = WorkorderCompleteResponse.model_validate(comp_a.json())
+        assert rec_a.device_restored is True
+        assert rec_a.previous_device_status == DeviceStatus.FAULT
+        assert rec_a.current_device_status == DeviceStatus.RUNNING
+        assert rec_a.resolved_alerts_count == 2
+        assert rec_a.workorder.active_alert_count == 0
+
+        # Verify GET /api/devices and GET /api/alerts no longer show fault or open alerts for cnc_01
+        devs_a = DeviceListResponse.model_validate(
+            client.get("/api/devices", headers=op_hdrs).json()
+        ).devices
+        cnc_a = next(d for d in devs_a if d.device_id == "cnc_01")
+        assert cnc_a.status == DeviceStatus.RUNNING
+        assert cnc_a.latest_health_score == 100.0
+
+        open_cnc_a = AlertListResponse.model_validate(
+            client.get(
+                "/api/alerts",
+                params={"device_id": "cnc_01", "status": "open"},
+                headers=op_hdrs,
+            ).json()
+        ).alerts
+        ack_cnc_a = AlertListResponse.model_validate(
+            client.get(
+                "/api/alerts",
+                params={"device_id": "cnc_01", "status": "acknowledged"},
+                headers=op_hdrs,
+            ).json()
+        ).alerts
+        assert open_cnc_a == []
+        assert ack_cnc_a == []
+
+        with sf() as session:
+            assert (
+                session.scalar(select(Alert).where(Alert.alert_id == vib_alert_id)).status
+                == AlertStatus.RESOLVED.value
+            )
+            assert (
+                session.scalar(select(Alert).where(Alert.alert_id == extra_alert_id)).status
+                == AlertStatus.RESOLVED.value
+            )
+            assert (
+                session.scalar(select(Alert).where(Alert.alert_id == other_dev_alert_id)).status
+                == AlertStatus.OPEN.value
+            )
+            audit_row = session.scalar(
+                select(AuditLog)
+                .where(
+                    AuditLog.server_name == "workorder-api",
+                    AuditLog.tool_name == "complete_workorder",
+                )
+                .order_by(AuditLog.id.desc())
+            )
+            assert audit_row is not None
+            audit_args = json.loads(audit_row.arguments_json)
+            assert set(audit_args["resolved_alert_ids"]) == {vib_alert_id, extra_alert_id}
+
+        # Scenario B: Workorder drafted WITH explicit alert_id -> approve -> complete
+        breach_b = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 57.0,
+                "vibration": 11.4,
+                "current": 26.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(minutes=5)).isoformat(),
+            },
+        )
+        assert len(breach_b.alerts_created) == 1
+        vib_alert_b = breach_b.alerts_created[0]
+
+        draft_b = wo_svc.draft_workorder(
+            {
+                "device_id": "cnc_01",
+                "alert_id": vib_alert_b,
+                "title": "cnc_01 振动复发闭环工单（绑定 alert_id）",
+                "description": "更换主轴联轴器弹性垫片。",
+                "priority": "urgent",
+                "caller_agent": "operations",
+            }
+        )
+        assert (
+            client.post(
+                f"/api/approvals/{draft_b.approval_id}/decision",
+                json={"decision": "approved", "reviewer": "operator"},
+                headers=op_hdrs,
+            ).status_code
+            == 200
+        )
+        comp_b = client.post(
+            f"/api/workorders/{draft_b.target_id}/complete",
+            json={
+                "resolution_notes": "已更换联轴器弹性垫片并完成振动复检，恢复正常运行。",
+            },
+            headers=op_hdrs,
+        )
+        assert comp_b.status_code == 200, comp_b.text
+        rec_b = WorkorderCompleteResponse.model_validate(comp_b.json())
+        assert rec_b.device_restored is True
+        assert rec_b.current_device_status == DeviceStatus.RUNNING
+        assert rec_b.resolved_alerts_count == 1
+        assert (
+            client.get(
+                "/api/alerts",
+                params={"device_id": "cnc_01", "status": "open"},
+                headers=op_hdrs,
+            ).json()["alerts"]
+            == []
+        )
+
+
+def test_approval_request_status_change_to_resolved_restores_device_and_resolves_alerts(
+    tmp_path: Path,
+) -> None:
+    """Approving HITL request_status_change -> resolved must also restore device & close active alerts."""
+    from ind_ops_mas.contracts import ApprovalDecisionResponse
+    from ind_ops_mas.mcp_servers import WorkorderMcpService
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "req_status_change_resolved.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        sf = app.state.runtime.session_factory
+        wo_svc = WorkorderMcpService(sf)
+
+        # Put cnc-01 into fault with an active open alert and an in_progress workorder
+        assert (
+            client.patch("/api/devices/cnc-01", json={"status": "fault"}, headers=op_hdrs).status_code
+            == 200
+        )
+        alert_id = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="high_vibration",
+            message="主轴振动 12.51 mm/s 超限",
+            status=AlertStatus.OPEN,
+        )
+        wo_id = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=None,
+            status=WorkorderStatus.IN_PROGRESS,
+        )
+
+        # Enqueue HITL request_status_change -> resolved and approve it
+        pending = wo_svc.request_status_change(
+            {
+                "workorder_id": wo_id,
+                "target_status": "resolved",
+                "reason": "现场维修完成，申请关闭工单并恢复设备运行。",
+                "caller_agent": "operations",
+            }
+        )
+        dec_resp = client.post(
+            f"/api/approvals/{pending.approval_id}/decision",
+            json={
+                "decision": "approved",
+                "reviewer": "operator",
+                "comment": "确认现场复检正常，同意完工闭环。",
+            },
+            headers=op_hdrs,
+        )
+        assert dec_resp.status_code == 200, dec_resp.text
+        dec = ApprovalDecisionResponse.model_validate(dec_resp.json())
+        assert dec.status == "approved"
+        assert "restored from fault to running" in (dec.executed_effect or "")
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            wo = session.scalar(select(Workorder).where(Workorder.workorder_id == wo_id))
+            alert = session.scalar(select(Alert).where(Alert.alert_id == alert_id))
+            assert dev is not None and dev.status == DeviceStatus.RUNNING.value
+            assert wo is not None and wo.status == WorkorderStatus.RESOLVED.value
+            assert wo.completed_by == "operator" and wo.completed_at is not None
+            assert alert is not None and alert.status == AlertStatus.RESOLVED.value
+            assert alert.resolved_at is not None
+
+        # Offline device MUST remain offline even when resolved via request_status_change
+        assert (
+            client.patch("/api/devices/pump-01", json={"status": "offline"}, headers=op_hdrs).status_code
+            == 200
+        )
+        wo_off = _seed_workorder(app, device_id="pump-01", status=WorkorderStatus.IN_PROGRESS)
+        pending_off = wo_svc.request_status_change(
+            {
+                "workorder_id": wo_off,
+                "target_status": "resolved",
+                "reason": "离线设备结单",
+                "caller_agent": "operations",
+            }
+        )
+        assert (
+            client.post(
+                f"/api/approvals/{pending_off.approval_id}/decision",
+                json={"decision": "approved", "reviewer": "operator"},
+                headers=op_hdrs,
+            ).status_code
+            == 200
+        )
+        with sf() as session:
+            pump = session.scalar(select(Device).where(Device.device_id == "pump-01"))
+            assert pump is not None and pump.status == DeviceStatus.OFFLINE.value
+
+
+def test_telemetry_debounced_auto_recovery_and_anti_flap_guard(tmp_path: Path) -> None:
+    """Consecutive normal telemetry auto-resolves threshold alerts & restores running; single frames never flap."""
+    from datetime import datetime, timedelta, timezone
+
+    from ind_ops_mas.mqtt import MqttTelemetryIngestor
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "telemetry_auto_recovery.db"),
+        settings=Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            mqtt_enabled=False,
+        ),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/devices",
+                json={
+                    "device_id": "ext-rec-01",
+                    "name": "外部自恢复 CNC",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    "protocol": "mqtt",
+                    "simulator_enabled": False,
+                    "temp_threshold": 75.0,
+                    "vibration_threshold": 6.5,
+                    "current_threshold": 38.0,
+                },
+            ).status_code
+            == 201
+        )
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+        topic = "factory/line-a/ext-rec-01/telemetry"
+        t0 = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+
+        # 1. Trigger critical vibration breach -> fault + open high_vibration alert
+        r_breach = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 12.51,
+                "current": 25.0,
+                "rpm": 3100.0,
+                "timestamp": t0.isoformat(),
+            },
+        )
+        assert len(r_breach.alerts_created) == 1
+        vib_alert_id = r_breach.alerts_created[0]
+
+        def _state() -> tuple[str, str]:
+            with sf() as session:
+                d = session.scalar(select(Device).where(Device.device_id == "ext-rec-01"))
+                a = session.scalar(select(Alert).where(Alert.alert_id == vib_alert_id))
+                assert d is not None and a is not None
+                return d.status, a.status
+
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 2. 1st normal frame -> MUST NOT prematurely clear alert or fault (anti-flap)
+        r_norm1 = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 3.05,
+                "current": 25.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=5)).isoformat(),
+            },
+        )
+        assert r_norm1.alerts_resolved == []
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 3. 2nd normal frame -> still below 3-frame threshold
+        r_norm2 = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.2,
+                "vibration": 3.01,
+                "current": 25.1,
+                "rpm": 3105.0,
+                "timestamp": (t0 + timedelta(seconds=10)).isoformat(),
+            },
+        )
+        assert r_norm2.alerts_resolved == []
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 4. Partial custom-only frame omitting `vibration` MUST NOT resolve high_vibration
+        r_partial = ingestor.ingest_to_db(
+            topic,
+            {
+                "spindle_load": 55.0,
+                "timestamp": (t0 + timedelta(seconds=12)).isoformat(),
+            },
+        )
+        assert r_partial.alerts_resolved == []
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 5. Another breach resets consecutive normal streak
+        ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.5,
+                "vibration": 9.2,
+                "current": 25.5,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=15)).isoformat(),
+            },
+        )
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 6. Three consecutive normal frames -> auto-resolves alert & restores running!
+        for idx, offset in enumerate((20, 25, 30), start=1):
+            r = ingestor.ingest_to_db(
+                topic,
+                {
+                    "temperature": 56.5,
+                    "vibration": 3.05,
+                    "current": 25.1,
+                    "rpm": 3100.0,
+                    "timestamp": (t0 + timedelta(seconds=offset)).isoformat(),
+                },
+            )
+            if idx < 3:
+                assert r.alerts_resolved == []
+                assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+            else:
+                assert r.alerts_resolved == [vib_alert_id]
+                assert r.device_status_updated is True
+                assert _state() == (DeviceStatus.RUNNING.value, AlertStatus.RESOLVED.value)
+
+        with sf() as session:
+            resolved_row = session.scalar(select(Alert).where(Alert.alert_id == vib_alert_id))
+            assert resolved_row is not None and resolved_row.resolved_at is not None
+
+        # 7. Fault/warning device with ZERO active alerts recovers IMMEDIATELY on 1st normal frame
+        assert client.patch("/api/devices/ext-rec-01", json={"status": "fault"}).status_code == 200
+        r_imm = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 55.0,
+                "vibration": 2.9,
+                "current": 24.5,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=40)).isoformat(),
+            },
+        )
+        assert r_imm.device_status_updated is True
+        with sf() as session:
+            d_imm = session.scalar(select(Device).where(Device.device_id == "ext-rec-01"))
+            assert d_imm is not None and d_imm.status == DeviceStatus.RUNNING.value
+
+
+def test_maintenance_locked_device_never_auto_unlocked_by_normal_telemetry(
+    tmp_path: Path,
+) -> None:
+    """HITL maintenance lock must never be cleared or auto-resolved by normal telemetry frames."""
+    from datetime import datetime, timedelta, timezone
+
+    from ind_ops_mas.mqtt import MqttTelemetryIngestor
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "maint_lock_telemetry_guard.db"),
+        settings=Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            mqtt_enabled=False,
+        ),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/devices",
+                json={
+                    "device_id": "ext-maint-lock-01",
+                    "name": "维护锁定测试设备",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    "protocol": "mqtt",
+                    "simulator_enabled": False,
+                    "vibration_threshold": 6.5,
+                },
+            ).status_code
+            == 201
+        )
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+        topic = "factory/line-a/ext-maint-lock-01/telemetry"
+        t0 = datetime(2026, 12, 28, 11, 0, 0, tzinfo=timezone.utc)
+
+        # Trigger fault alert, then lock device into HITL maintenance state
+        r_breach = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 11.8,
+                "current": 25.0,
+                "rpm": 3100.0,
+                "timestamp": t0.isoformat(),
+            },
+        )
+        alert_id = r_breach.alerts_created[0]
+        assert (
+            client.patch("/api/devices/ext-maint-lock-01", json={"status": "maintenance"}).status_code
+            == 200
+        )
+
+        # Send 5 consecutive normal frames -> maintenance lock & alert MUST remain intact!
+        for i in range(1, 6):
+            res = ingestor.ingest_to_db(
+                topic,
+                {
+                    "temperature": 45.0,
+                    "vibration": 1.2,
+                    "current": 5.0,
+                    "rpm": 0.0,
+                    "timestamp": (t0 + timedelta(seconds=i * 5)).isoformat(),
+                },
+            )
+            assert res.device_status_updated is False
+            assert res.alerts_resolved == []
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "ext-maint-lock-01"))
+            alert = session.scalar(select(Alert).where(Alert.alert_id == alert_id))
+            assert dev is not None and dev.status == DeviceStatus.MAINTENANCE.value
+            assert alert is not None and alert.status == AlertStatus.OPEN.value
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #43 L2 Review Regression Tests (P1-1, P1-2, P1-3, P1-4, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_offline_workorder_closure_preserves_comm_loss_alert_on_both_paths(
+    tmp_path: Path,
+) -> None:
+    """P1-1: closing workorders for an offline device must never close active `comm_loss` alerts."""
+    from ind_ops_mas.mcp_servers import WorkorderMcpService
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_1_offline_comm_loss.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        sf = app.state.runtime.session_factory
+        wo_svc = WorkorderMcpService(sf)
+
+        assert (
+            client.patch("/api/devices/cnc-01", json={"status": "offline"}, headers=op_hdrs).status_code
+            == 200
+        )
+        comm_alert_id = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="comm_loss",
+            message="设备 cnc-01 心跳超时离线",
+            status=AlertStatus.OPEN,
+        )
+        vib_alert_1 = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="high_vibration",
+            message="主轴振动 12.1 mm/s 超限",
+            status=AlertStatus.OPEN,
+        )
+
+        # Path A: complete_workorder closes high_vibration while leaving offline + comm_loss intact
+        wo_a = _seed_workorder(app, device_id="cnc-01", status=WorkorderStatus.APPROVED)
+        resp_a = client.post(
+            f"/api/workorders/{wo_a}/complete",
+            json={
+                "resolution_notes": "离线期间完成机械振动排查，等待设备通电恢复上线。",
+                "restore_device_running": True,
+                "resolve_related_alerts": True,
+            },
+            headers=op_hdrs,
+        )
+        assert resp_a.status_code == 200, resp_a.text
+        rec_a = WorkorderCompleteResponse.model_validate(resp_a.json())
+        assert rec_a.device_restored is False
+        assert rec_a.current_device_status == DeviceStatus.OFFLINE
+        assert rec_a.resolved_alerts_count >= 1
+        assert rec_a.workorder.active_alert_count == 1
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            comm = session.scalar(select(Alert).where(Alert.alert_id == comm_alert_id))
+            vib1 = session.scalar(select(Alert).where(Alert.alert_id == vib_alert_1))
+            assert dev is not None and dev.status == DeviceStatus.OFFLINE.value
+            assert comm is not None and comm.status == AlertStatus.OPEN.value
+            assert vib1 is not None and vib1.status == AlertStatus.RESOLVED.value
+
+        # Path B: HITL request_status_change -> resolved also preserves offline + comm_loss
+        vib_alert_2 = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.WARNING,
+            category="high_vibration",
+            message="离线前残余振动预警",
+            status=AlertStatus.OPEN,
+        )
+        wo_b = _seed_workorder(app, device_id="cnc-01", status=WorkorderStatus.IN_PROGRESS)
+        pending = wo_svc.request_status_change(
+            {
+                "workorder_id": wo_b,
+                "target_status": "resolved",
+                "reason": "离线设备振动工单结单",
+                "caller_agent": "operations",
+            }
+        )
+        dec_b = client.post(
+            f"/api/approvals/{pending.approval_id}/decision",
+            json={"decision": "approved", "reviewer": "operator"},
+            headers=op_hdrs,
+        )
+        assert dec_b.status_code == 200, dec_b.text
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            comm = session.scalar(select(Alert).where(Alert.alert_id == comm_alert_id))
+            vib2 = session.scalar(select(Alert).where(Alert.alert_id == vib_alert_2))
+            assert dev is not None and dev.status == DeviceStatus.OFFLINE.value
+            assert comm is not None and comm.status == AlertStatus.OPEN.value
+            assert vib2 is not None and vib2.status == AlertStatus.RESOLVED.value
+
+
+def test_p1_2_multi_active_workorders_preserve_maintenance_and_sibling_alerts_until_last_closes(
+    tmp_path: Path,
+) -> None:
+    """P1-2: closing one of multiple active workorders keeps maintenance lock & sibling alerts open."""
+    from ind_ops_mas.mcp_servers import WorkorderMcpService
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_2_multi_wo.db"),
+        settings=Settings(_env_file=None, auth_required=True, live_telemetry=False),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        op_hdrs, _ = _login_headers(client, "operator", "operator123")
+        sf = app.state.runtime.session_factory
+        wo_svc = WorkorderMcpService(sf)
+
+        # Lock cnc-01 in maintenance with 2 distinct alerts and 3 active workorders
+        assert (
+            client.patch("/api/devices/cnc-01", json={"status": "maintenance"}, headers=op_hdrs).status_code
+            == 200
+        )
+        alert_1 = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="over_temperature",
+            message="主轴过温告警 #1",
+            status=AlertStatus.OPEN,
+        )
+        alert_2 = _seed_alert(
+            app,
+            device_id="cnc-01",
+            line_id="line-a",
+            severity=AlertSeverity.CRITICAL,
+            category="high_vibration",
+            message="主轴振动告警 #2",
+            status=AlertStatus.OPEN,
+        )
+        wo_1 = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=alert_1,
+            title="工单 1：温升油路检修",
+            status=WorkorderStatus.IN_PROGRESS,
+        )
+        wo_2 = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=alert_2,
+            title="工单 2：轴承振动更换",
+            status=WorkorderStatus.APPROVED,
+        )
+        wo_3_unbound = _seed_workorder(
+            app,
+            device_id="cnc-01",
+            alert_id=None,
+            title="工单 3：常规紧固检查（无绑定告警）",
+            status=WorkorderStatus.IN_PROGRESS,
+        )
+
+        # 1. Close wo_1 via complete_workorder -> maintenance preserved, only alert_1 closed, alert_2 stays open
+        r1 = client.post(
+            f"/api/workorders/{wo_1}/complete",
+            json={
+                "resolution_notes": "已完成油路冷却器清洗，等待轴承工单完成后统一解锁复产。",
+                "restore_device_running": True,
+                "resolve_related_alerts": True,
+            },
+            headers=op_hdrs,
+        )
+        assert r1.status_code == 200, r1.text
+        rec1 = WorkorderCompleteResponse.model_validate(r1.json())
+        assert rec1.device_restored is False
+        assert rec1.current_device_status == DeviceStatus.MAINTENANCE
+        assert rec1.resolved_alerts_count == 1
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            a1 = session.scalar(select(Alert).where(Alert.alert_id == alert_1))
+            a2 = session.scalar(select(Alert).where(Alert.alert_id == alert_2))
+            assert dev is not None and dev.status == DeviceStatus.MAINTENANCE.value
+            assert a1 is not None and a1.status == AlertStatus.RESOLVED.value
+            assert a2 is not None and a2.status == AlertStatus.OPEN.value
+
+        # 2. Close wo_3_unbound via HITL request_status_change -> resolved while wo_2 still active
+        #    -> maintenance still preserved and alert_2 still untouched!
+        pending_3 = wo_svc.request_status_change(
+            {
+                "workorder_id": wo_3_unbound,
+                "target_status": "resolved",
+                "reason": "紧固检查完成，但工单 2 仍在等待执行",
+                "caller_agent": "operations",
+            }
+        )
+        r3 = client.post(
+            f"/api/approvals/{pending_3.approval_id}/decision",
+            json={"decision": "approved", "reviewer": "operator"},
+            headers=op_hdrs,
+        )
+        assert r3.status_code == 200, r3.text
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            a2 = session.scalar(select(Alert).where(Alert.alert_id == alert_2))
+            assert dev is not None and dev.status == DeviceStatus.MAINTENANCE.value
+            assert a2 is not None and a2.status == AlertStatus.OPEN.value
+
+        # 3. Close final active workorder wo_2 -> now unlocks maintenance to running & resolves alert_2!
+        r2 = client.post(
+            f"/api/workorders/{wo_2}/complete",
+            json={
+                "resolution_notes": "已更换主轴前轴承并完成动平衡复测，全工单闭环恢复运行。",
+                "restore_device_running": True,
+                "resolve_related_alerts": True,
+            },
+            headers=op_hdrs,
+        )
+        assert r2.status_code == 200, r2.text
+        rec2 = WorkorderCompleteResponse.model_validate(r2.json())
+        assert rec2.device_restored is True
+        assert rec2.previous_device_status == DeviceStatus.MAINTENANCE
+        assert rec2.current_device_status == DeviceStatus.RUNNING
+        assert rec2.resolved_alerts_count >= 1
+        assert rec2.workorder.active_alert_count == 0
+
+        with sf() as session:
+            dev = session.scalar(select(Device).where(Device.device_id == "cnc-01"))
+            a2 = session.scalar(select(Alert).where(Alert.alert_id == alert_2))
+            assert dev is not None and dev.status == DeviceStatus.RUNNING.value
+            assert a2 is not None and a2.status == AlertStatus.RESOLVED.value
+
+
+def test_p1_3_partial_telemetry_backfill_never_bypasses_three_frame_recovery_and_hides_internal_marker(
+    tmp_path: Path,
+) -> None:
+    """P1-3: backfilled core values on partial frames never count toward 3-frame recovery and never leak."""
+    from datetime import datetime, timedelta, timezone
+
+    from ind_ops_mas.contracts import DeviceCreatedResponse, DeviceMetricListResponse
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_3_partial_backfill.db"),
+        settings=Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            mqtt_enabled=False,
+        ),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        create_resp = client.post(
+            "/api/devices",
+            json={
+                "device_id": "http-part-01",
+                "name": "部分字段防击穿测试节点",
+                "line_id": "line-a",
+                "device_type": "cnc_machine",
+                "protocol": "http",
+                "simulator_enabled": False,
+                "temp_threshold": 75.0,
+                "vibration_threshold": 6.5,
+                "current_threshold": 38.0,
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        token = DeviceCreatedResponse.model_validate(create_resp.json()).ingest_token
+        sf = app.state.runtime.session_factory
+        t0 = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+        def _push(body: dict[str, object]) -> dict[str, object]:
+            r = client.post(
+                "/api/ingest/http/http-part-01",
+                json=body,
+                headers={"X-Device-Token": token},
+            )
+            assert r.status_code == 200, r.text
+            return r.json()
+
+        # 1. Trigger CRITICAL over_temperature (92.0°C > 75.0°C)
+        res_breach = _push(
+            {
+                "temperature": 92.0,
+                "vibration": 2.1,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": t0.isoformat(),
+            }
+        )
+        assert res_breach["is_anomaly"] is True
+        temp_alert_id = res_breach["alerts_created"][0]
+
+        def _state() -> tuple[str, str]:
+            with sf() as session:
+                d = session.scalar(select(Device).where(Device.device_id == "http-part-01"))
+                a = session.scalar(select(Alert).where(Alert.alert_id == temp_alert_id))
+                assert d is not None and a is not None
+                return d.status, a.status
+
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 2. Send 1st real normal temperature frame (55.0°C)
+        _push(
+            {
+                "temperature": 55.0,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=5)).isoformat(),
+            }
+        )
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 3. Send 2 partial frames with ONLY vibration (omitting temperature; internally backfilled to 55.0°C)
+        for sec in (10, 15):
+            _push(
+                {
+                    "vibration": 2.05,
+                    "timestamp": (t0 + timedelta(seconds=sec)).isoformat(),
+                }
+            )
+            assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # Verify internal `_observed_core` marker NEVER leaks to GET /telemetry or GET /metrics
+        tel_resp = client.get("/api/devices/http-part-01/telemetry").json()
+        assert all("_observed_core" not in rec["extra"] for rec in tel_resp["records"])
+        metrics_resp = DeviceMetricListResponse.model_validate(
+            client.get("/api/devices/http-part-01/metrics").json()
+        )
+        assert all(m.metric_key != "_observed_core" for m in metrics_resp.items)
+
+        # 4. Send 2nd real normal temperature frame -> STILL only 2 genuine temp samples -> stays OPEN!
+        _push(
+            {
+                "temperature": 55.2,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=20)).isoformat(),
+            }
+        )
+        assert _state() == (DeviceStatus.FAULT.value, AlertStatus.OPEN.value)
+
+        # 5. Send 3rd real normal temperature frame -> cumulative 3 genuine normal temp samples -> RESOLVES!
+        _push(
+            {
+                "temperature": 55.1,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=25)).isoformat(),
+            }
+        )
+        assert _state() == (DeviceStatus.RUNNING.value, AlertStatus.RESOLVED.value)
+
+
+def test_p1_4_and_p2_1_offline_reconnect_and_warning_breach_respect_remaining_critical_alerts(
+    tmp_path: Path,
+) -> None:
+    """P1-4 & P2-1: reconnect & warning breaches must never mask or downgrade unresolved CRITICAL alerts."""
+    from datetime import datetime, timedelta, timezone
+
+    from ind_ops_mas.mqtt import MqttTelemetryIngestor, sweep_stale_devices_to_db
+
+    app = create_app(
+        db_url=_sqlite_url(tmp_path / "p1_4_p2_1_status_recompute.db"),
+        settings=Settings(
+            _env_file=None,
+            auth_required=False,
+            live_telemetry=False,
+            embedded_mqtt_broker=False,
+            mqtt_enabled=False,
+            device_offline_timeout_sec=30,
+        ),
+        mount_frontend=False,
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/devices",
+                json={
+                    "device_id": "ext-reconn-01",
+                    "name": "离线重连状态重算测试机",
+                    "line_id": "line-a",
+                    "device_type": "cnc_machine",
+                    "protocol": "mqtt",
+                    "simulator_enabled": False,
+                    "temp_threshold": 75.0,
+                    "vibration_threshold": 6.5,
+                    "current_threshold": 38.0,
+                },
+            ).status_code
+            == 201
+        )
+        sf = app.state.runtime.session_factory
+        ingestor = MqttTelemetryIngestor(sf)
+        topic = "factory/line-a/ext-reconn-01/telemetry"
+        t0 = datetime(2026, 12, 28, 13, 0, 0, tzinfo=timezone.utc)
+
+        # 1. Trigger CRITICAL over_temperature (92.0°C >= 1.15 * 75°C) -> fault
+        r_crit = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 92.0,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": t0.isoformat(),
+            },
+        )
+        assert len(r_crit.alerts_created) == 1
+        crit_alert_id = r_crit.alerts_created[0]
+
+        # 2. Device goes silent past timeout -> watchdog marks offline + creates comm_loss
+        sweep = sweep_stale_devices_to_db(
+            sf,
+            timeout_seconds=30,
+            now=t0 + timedelta(seconds=45),
+        )
+        assert sweep.marked_offline == ("ext-reconn-01",)
+        comm_alert_id = sweep.alerts_created[0]
+
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            assert d is not None and d.status == DeviceStatus.OFFLINE.value
+
+        # 3. P1-4: Reconnect with 1st normal frame -> comm_loss resolves, but unresolved CRITICAL
+        #    over_temperature MUST keep device in FAULT (NOT running)!
+        r_reconn = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 2.1,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=60)).isoformat(),
+            },
+        )
+        assert r_reconn.device_status_updated is True
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            comm = session.scalar(select(Alert).where(Alert.alert_id == comm_alert_id))
+            crit = session.scalar(select(Alert).where(Alert.alert_id == crit_alert_id))
+            assert d is not None and d.status == DeviceStatus.FAULT.value
+            assert comm is not None and comm.status == AlertStatus.RESOLVED.value
+            assert crit is not None and crit.status == AlertStatus.OPEN.value
+
+        # 4. P2-1: 2nd normal temperature frame + mild WARNING vibration breach (6.8 mm/s > 6.5 mm/s)
+        #    while CRITICAL over_temperature is STILL open -> MUST NOT downgrade fault -> warning!
+        r_warn = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 6.8,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=65)).isoformat(),
+            },
+        )
+        assert len(r_warn.alerts_created) == 1
+        warn_alert_id = r_warn.alerts_created[0]
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            w_row = session.scalar(select(Alert).where(Alert.alert_id == warn_alert_id))
+            assert w_row is not None and w_row.severity == AlertSeverity.WARNING.value
+            assert d is not None and d.status == DeviceStatus.FAULT.value
+
+        # 5. 3rd normal temperature frame (vibration now normal 2.0 mm/s, 1st normal vib frame)
+        #    -> CRITICAL over_temperature resolves; only WARNING high_vibration remains -> downgrades to WARNING!
+        r_down = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=70)).isoformat(),
+            },
+        )
+        assert r_down.alerts_resolved == [crit_alert_id]
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            crit = session.scalar(select(Alert).where(Alert.alert_id == crit_alert_id))
+            w_row = session.scalar(select(Alert).where(Alert.alert_id == warn_alert_id))
+            assert crit is not None and crit.status == AlertStatus.RESOLVED.value
+            assert w_row is not None and w_row.status == AlertStatus.OPEN.value
+            assert d is not None and d.status == DeviceStatus.WARNING.value
+
+        # 6. Two more normal frames (2nd & 3rd normal vibration) -> high_vibration resolves -> RUNNING!
+        ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=75)).isoformat(),
+            },
+        )
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            assert d is not None and d.status == DeviceStatus.WARNING.value
+
+        r_final = ingestor.ingest_to_db(
+            topic,
+            {
+                "temperature": 56.0,
+                "vibration": 2.0,
+                "current": 22.0,
+                "rpm": 3100.0,
+                "timestamp": (t0 + timedelta(seconds=80)).isoformat(),
+            },
+        )
+        assert r_final.alerts_resolved == [warn_alert_id]
+        with sf() as session:
+            d = session.scalar(select(Device).where(Device.device_id == "ext-reconn-01"))
+            w_row = session.scalar(select(Alert).where(Alert.alert_id == warn_alert_id))
+            assert w_row is not None and w_row.status == AlertStatus.RESOLVED.value
+            assert d is not None and d.status == DeviceStatus.RUNNING.value
+
+
+
+
