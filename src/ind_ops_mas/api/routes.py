@@ -175,12 +175,17 @@ def get_health(request: Request) -> HealthResponse:
                 mcp_enabled_map.setdefault(ext_row.server_name, bool(ext_row.enabled))
     eff_llm = runtime.llm_config_service.resolve_effective()
     healthy = db_ok and eff_llm.can_execute_llm_or_fallback
+    mqtt_live = (
+        bool(runtime.mqtt_subscriber.is_connected)
+        if runtime.mqtt_subscriber is not None
+        else bool(runtime.mqtt_connected)
+    )
     return HealthResponse(
         status="ok" if healthy else "degraded",
         version=__version__,
         offline_fallback=eff_llm.is_offline_mode,
         db_ok=db_ok,
-        mqtt_connected=runtime.mqtt_connected,
+        mqtt_connected=mqtt_live,
         mcp_servers_enabled=mcp_enabled_map,
         llm_provider=eff_llm.provider,
         llm_model=eff_llm.model,

@@ -654,13 +654,14 @@ class MqttTelemetryIngestor:
             pass
 
         if isinstance(topic, str) and topic and "+" not in topic and "#" not in topic:
+            shorthand_match: ParsedMqttTopic | None = None
             parts = topic.split("/")
             if len(parts) == 4 and parts[0] == self._topic_prefix:
                 _, line_id, device_id, channel_raw = parts
                 if _LINE_ID_RE.fullmatch(line_id) and _DEVICE_ID_RE.fullmatch(device_id):
                     try:
                         channel = MqttChannel(channel_raw)
-                        return ParsedMqttTopic(
+                        shorthand_match = ParsedMqttTopic(
                             prefix=self._topic_prefix,
                             line_id=line_id,
                             device_id=device_id,
@@ -668,6 +669,13 @@ class MqttTelemetryIngestor:
                         )
                     except ValueError:
                         pass
+
+            if shorthand_match is not None:
+                direct_dev = session.scalar(
+                    select(Device.device_id).where(Device.device_id == shorthand_match.device_id)
+                )
+                if direct_dev is not None:
+                    return shorthand_match
 
             custom_dev = session.scalar(select(Device).where(Device.mqtt_topic == topic))
             if custom_dev is not None:
@@ -677,6 +685,9 @@ class MqttTelemetryIngestor:
                     device_id=custom_dev.device_id,
                     channel=MqttChannel.TELEMETRY,
                 )
+
+            if shorthand_match is not None:
+                return shorthand_match
 
         # Re-raise canonical parse error for invalid topics
         return parse_mqtt_topic(topic, prefix=self._topic_prefix)
