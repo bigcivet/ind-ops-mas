@@ -509,11 +509,27 @@ def complete_workorder(
                 )
             target_device_id = device.device_id
 
+            # Check if other active (approved / in_progress) workorders still exist on this device.
+            # While another workorder remains open, never prematurely unlock maintenance/restore
+            # device status or batch-close alerts belonging to sibling workorders (P1-2).
+            other_active_wo_count = int(
+                session.scalar(
+                    select(func.count(Workorder.workorder_id)).where(
+                        Workorder.device_id == wo.device_id,
+                        Workorder.workorder_id != wo.workorder_id,
+                        Workorder.status.in_(_COMPLETABLE_WORKORDER_STATUSES),
+                    )
+                )
+                or 0
+            )
+            has_other_active_workorders = other_active_wo_count > 0
+
             # 1. Optional device recovery strictly from maintenance/fault/warning -> running
             previous_device_status = DeviceStatus(device.status)
             device_restored = False
             if (
                 payload.restore_device_running
+                and not has_other_active_workorders
                 and previous_device_status in _RESTORABLE_DEVICE_STATUSES
             ):
                 device.status = DeviceStatus.RUNNING.value
@@ -521,18 +537,24 @@ def complete_workorder(
                 device_restored = True
             current_device_status = DeviceStatus(device.status)
 
-            # 2. Optional resolution of all active alerts strictly belonging to this device
+            # 2. Optional resolution of active alerts strictly belonging to this device.
+            # Never close `comm_loss` alerts during workorder closure (owned by online heartbeat
+            # recovery, P1-1), and when sibling active workorders exist only close `wo.alert_id` (P1-2).
             resolved_alert_ids: list[str] = []
             resolved_alerts_count = 0
             if payload.resolve_related_alerts:
-                resolved_alert_ids = list(
-                    session.scalars(
-                        select(Alert.alert_id).where(
-                            Alert.device_id == wo.device_id,
-                            Alert.status.in_(_ACTIVE_ALERT_STATUSES),
-                        )
-                    ).all()
+                alert_stmt = select(Alert.alert_id).where(
+                    Alert.device_id == wo.device_id,
+                    Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                    Alert.category != "comm_loss",
                 )
+                if has_other_active_workorders:
+                    if wo.alert_id:
+                        alert_stmt = alert_stmt.where(Alert.alert_id == wo.alert_id)
+                    else:
+                        alert_stmt = None
+                if alert_stmt is not None:
+                    resolved_alert_ids = list(session.scalars(alert_stmt).all())
                 if resolved_alert_ids:
                     alert_upd = session.execute(
                         update(Alert)
@@ -540,6 +562,7 @@ def complete_workorder(
                             Alert.device_id == wo.device_id,
                             Alert.alert_id.in_(resolved_alert_ids),
                             Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                            Alert.category != "comm_loss",
                         )
                         .values(
                             status=AlertStatus.RESOLVED.value,
@@ -583,6 +606,7 @@ def complete_workorder(
                             "previous_status": previous_wo_status,
                             "new_status": WorkorderStatus.RESOLVED.value,
                             "restore_device_running": payload.restore_device_running,
+                            "other_active_workorders_count": other_active_wo_count,
                             "device_restored": device_restored,
                             "previous_device_status": previous_device_status.value,
                             "current_device_status": current_device_status.value,

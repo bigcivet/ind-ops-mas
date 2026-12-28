@@ -97,6 +97,10 @@ _ACTIVE_ALERT_STATUSES: tuple[str, ...] = (
     AlertStatus.OPEN.value,
     AlertStatus.ACKNOWLEDGED.value,
 )
+_ACTIVE_WORKORDER_EXEC_STATUSES: tuple[str, ...] = (
+    WorkorderStatus.APPROVED.value,
+    WorkorderStatus.IN_PROGRESS.value,
+)
 
 
 def _get_runtime(request: Request) -> ApiRuntime:
@@ -911,6 +915,18 @@ def decide_approval(
                             if fallback_note:
                                 wo.resolution_notes = fallback_note[:4000]
 
+                        other_active_wo_count = int(
+                            session.scalar(
+                                select(func.count(Workorder.workorder_id)).where(
+                                    Workorder.device_id == wo.device_id,
+                                    Workorder.workorder_id != wo.workorder_id,
+                                    Workorder.status.in_(_ACTIVE_WORKORDER_EXEC_STATUSES),
+                                )
+                            )
+                            or 0
+                        )
+                        has_other_active_workorders = other_active_wo_count > 0
+
                         dev = session.scalar(
                             select(Device).where(Device.device_id == wo.device_id)
                         )
@@ -920,20 +936,32 @@ def decide_approval(
                         if dev is not None:
                             prev_status_enum = DeviceStatus(dev.status)
                             prev_dev_status = prev_status_enum.value
-                            if prev_status_enum in _RESTORABLE_DEVICE_STATUSES:
+                            if (
+                                not has_other_active_workorders
+                                and prev_status_enum in _RESTORABLE_DEVICE_STATUSES
+                            ):
                                 dev.status = DeviceStatus.RUNNING.value
                                 dev.updated_at = now
                                 device_restored = True
                                 restored_device_id = dev.device_id
                             curr_dev_status = dev.status
 
-                        resolved_alert_ids = list(
-                            session.scalars(
-                                select(Alert.alert_id).where(
-                                    Alert.device_id == wo.device_id,
-                                    Alert.status.in_(_ACTIVE_ALERT_STATUSES),
-                                )
-                            ).all()
+                        # Never close `comm_loss` via workorder closure (P1-1), and when sibling
+                        # active workorders exist only close `wo.alert_id` (P1-2).
+                        alert_stmt = select(Alert.alert_id).where(
+                            Alert.device_id == wo.device_id,
+                            Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                            Alert.category != "comm_loss",
+                        )
+                        if has_other_active_workorders:
+                            if wo.alert_id:
+                                alert_stmt = alert_stmt.where(Alert.alert_id == wo.alert_id)
+                            else:
+                                alert_stmt = None
+                        resolved_alert_ids = (
+                            list(session.scalars(alert_stmt).all())
+                            if alert_stmt is not None
+                            else []
                         )
                         resolved_alerts_count = 0
                         if resolved_alert_ids:
@@ -943,6 +971,7 @@ def decide_approval(
                                     Alert.device_id == wo.device_id,
                                     Alert.alert_id.in_(resolved_alert_ids),
                                     Alert.status.in_(_ACTIVE_ALERT_STATUSES),
+                                    Alert.category != "comm_loss",
                                 )
                                 .values(
                                     status=AlertStatus.RESOLVED.value,
@@ -953,6 +982,7 @@ def decide_approval(
 
                         audit_extra = {
                             "device_id": wo.device_id,
+                            "other_active_workorders_count": other_active_wo_count,
                             "device_restored": device_restored,
                             "previous_device_status": prev_dev_status,
                             "current_device_status": curr_dev_status,
