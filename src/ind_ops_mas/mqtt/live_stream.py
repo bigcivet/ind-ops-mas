@@ -159,7 +159,12 @@ class IngestStats:
 
 
 class MqttBrokerIngestSubscriber:
-    """Persistent pure-Python MQTT 3.1.1 subscriber feeding all incoming messages into SQLite."""
+    """Persistent pure-Python MQTT 3.1.1 subscriber feeding all incoming messages into SQLite.
+
+    Includes an automatic background reconnect supervisor so transient broker
+    restarts, OS sleep/wake keepalive timeouts, or socket resets never leave
+    the platform permanently blind to external MQTT PUBLISH traffic.
+    """
 
     def __init__(
         self,
@@ -171,9 +176,14 @@ class MqttBrokerIngestSubscriber:
         client_id: str = "ind-ops-mas-ingestor-sub",
         username: str = "",
         password: str = "",
+        keepalive: int = 30,
         max_records_per_device: int = DEFAULT_MAX_RECORDS_PER_DEVICE,
         ingest_stats: IngestStats | None = None,
         on_status_change: Callable[[bool], None] | None = None,
+        auto_reconnect: bool = True,
+        reconnect_initial_delay: float = 0.5,
+        reconnect_max_delay: float = 15.0,
+        connect_timeout: float = 3.0,
     ) -> None:
         self._session_factory = session_factory
         self._host = host
@@ -182,18 +192,66 @@ class MqttBrokerIngestSubscriber:
         self._max_records_per_device = max(1, int(max_records_per_device))
         self._ingest_stats = ingest_stats
         self._on_status_change = on_status_change
+        self._auto_reconnect = bool(auto_reconnect)
+        self._reconnect_initial_delay = max(0.05, float(reconnect_initial_delay))
+        self._reconnect_max_delay = max(
+            self._reconnect_initial_delay, float(reconnect_max_delay)
+        )
+        self._connect_timeout = max(0.2, float(connect_timeout))
         self._ingestor = MqttTelemetryIngestor(session_factory, topic_prefix=topic_prefix)
         self._ingest_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._reported_connected: bool | None = None
+        self._stop_event = threading.Event()
+        self._reconnect_wake = threading.Event()
+        self._supervisor_thread: threading.Thread | None = None
+        self._reconnect_count = 0
         self._client = SimpleMqttClient(
             client_id=client_id,
             username=username,
             password=password,
+            keepalive=keepalive,
             on_message=self._handle_message,
+            on_disconnect=self._handle_disconnect,
         )
 
     @property
     def is_connected(self) -> bool:
         return self._client.is_connected
+
+    @property
+    def reconnect_count(self) -> int:
+        return self._reconnect_count
+
+    def _set_connected_state(self, connected: bool) -> None:
+        if self._ingest_stats is not None:
+            self._ingest_stats.set_mqtt_status(
+                connected=connected,
+                subscriber_active=connected,
+            )
+        should_notify = False
+        with self._status_lock:
+            if self._reported_connected is not connected:
+                self._reported_connected = connected
+                should_notify = True
+        if should_notify and self._on_status_change is not None:
+            try:
+                self._on_status_change(connected)
+            except Exception:
+                logger.debug("Ignoring on_status_change error", exc_info=True)
+
+    def _handle_disconnect(self, reason: str | None) -> None:
+        if self._stop_event.is_set():
+            return
+        logger.warning(
+            "MqttBrokerIngestSubscriber disconnected from %s:%d (%s); scheduling automatic reconnect.",
+            self._host,
+            self._port,
+            reason or "connection lost",
+        )
+        self._set_connected_state(False)
+        self._reconnect_wake.set()
 
     def _handle_message(self, topic: str, payload: bytes) -> None:
         try:
@@ -211,14 +269,72 @@ class MqttBrokerIngestSubscriber:
         except Exception as exc:  # noqa: BLE001
             logger.warning("MQTT ingest subscriber rejected message on %s: %s", topic, exc)
 
-    def start(self, *, timeout: float = 3.0) -> bool:
-        try:
+    def _connect_and_subscribe(self, *, timeout: float) -> bool:
+        with self._conn_lock:
+            if self._stop_event.is_set():
+                return False
             self._client.connect(self._host, self._port, timeout=timeout)
             self._client.subscribe("#", qos=1, timeout=timeout)
-            if self._ingest_stats is not None:
-                self._ingest_stats.set_mqtt_status(connected=True, subscriber_active=True)
-            if self._on_status_change is not None:
-                self._on_status_change(True)
+            return True
+
+    def _supervisor_loop(self) -> None:
+        backoff = self._reconnect_initial_delay
+        poll_interval = min(1.0, max(0.05, self._reconnect_initial_delay))
+
+        while not self._stop_event.is_set():
+            if self._client.is_connected:
+                backoff = self._reconnect_initial_delay
+                self._reconnect_wake.wait(timeout=poll_interval)
+                self._reconnect_wake.clear()
+                continue
+
+            self._set_connected_state(False)
+            try:
+                if not self._connect_and_subscribe(timeout=self._connect_timeout):
+                    break
+                self._reconnect_count += 1
+                backoff = self._reconnect_initial_delay
+                self._set_connected_state(True)
+                logger.info(
+                    "MqttBrokerIngestSubscriber reconnected to %s:%d (reconnect #%d, subscribed to '#').",
+                    self._host,
+                    self._port,
+                    self._reconnect_count,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "MqttBrokerIngestSubscriber reconnect to %s:%d failed (%s); retrying in %.2fs.",
+                    self._host,
+                    self._port,
+                    exc,
+                    backoff,
+                )
+                try:
+                    with self._conn_lock:
+                        self._client.disconnect(join_threads=False)
+                except Exception:
+                    logger.debug("Ignoring subscriber disconnect cleanup error", exc_info=True)
+                if self._stop_event.wait(backoff):
+                    break
+                backoff = min(self._reconnect_max_delay, backoff * 2.0)
+
+    def start(self, *, timeout: float = 3.0) -> bool:
+        self._stop_event.clear()
+        self._reconnect_wake.clear()
+        self._connect_timeout = max(0.2, float(timeout))
+        try:
+            if not self._connect_and_subscribe(timeout=self._connect_timeout):
+                return False
+            self._set_connected_state(True)
+            if self._auto_reconnect and (
+                self._supervisor_thread is None or not self._supervisor_thread.is_alive()
+            ):
+                self._supervisor_thread = threading.Thread(
+                    target=self._supervisor_loop,
+                    name="ind-ops-mqtt-ingestor-supervisor",
+                    daemon=True,
+                )
+                self._supervisor_thread.start()
             logger.info(
                 "MqttBrokerIngestSubscriber connected to %s:%d (subscribed to '#').",
                 self._host,
@@ -236,14 +352,15 @@ class MqttBrokerIngestSubscriber:
             return False
 
     def stop(self) -> None:
-        self._client.disconnect()
-        if self._ingest_stats is not None:
-            self._ingest_stats.set_mqtt_status(connected=False, subscriber_active=False)
-        if self._on_status_change is not None:
-            try:
-                self._on_status_change(False)
-            except Exception:
-                logger.debug("Ignoring on_status_change error during subscriber stop", exc_info=True)
+        self._stop_event.set()
+        self._reconnect_wake.set()
+        sup = self._supervisor_thread
+        self._supervisor_thread = None
+        if sup is not None and sup.is_alive() and sup is not threading.current_thread():
+            sup.join(timeout=2.0)
+        with self._conn_lock:
+            self._client.disconnect()
+        self._set_connected_state(False)
 
 
 def prune_telemetry_history(
@@ -447,7 +564,14 @@ class LiveTelemetryStream:
                 not self._manage_mqtt_subscriber or self._sub_client is not None
             ):
                 return True
-            if self._simple_pub is not None and self._simple_pub.is_connected:
+            if (
+                self._simple_pub is not None
+                and self._simple_pub.is_connected
+                and (
+                    not self._manage_mqtt_subscriber
+                    or (self._simple_sub is not None and self._simple_sub.is_connected)
+                )
+            ):
                 return True
 
         now_mono = time.monotonic()

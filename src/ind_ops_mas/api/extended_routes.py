@@ -2426,12 +2426,23 @@ def get_ingest_status(request: Request) -> IngestStatusResponse:
         else "disabled",
     )
 
+    sub_live = (
+        bool(runtime.mqtt_subscriber.is_connected)
+        if runtime.mqtt_subscriber is not None
+        else bool(stats["mqtt_subscriber_active"])
+    )
+    mqtt_live = (
+        sub_live
+        if runtime.mqtt_subscriber is not None
+        else bool(runtime.mqtt_connected or stats["mqtt_connected"])
+    )
+
     return IngestStatusResponse(
         broker_mode=broker_mode,
         mqtt_host=str(stats["mqtt_host"]),
         mqtt_port=int(stats["mqtt_port"]),
-        mqtt_connected=bool(runtime.mqtt_connected or stats["mqtt_connected"]),
-        mqtt_subscriber_active=bool(stats["mqtt_subscriber_active"]),
+        mqtt_connected=mqtt_live,
+        mqtt_subscriber_active=sub_live,
         live_stream_running=live_running,
         mqtt_messages_ingested=int(stats["mqtt_messages_ingested"]),
         http_messages_ingested=int(stats["http_messages_ingested"]),

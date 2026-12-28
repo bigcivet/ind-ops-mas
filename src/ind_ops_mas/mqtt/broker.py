@@ -402,6 +402,20 @@ class EmbeddedMqttBroker:
                 await asyncio.wait_for(writer.drain(), timeout=self._drain_timeout)
                 return
 
+            # MQTT 3.1.1 §3.1.4-2: replace any stale connection carrying the same ClientID
+            for old_writer, old_client in list(self._clients.items()):
+                if old_writer is not writer and old_client.client_id == client_id:
+                    logger.info(
+                        "EmbeddedMqttBroker replacing stale connection for duplicate client_id=%r.",
+                        client_id,
+                    )
+                    self._clients.pop(old_writer, None)
+                    self._active_writers.discard(old_writer)
+                    try:
+                        old_writer.close()
+                    except Exception:
+                        logger.debug("Ignoring stale duplicate client close error", exc_info=True)
+
             client = _BrokerClient(client_id=client_id, writer=writer)
             self._clients[writer] = client
 
@@ -708,10 +722,20 @@ class ThreadedMqttBroker:
         self._thread = None
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    *,
+    deadline: float | None = None,
+) -> bytes:
     chunks = bytearray()
     while len(chunks) < n:
-        chunk = sock.recv(n - len(chunks))
+        try:
+            chunk = sock.recv(n - len(chunks))
+        except TimeoutError:
+            if deadline is None or time.monotonic() >= deadline:
+                raise
+            continue
         if not chunk:
             raise EOFError("MQTT socket closed.")
         chunks.extend(chunk)
@@ -722,21 +746,33 @@ def _recv_packet_sync(
     sock: socket.socket,
     *,
     max_packet_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+    packet_timeout: float = 5.0,
 ) -> tuple[int, bytes]:
+    # Byte 0 may raise TimeoutError cleanly when the connection is idle.
     first_byte = _recv_exact(sock, 1)[0]
+    # Once a packet header byte has been consumed, never silently ignore timeouts
+    # mid-packet or the TCP stream framing will desynchronize.
+    deadline = time.monotonic() + max(1.0, float(packet_timeout))
     multiplier = 1
     remaining_len = 0
-    for _ in range(4):
-        encoded = _recv_exact(sock, 1)[0]
-        remaining_len += (encoded & 0x7F) * multiplier
-        if remaining_len > max_packet_bytes:
-            raise MqttProtocolError("Received MQTT packet exceeds max_packet_bytes.")
-        if (encoded & 0x80) == 0:
-            break
-        multiplier *= 128
-    else:
-        raise MqttProtocolError("Malformed MQTT Remaining Length.")
-    payload = _recv_exact(sock, remaining_len) if remaining_len > 0 else b""
+    try:
+        for _ in range(4):
+            encoded = _recv_exact(sock, 1, deadline=deadline)[0]
+            remaining_len += (encoded & 0x7F) * multiplier
+            if remaining_len > max_packet_bytes:
+                raise MqttProtocolError("Received MQTT packet exceeds max_packet_bytes.")
+            if (encoded & 0x80) == 0:
+                break
+            multiplier *= 128
+        else:
+            raise MqttProtocolError("Malformed MQTT Remaining Length.")
+        payload = (
+            _recv_exact(sock, remaining_len, deadline=deadline)
+            if remaining_len > 0
+            else b""
+        )
+    except TimeoutError as exc:
+        raise MqttProtocolError("Timed out reading partial MQTT packet.") from exc
     return first_byte, payload
 
 
@@ -763,10 +799,13 @@ class SimpleMqttClient:
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._ack_lock = threading.Lock()
+        self._disconnect_lock = threading.Lock()
         self._puback_events: dict[int, threading.Event] = {}
         self._suback_events: dict[int, threading.Event] = {}
         self._packet_id_counter = 0
         self._connected = False
+        self._disconnect_notified = False
+        self._last_rx_monotonic = 0.0
         self._stop_event = threading.Event()
         self._reader_thread: threading.Thread | None = None
         self._ping_thread: threading.Thread | None = None
@@ -820,6 +859,8 @@ class SimpleMqttClient:
 
         self._sock = sock
         self._connected = True
+        self._disconnect_notified = False
+        self._last_rx_monotonic = time.monotonic()
         self._stop_event.clear()
 
         self._reader_thread = threading.Thread(
@@ -883,6 +924,10 @@ class SimpleMqttClient:
     def _notify_unexpected_disconnect(self, reason: str) -> None:
         if self._stop_event.is_set():
             return
+        with self._disconnect_lock:
+            if self._disconnect_notified:
+                return
+            self._disconnect_notified = True
         cb = self.on_disconnect
         if cb is not None:
             try:
@@ -906,6 +951,7 @@ class SimpleMqttClient:
                     self._notify_unexpected_disconnect(str(exc) or type(exc).__name__)
                 break
 
+            self._last_rx_monotonic = time.monotonic()
             pkt_type = first_byte >> 4
             flags = first_byte & 0x0F
 
@@ -945,8 +991,27 @@ class SimpleMqttClient:
 
     def _ping_loop(self) -> None:
         interval = max(2.0, self._keepalive * 0.6)
+        rx_timeout = max(10.0, self._keepalive * 2.2)
         while not self._stop_event.wait(interval):
             if not self._connected:
+                break
+            if (time.monotonic() - self._last_rx_monotonic) > rx_timeout:
+                was_connected = self._connected
+                self._connected = False
+                sock = self._sock
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                if was_connected:
+                    self._notify_unexpected_disconnect(
+                        "MQTT keepalive timeout (no response from broker)"
+                    )
                 break
             try:
                 self._send_raw(b"\xc0\x00")
